@@ -12,6 +12,7 @@ import {
   ALLOWED_PATH_PREFIXES,
   BLOCKED_PATHS,
   DEFAULT_ALLOW_COMMANDS,
+  DENIED_ARGS,
   NON_PATH_OPTION_VALUES,
 } from "../../plugin/copilot/policy.ts";
 
@@ -155,6 +156,33 @@ Deno.test("跨语言契约 - 选项取值豁免表 Go 与 policy.ts 一致", asy
   const goTable = extractGoNonPathTable(goSrc);
   const tsTable: Record<string, string[]> = {};
   for (const [cmd, flags] of Object.entries(NON_PATH_OPTION_VALUES)) {
+    tsTable[cmd] = [...flags].sort();
+  }
+  expect(tsTable).toEqual(goTable);
+});
+
+/** 解析 Go 的 `var DeniedArgs = map[string][]string{...}`（一行一个命令）。 */
+function extractGoDeniedArgs(src: string): Record<string, string[]> {
+  const decl = /var\s+DeniedArgs\s*=\s*map\[string\]\[\]string\{([\s\S]*?)\n\}/.exec(
+    src,
+  );
+  if (!decl) {
+    throw new Error("在 Go 源码中找不到 DeniedArgs(格式变动需同步本解析器)");
+  }
+  const out: Record<string, string[]> = {};
+  for (const line of decl[1].split("\n")) {
+    if (!/^\t"/.test(line)) continue;
+    const literals = [...line.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    out[literals[0]] = literals.slice(1).sort();
+  }
+  return out;
+}
+
+Deno.test("跨语言契约 - 拒绝参数表 DeniedArgs Go 与 policy.ts 一致", async () => {
+  const goSrc = await Deno.readTextFile(goSourceUrl);
+  const goTable = extractGoDeniedArgs(goSrc);
+  const tsTable: Record<string, string[]> = {};
+  for (const [cmd, flags] of Object.entries(DENIED_ARGS)) {
     tsTable[cmd] = [...flags].sort();
   }
   expect(tsTable).toEqual(goTable);
