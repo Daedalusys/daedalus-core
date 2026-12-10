@@ -1,5 +1,5 @@
 /**
- * ★ 冻结副本声明 ★ 下方白名单常量与网关校验器（validateCommand/validateArg/validatePath/isPathLike）是
+ * ★ 冻结副本声明 ★ 下方白名单 / 选项取值豁免 / 拒绝参数表与网关校验器（validateCommand/validateArg/validateArgs/validatePath/isPathLike）是
  * Go 侧 `daedalus-sdk/shellpolicy` 的冻结副本，Copilot 进程内校验与 `daedalus-shell` 二进制零策略偏离。
  * **修改 Go 侧 daedalus-sdk/shellpolicy 时必须同步修改本文件。**
  */
@@ -261,6 +261,16 @@ export const NON_PATH_OPTION_VALUES: Record<string, ReadonlySet<string>> = {
   journalctl: new Set(["-g", "--grep"]),
 };
 
+/**
+ * 按命令的拒绝参数表。（daedalus-sdk/shellpolicy.DeniedArgs 冻结副本）
+ *
+ * 入表条件：参数会让命令不退出或行为不可预期 —— journalctl 的 -f/--follow
+ * 会挂住直到超时。判定先于取值豁免、扫整条 argv，与 Go ValidateArgs 同序。
+ */
+export const DENIED_ARGS: Record<string, ReadonlySet<string>> = {
+  journalctl: new Set(["-f", "--follow"]),
+};
+
 /** 判断参数是否为豁免表里的选项：独立形式要跳下一个（取值），等号/粘连形式只跳自己。 */
 function matchNonPathFlag(
   flags: ReadonlySet<string> | undefined,
@@ -295,8 +305,8 @@ function matchNonPathFlag(
 /**
  * 整条 argv 的参数校验。（daedalus-sdk/shellpolicy.ValidateArgs 冻结副本）
  *
- * 与 Go 侧一致：命中豁免表的选项时跳过它的取值，其余参数逐个走 validateArg。
- * TS 侧尚无 DeniedArgs（-f/--follow）副本，该缺口由 shell 插件在真执行时兜住。
+ * 与 Go 侧一致：先查拒绝参数表（扫整条 argv，取值位上的同名词也拒），
+ * 再对命中豁免表的选项跳过它的取值，其余参数逐个走 validateArg。
  */
 export function validateArgs(
   command: string,
@@ -304,6 +314,17 @@ export function validateArgs(
 ): void {
   const lastSlash = command.lastIndexOf("/");
   const base = lastSlash >= 0 ? command.slice(lastSlash + 1) : command;
+  // 拒绝表优先：取值位上的同名词也拒，与 Go 的顺序一致。
+  const denied = DENIED_ARGS[base];
+  if (denied) {
+    for (const arg of args) {
+      if (denied.has(arg)) {
+        throw new Error(
+          `Argument '${arg}' is not allowed for command '${base}'.`,
+        );
+      }
+    }
+  }
   const flags = NON_PATH_OPTION_VALUES[base];
   let skipNext = false;
   for (const arg of args) {
