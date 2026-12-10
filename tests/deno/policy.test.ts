@@ -510,3 +510,32 @@ Deno.test("Copilot Policy & Validation - 豁免不越过文件参数、其它命
     ).toThrow();
   }
 });
+
+Deno.test("Copilot Policy & Validation - journalctl 的 -f/--follow 在预检即拒", () => {
+  const denied: string[][] = [
+    ["-f"],
+    ["--follow"],
+    ["-n", "5", "-f"],
+    ["-g", "-f"], // 拒绝词藏在豁免选项的取值位
+    ["--grep", "--follow"],
+  ];
+  for (const args of denied) {
+    expect(() =>
+      validateProposal({ command: "journalctl", args, explanation: "x" })
+    ).toThrow(/not allowed for command 'journalctl'/);
+  }
+});
+
+Deno.test("Copilot Policy & Validation - 拒绝参数表不误伤其它命令与等号形式", () => {
+  expect(() =>
+    validateProposal({ command: "ls", args: ["-f"], explanation: "x" })
+  ).not.toThrow();
+  // Go 侧是精确相等匹配，--follow=true 不命中拒绝表
+  expect(() =>
+    validateProposal({
+      command: "journalctl",
+      args: ["--follow=true"],
+      explanation: "x",
+    })
+  ).not.toThrow();
+});
