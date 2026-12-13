@@ -1,0 +1,32 @@
+   OK 复用已构建产物(qcow2 与被测镜像指纹一致: 1640fc5e2839d844bfa37b09821b59b21999ca13b10f9d58828b3e8bcbcb00b5)
+   qemu pid=369917,串口 → /opt/actions-runner/_work/daedalus-core/daedalus-core/guest-probes-49133108595/serial-console.log
+   OK SSH 可达(verify@127.0.0.1:2223)
+
+== A11-0 · copilot 安装态与宿主构造的启动命令 ==
+      /usr/local/bin/deno run --allow-env --allow-net '--allow-read=/opt/daedalus,/home,/var/log,/tmp,/proc,/sys,/etc/os-release,/usr/lib/os-release,/etc/fedora-release,/etc/almalinux-release,$HOME/.config/daedalus,/var/lib/daedalus,$HOME/.local/share/daedalus' '--allow-write=/var/log/daedalus,/tmp,$HOME/.local/share/daedalus' --allow-run=/usr/local/bin/deno,/usr/local/bin/daedalus-audit,/usr/local/bin/daedalus-shell,/usr/local/bin/daedalus-tx /opt/daedalus/plugins/daedalus.copilot/main.ts probe
+      note: host is not the process parent; the above is only the constructed start command; systemd executes it per ExecStart
+
+== A11-1 · --dry-run 是否能在无 key 下翻译 ==
+      note: host is not the process parent; the above is only the constructed start command; systemd executes it per ExecStart
+      Configuration error: missing LLM API key. Set DAEDALUS_LLM_API_KEY or configure ~/.config/daedalus/copilot.json
+      RC=2
+NOTE A11-1 BLOCKED: no key(dry-run 仍需 LLM 翻译;缺 key 属前置不满足 rc=2;实测文案见上)
+
+== A11-2 · watchdog(rc=124 + 无残留进程) ==
+NOTE A11-2 BLOCKED: no key(watchdog 需经 LLM 翻译产出可执行命令;sleep 亦不在 15 条白名单内)
+
+== A11-3 · Deno 权限边界(deno run + manifest 的 --allow-write 集合) ==
+      outside=DENIED:NotCapable
+      inside=WROTE
+PASS A11-3 manifest 的 --allow-write 是真边界:白名单外 NotCapable 且文件未生成,白名单内可写(正向对照)
+
+== A11-4 · 真 provider(有 key 才跑) ==
+NOTE A11-4 BLOCKED: no key(未跑真 provider)
+
+== A11-5 · 非 root 用户的审计回退(#189) ==
+      
+      note: host is not the process parent; the above is only the constructed start command; systemd executes it per ExecStart
+      Configuration error: missing LLM API key. Set DAEDALUS_LLM_API_KEY or configure ~/.config/daedalus/copilot.json
+      RC=2
+      verified 1 entries; hash chain intact
+PASS A11-5 非 root 审计回退成立:缺 key 走 rc=2,$HOME 审计 456 字节且链 intact
