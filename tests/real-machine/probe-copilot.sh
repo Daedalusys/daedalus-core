@@ -6,12 +6,14 @@
 #   copilot 的翻译走外部 LLM,Deno 权限来自 manifest 的 entrypoint 旗标 —— 两者
 #   都只有真 guest 才跑得起来。
 #
-# 四条(缺 key 的条目记 BLOCKED: no key,不算失败也不算通过)
+# 五条(第 2/4 条缺 key 时记 BLOCKED: no key,不算失败也不算通过)
 #   1. `daedalus --dry-run "<一句话>"` 能否在不依赖 key 的情况下产出翻译;
 #   2. watchdog:DAEDALUS_WATCHDOG_TIMEOUT_MS 生效 → rc=124 且无残留进程;
 #   3. Deno 权限边界:deno run 下向 --allow-write 之外的路径写文件必须被 Deno 以
 #      NotCapable 拒,且白名单内可写(正向对照;PermissionDenied 是 OS 拒绝,不算);
-#   4. 有 DAEDALUS_LLM_API_KEY 时才跑真 provider,并核对审计链仍 intact。
+#   4. 有 DAEDALUS_LLM_API_KEY 时才跑真 provider,并核对审计链仍 intact;
+#   5. 非 root 用户的审计回退(Daedalusys/daedalus-core#189):普通用户跑一次
+#      配置错误路径,审计必须落在该用户的 $HOME/.local/share/daedalus 且链 intact。
 #
 # 已知事实(实测口径,与计划的默认假设不同,如实记录):
 #   · 翻译(translateFn)在 dry-run 判断**之前**发生,且 readConfigFn 在无 key 时
@@ -132,6 +134,37 @@ else
     else
         driver_verdict FAIL "A11-4 真 provider 路径未通过(见上)"
     fi
+fi
+
+say "A11-5 · 非 root 用户的审计回退(#189)"
+# 普通用户写不进 /var/log/daedalus 时,审计必须回退到
+# $HOME/.local/share/daedalus/audit.jsonl;两条都不可写则会话级拒绝启动。
+# 用缺 key 的配置错误路径驱动:该路径必然落一条 copilot_error 审计,且不依赖
+# 任何 provider 凭据 —— 有 key 的环境里也显式 unset,保证判据确定。
+NONROOT_USER="${NONROOT_USER:-daedalus-probe}"
+gssh "id -u $NONROOT_USER >/dev/null 2>&1 || useradd -m -s /bin/bash $NONROOT_USER" >/dev/null 2>&1
+NONROOT_HOME="$(gssh "getent passwd $NONROOT_USER | cut -d: -f6" 2>&1 | tr -d '\r' | tail -n 1)"
+NONROOT_AUDIT="$NONROOT_HOME/.local/share/daedalus/audit.jsonl"
+if [ -z "$NONROOT_HOME" ]; then
+    driver_verdict FAIL "A11-5 取不到 $NONROOT_USER 的 HOME(getent 无输出),无法验证审计回退"
+else
+gssh "install -d -o $NONROOT_USER -g $NONROOT_USER -m 700 '$NONROOT_HOME'; rm -f '$NONROOT_AUDIT'" >/dev/null 2>&1
+N5="$(gssh "runuser -u $NONROOT_USER -- env -u DAEDALUS_LLM_API_KEY HOME='$NONROOT_HOME' daedalus --dry-run 'show os version' 2>&1; echo RC=\$?" 2>&1)"
+printf '%s\n' "$N5" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+N5_SIZE="$(gssh "stat -c '%s' '$NONROOT_AUDIT' 2>/dev/null" 2>&1 | tr -d '\r' | tail -n 1)"
+N5_VERIFY="$(gssh "runuser -u $NONROOT_USER -- daedalus-audit verify --log-path '$NONROOT_AUDIT' 2>&1" 2>&1)"
+printf '%s\n' "$N5_VERIFY" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+if printf '%s' "$N5" | grep -qiE 'is degraded|permission denied' &&
+    ! printf '%s' "$N5" | grep -q 'missing LLM API key'; then
+    driver_verdict FAIL "A11-5 非 root 跑不起 copilot(插件 degraded / 权限不足,见上;旧缺陷见 Daedalusys/daedalus-core#89)"
+elif printf '%s' "$N5" | grep -q 'RC=2' &&
+    printf '%s' "$N5" | grep -qi 'missing LLM API key' &&
+    [ "${N5_SIZE:-0}" -gt 0 ] 2>/dev/null &&
+    printf '%s' "$N5_VERIFY" | grep -qi 'hash chain intact'; then
+    driver_verdict PASS "A11-5 非 root 审计回退成立:缺 key 走 rc=2,\$HOME 审计 ${N5_SIZE} 字节且链 intact"
+else
+    driver_verdict FAIL "A11-5 非 root 审计未成立(size=${N5_SIZE:-缺失},期望 rc=2 + \$HOME 条目 + 链 intact;见上)"
+fi
 fi
 
 driver_exit
