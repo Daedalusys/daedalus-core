@@ -141,18 +141,30 @@ say "A11-5 · 非 root 用户的审计回退(#189)"
 # $HOME/.local/share/daedalus/audit.jsonl;两条都不可写则会话级拒绝启动。
 # 用缺 key 的配置错误路径驱动:该路径必然落一条 copilot_error 审计,且不依赖
 # 任何 provider 凭据 —— 有 key 的环境里也显式 unset,保证判据确定。
+#
+# 两处实测坑(本用例第一版在 run 49111640867 判红,均属用例缺陷、非产品缺陷;
+# 逐项在镜像容器里做了 A/B 对照):
+#   · gssh 以 verify(非 root)身份登录,建用户 / 改属主 / 删他人文件一律要经
+#     sudo(派生镜像给 verify NOPASSWD:ALL)。漏 sudo 时 useradd 被内核拒,
+#     错误又被重定向吞掉,表面症状只是"getent 无输出"。
+#   · 目标用户的进程 cwd 必须对**它**可搜索:sshd 把会话 cwd 设在 verify 的
+#     $HOME(0700),而 sudo 不改 cwd。Deno 用 posix_spawn 起审计子进程时,在
+#     不可搜索的 cwd 下会拿到 EACCES("Failed to spawn /usr/local/bin/
+#     daedalus-audit: Permission denied"),审计就永远写不进去 —— 因此先
+#     cd "$HOME" 再 exec,而不是把 cwd 留在 verify 家里。
 NONROOT_USER="${NONROOT_USER:-daedalus-probe}"
-gssh "id -u $NONROOT_USER >/dev/null 2>&1 || useradd -m -s /bin/bash $NONROOT_USER" >/dev/null 2>&1
+NONROOT_ADD="$(gssh "id -u $NONROOT_USER >/dev/null 2>&1 || sudo /usr/sbin/useradd -m -s /bin/bash $NONROOT_USER 2>&1" 2>&1)"
+printf '%s\n' "$NONROOT_ADD" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
 NONROOT_HOME="$(gssh "getent passwd $NONROOT_USER | cut -d: -f6" 2>&1 | tr -d '\r' | tail -n 1)"
 NONROOT_AUDIT="$NONROOT_HOME/.local/share/daedalus/audit.jsonl"
 if [ -z "$NONROOT_HOME" ]; then
-    driver_verdict FAIL "A11-5 取不到 $NONROOT_USER 的 HOME(getent 无输出),无法验证审计回退"
+    driver_verdict FAIL "A11-5 建不出 $NONROOT_USER 或取不到其 HOME(getent 无输出;useradd 输出见上)"
 else
-gssh "install -d -o $NONROOT_USER -g $NONROOT_USER -m 700 '$NONROOT_HOME'; rm -f '$NONROOT_AUDIT'" >/dev/null 2>&1
-N5="$(gssh "runuser -u $NONROOT_USER -- env -u DAEDALUS_LLM_API_KEY HOME='$NONROOT_HOME' daedalus --dry-run 'show os version' 2>&1; echo RC=\$?" 2>&1)"
+gssh "sudo install -d -o $NONROOT_USER -g $NONROOT_USER -m 700 '$NONROOT_HOME'; sudo rm -f '$NONROOT_AUDIT'" >/dev/null 2>&1
+N5="$(gssh "sudo -u $NONROOT_USER -H sh -c 'cd \"\$HOME\" && exec /usr/bin/env -u DAEDALUS_LLM_API_KEY /usr/local/bin/daedalus --dry-run \"show os version\"' 2>&1; echo RC=\$?" 2>&1)"
 printf '%s\n' "$N5" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
-N5_SIZE="$(gssh "stat -c '%s' '$NONROOT_AUDIT' 2>/dev/null" 2>&1 | tr -d '\r' | tail -n 1)"
-N5_VERIFY="$(gssh "runuser -u $NONROOT_USER -- daedalus-audit verify --log-path '$NONROOT_AUDIT' 2>&1" 2>&1)"
+N5_SIZE="$(gssh "sudo stat -c '%s' '$NONROOT_AUDIT' 2>/dev/null" 2>&1 | tr -d '\r' | tail -n 1)"
+N5_VERIFY="$(gssh "sudo -u $NONROOT_USER /usr/local/bin/daedalus-audit verify --log-path '$NONROOT_AUDIT' 2>&1" 2>&1)"
 printf '%s\n' "$N5_VERIFY" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
 if printf '%s' "$N5" | grep -qiE 'is degraded|permission denied' &&
     ! printf '%s' "$N5" | grep -q 'missing LLM API key'; then
