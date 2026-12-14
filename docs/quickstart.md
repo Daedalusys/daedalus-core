@@ -87,6 +87,9 @@ daedalus "看一下系统版本"                # L0 会问 y/n,然后在沙箱�
 可选配置:`DAEDALUS_LLM_PROVIDER`(`openai`|`anthropic`)、`DAEDALUS_LLM_MODEL`、
 `DAEDALUS_LLM_BASE_URL`(自建 OpenAI 兼容网关时填,例如 `http://<host>:<port>/v1`)。
 
+想让**外部** AI 客户端(Claude Code / Codex / opencode)接上能力层,见
+`docs/ai-client-integration.md` —— 一条命令生成配置,并把「哪些客户端工具必须关掉」列全。
+
 ## 6. 必须知道的边界
 
 - **这款镜像是 `daedalus-atomic` 节点**:`/usr` 与 `/opt` 都是只读 composefs。
@@ -95,10 +98,12 @@ daedalus "看一下系统版本"                # L0 会问 y/n,然后在沙箱�
   `package` kind 只适用于 `daedalus-agent` 节点(普通发行版)。
 - **`policy.set` 目前也写不进去**(真源 `/opt/...` 只读),见
   [#188](https://github.com/Daedalusys/daedalus-core/issues/188)。
-- **审计**:root 身份写的审计落 `/var/log/daedalus/audit.jsonl`;普通用户身份目前会静默写失败,
-  见 [#189](https://github.com/Daedalusys/daedalus-core/issues/189)。做「带审计的变更」请用 root。
-- **copilot 在缺 key / 配置错误时仍以 rc=0 退出**,见
-  [#190](https://github.com/Daedalusys/daedalus-core/issues/190) —— 脚本里别拿 rc 判成败。
+- **审计**:root 身份写的审计落 `/var/log/daedalus/audit.jsonl`;普通用户写不进那里时**自动回退**到
+  该用户的 `~/.local/share/daedalus/audit.jsonl`,链同样可验(`daedalus-audit verify --log-path <该文件>`)。
+  v0.1.1 里这一步会静默丢审计([#189](https://github.com/Daedalusys/daedalus-core/issues/189) 已修,
+  真机证据在 `tests/real-machine/logs/2026-12-13-nonroot-audit/`)。
+- **copilot 的退出码**:`0` 成功 / `1` 运行期失败 / `2` 用法或前置不满足(缺 key、审计不可写)。
+  v0.1.1 里缺 key 仍返回 `0`([#190](https://github.com/Daedalusys/daedalus-core/issues/190) 已修)。
 
 ## 自己验一遍
 

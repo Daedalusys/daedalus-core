@@ -1,48 +1,61 @@
 {
   "$schema": "https://json.schemastore.org/mcp-settings.json",
   "mcpServers": {
-    "daedalus-fs": {
-      "command": "/opt/daedalus/plugins/daedalus.fs/bin/daedalus-fs",
+    "daedalus-blueprint": {
       "args": [],
-      "description": "Daedalus OS Filesystem Capability Server (Go binary; restricted to /home, /var/log, /tmp)"
-    },
-    "daedalus-shell": {
-      "command": "/opt/daedalus/plugins/daedalus.shell/bin/daedalus-shell",
-      "args": [],
-      "env": {
-        "ALLOW_COMMANDS": "df,ls,cat,pwd,uname,free,ps,uptime,whoami,ip,arch,hostname,date,ping,systemctl"
-      },
-      "description": "Daedalus OS Shell Capability Server (Go binary; read-only/diagnostic allowlisted commands)"
-    },
-    "daedalus-pkg": {
-      "command": "/opt/daedalus/plugins/daedalus.pkg/bin/daedalus-pkg",
-      "args": [],
-      "description": "Daedalus OS Package Management Capability Server (Go binary; read-only RPM/DNF queries)"
-    },
-    "daedalus-sysinfo": {
-      "command": "/opt/daedalus/plugins/daedalus.sysinfo/bin/daedalus-sysinfo",
-      "args": [],
-      "description": "Daedalus OS System Information Capability Server (Go binary; read-only hardware, os-release, network)"
-    },
-    "daedalus-dupe": {
-      "command": "/opt/daedalus/plugins/daedalus.dupe/bin/daedalus-dupe",
-      "args": [],
-      "description": "Daedalus OS large & duplicate file scanner (Go binary; read-only scan of /home, /var/log, /tmp; sha256 / size-only / first-1mb algorithms)"
+      "command": "/opt/daedalus/plugins/daedalus.blueprint/bin/daedalus-blueprint"
     },
     "daedalus-diskclean": {
-      "command": "/opt/daedalus/plugins/daedalus.diskclean/bin/daedalus-diskclean",
       "args": [],
-      "description": "Daedalus Disk Cleanup (Go binary; scan journal/dnf cache/PackageKit/coredump/old kernel + confirm_token-gated deletion via daedalus-tx disk.clean adapter)"
+      "command": "/opt/daedalus/plugins/daedalus.diskclean/bin/daedalus-diskclean"
+    },
+    "daedalus-dupe": {
+      "args": [],
+      "command": "/opt/daedalus/plugins/daedalus.dupe/bin/daedalus-dupe"
+    },
+    "daedalus-fs": {
+      "args": [],
+      "command": "/opt/daedalus/plugins/daedalus.fs/bin/daedalus-fs"
     },
     "daedalus-organize": {
-      "command": "/opt/daedalus/plugins/daedalus.organize/bin/daedalus-organize",
       "args": [],
-      "description": "Daedalus File Organizer (Go binary; plan by_type/by_date/by_size/by_ext + conflict preview (rename/skip/abort) + confirm_token-gated os.Rename via daedalus-tx organize.move adapter)"
+      "command": "/opt/daedalus/plugins/daedalus.organize/bin/daedalus-organize"
+    },
+    "daedalus-osstate": {
+      "args": [],
+      "command": "/opt/daedalus/plugins/daedalus.osstate/bin/daedalus-osstate"
+    },
+    "daedalus-pkg": {
+      "args": [],
+      "command": "/opt/daedalus/plugins/daedalus.pkg/bin/daedalus-pkg"
+    },
+    "daedalus-proc": {
+      "args": [],
+      "command": "/opt/daedalus/plugins/daedalus.proc/bin/daedalus-proc"
+    },
+    "daedalus-service": {
+      "args": [],
+      "command": "/opt/daedalus/plugins/daedalus.service/bin/daedalus-service"
+    },
+    "daedalus-shell": {
+      "args": [],
+      "command": "/opt/daedalus/plugins/daedalus.shell/bin/daedalus-shell"
+    },
+    "daedalus-snapshot": {
+      "args": [],
+      "command": "/opt/daedalus/plugins/daedalus.snapshot/bin/daedalus-snapshot"
+    },
+    "daedalus-sysinfo": {
+      "args": [],
+      "command": "/opt/daedalus/plugins/daedalus.sysinfo/bin/daedalus-sysinfo"
+    },
+    "daedalus-trace": {
+      "args": [],
+      "command": "/opt/daedalus/plugins/daedalus.trace/bin/daedalus-trace"
     },
     "daedalus-tx": {
-      "command": "/opt/daedalus/plugins/daedalus.tx/bin/daedalus-tx-mcp",
       "args": [],
-      "description": "Daedalus Transaction Capability Server (Go binary daedalus-tx-mcp; the single MCP write channel: tx_preview/tx_apply/tx_status/tx_list/tx_pending/tx_rollback, gated by /etc/daedalus/agent-autonomy.toml auto/confirm/human tiers; not the daedalus-tx CLI)"
+      "command": "/opt/daedalus/plugins/daedalus.tx/bin/daedalus-tx-mcp"
     }
   }
 }
