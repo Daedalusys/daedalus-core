@@ -11,6 +11,7 @@
 | 锚点约定 | 代码锚前缀 `daedalus-core/…` / `daedalus-sdk/…` / `daedalus-plugins/…` / `daedalus-agent/…` 指四仓平级布局下的各仓根;四仓**统一 MIT License**(2026-10-19 拍板, 暂定; 全 MIT 模式) |
 
 > **changelog**:
+> - 2026-12-14 (**被控端入场路径拍板**): 用户不必一次全量迁移。**最低配 = 1 台 daedalus-atomic(物理机或虚拟机)当控制面 + 其余机器只装 daedalus-agent**,先体验一部分能力(只读观测 + 受控变更,best-effort);满意之后**逐台**把 agent 换成 daedalus-atomic,最终可以全部是 atomic。因此:**agent 是入场形态,atomic 是升级形态**;控制面恒为 atomic(spec G8)。这条不改 §4「两产品互斥」(atomic 上强制卸载 agent),只补「用户怎么从 agent 走到 atomic」这条路径 —— 它决定 agent 侧能力不能按「临时凑合」定位:agent 承载的是**付费前的体验面**。
 > - 2026-11-16 (**P0.5 范围拍板**): 下方 2026-10-18 那条里的「§5.3 P0.5 加 Mobile Control UI 与 Plan Event 字段」**没有落地,也不纳入 P0.5** —— spec 全文无此段(全仓 grep「Mobile Control UI」只命中本文件那一行)。用户 2026-11-16 拍板:Mobile Control UI 不算 MVP,先归档,不在 P0.5 交付范围内。P0.5 的验收仍以 spec 的 G1(200 台 scale)+ G4(半成功整批停住)为准。Plan Event 字段同理:等真有消费方(UI / 外部观察者)再加,不预先造。
 > - 2026-10-19: spec v3.1 同步。2026-10-18 拍板 agent 落独立仓 `Daedalusys/daedalus-agent` (MIT), 不再落 `daedalus-core/cmd/daedalus-agent/`。VISION 同步:§4「三仓平级」改「四仓平级」+ §9 移除 `cmd/daedalus-agent/` 引用 + §10/§11 落点同步到新仓。spec 同步:§3 三仓拓扑改四仓拓扑;§5.2 issue `core#38` 落点改新仓。
 > - 2026-10-19 (license 拍板): **四仓统一 MIT License**(2026-10-19 拍板, 暂定;取代原 "agent 仓 MIT / 核心三仓 Apache-2.0" 双 License 模式)。LICENSE 文件已落四仓;plugin manifest `license` 字段从 `Apache-2.0` 切到 `MIT`(25 个 manifest 文件);测试夹具 `License: "Apache-2.0"` 改 `License: "MIT"`。商业化路径 = SaaS 控制面 + 企业支持。
@@ -120,6 +121,7 @@ OS 层早有这个文化:bootc/OSTree 让整个部署可一键原子回滚。Dae
 - **控制面节点必是 daedalus-atomic**(自维护、可字面保证)。它跑 `daedalus-host` + reconcile + Plan 调度器,是「事实汇总与批审点」。
 - **被控节点两种形态**:`daedalus-atomic`(用户已迁移,全部保证)或 `daedalus-agent`(异构宿主,best-effort)。**两种 kind 不抽象成同一种节点**(spec G8):`daedalus-host node list` 输出 `kind: daedalus-atomic | daedalus-agent`;Plan 调度按 kind 分桶。
 - **两产品互斥**(spec G7):daedalus-atomic 真机 `rpm -q daedalus-agent` 不存在;安装脚本从 atomic 节点上**强制卸载** agent。
+- **入场路径(2026-12-14 拍板)**:`daedalus-agent` 是**入场形态**,`daedalus-atomic` 是**升级形态**。最小可用拓扑 = 1 台 atomic(控制面,物理机或虚拟机均可)+ N 台 agent;用户满意后逐台把 agent 换成 atomic,最终全 atomic。两形态**并存期是常态而非过渡期** —— agent 侧要能独立撑起「一部分能力」(只读观测 + 受控变更,best-effort 回滚),它的体验质量就是付费前的口碑。
 - **入场券 ≠ 一等公民**:daedalus-agent 是「等命令 + 做」,**不是**「对账 + 收敛」(spec N5)。reconcile 在控制面。
 
 ### 运行时进程

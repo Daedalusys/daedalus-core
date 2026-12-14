@@ -50,7 +50,7 @@ Daedalusys/                    # 本仓 = daedalus-core (镜像编排 + 5 个 co
 │       ├── usr/lib/{sysusers,tmpfiles}.d/  # daedalus-signers 组 + /run/daedalus/{grants,pending,approvals}
 │       ├── usr/local/bin/            # daedalus CLI wrapper + daedalus-{host,audit,shell} 二进制
 │       └── etc/credstore/            # systemd LoadCredential placeholders
-├── examples/                  # mcp_client_config.json (8 个能力服务器条目;缺 service/snapshot/osstate/trace/proc/blueprint)
+├── examples/                  # mcp_client_config.json(14 个能力服务器条目;由 daedalus-host mcp-config 生成,勿手改)
 ├── tests/deno/                # 镜像外 Deno 测试: copilot 5 组 .test.ts + shellpolicy_contract.test.ts (Go↔Deno 跨语言契约)
 ├── tests/mcp/                 # 外部 AI 客户端接入演练: spike-ai-agent.sh + 报告器 + EVIDENCE/(量「agent 住在节点上」的事实)
 ├── base_image/                # VENDORED AlmaLinux/atomic-desktop fork (gitignored, own .git) — sync-daedalus.sh 落位目标

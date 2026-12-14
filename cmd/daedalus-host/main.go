@@ -106,6 +106,11 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		code := cmdBootc(stdout, stderr, args)
 		hostAudit("host_bootc", pluginDir, bootcAuditTarget(args), code)
 		return code
+	case "mcp-config":
+		// 按本机插件目录生成外部 AI 客户端的 MCP 配置(只读;不 spawn、不落文件)。
+		code := cmdMcpConfig(stdout, stderr, args, pluginDir)
+		hostAudit("host_mcp_config", pluginDir, "", code)
+		return code
 	case "inspect", "verify", "run-plugin", "render-unit":
 		id, tail, err := parseIDArgs(args)
 		if err != nil {
