@@ -21,11 +21,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/Daedalusys/daedalus-sdk/audit"
 	"github.com/Daedalusys/daedalus-sdk/plugin"
 )
 
@@ -67,13 +70,61 @@ func cmdMcpConfig(stdout, stderr io.Writer, args []string, root string) int {
 	for _, id := range skipped {
 		fmt.Fprintf(stderr, "daedalus-host: mcp-config: skip_degraded: %s\n", id)
 	}
-	text, err := renderMcpConfig(client, entries)
+	text, err := renderMcpConfig(client, entries, mcpAuditEnv(audit.DefaultLogPath()))
 	if err != nil {
 		fmt.Fprintf(stderr, "daedalus-host: mcp-config: %v\n", err)
 		return exitRuntime
 	}
 	fmt.Fprint(stdout, text)
 	return exitOK
+}
+
+// mcpAuditEnv 决定要不要给每个服务器配 DAEDALUS_AUDIT_LOG_PATH。
+//
+// 为什么必须配:能力服务器的审计走 SDK 的 audit.LogAudit,它**只认系统路径**
+// (/var/log/daedalus/audit.jsonl),没有 $HOME 回退 —— 那个回退只在 copilot
+// 插件里(copilot#189)。客户端用自己的低权限账号直连服务器时,系统目录写不进去,
+// 每次工具调用都会 stderr 一行「审计写入失败: permission denied」,**链上一条不留**
+// (2026-12-14 容器内实测:root 跑落 1 条,普通用户跑 0 条)。口径与 copilot 的
+// resolveAuditPath 对齐:系统链写不进去 → 回退到当前用户的
+// ~/.local/share/daedalus/audit.jsonl。
+//
+// 调用方已显式设了 DAEDALUS_AUDIT_LOG_PATH 时原样继承,不覆盖它的意图。
+// 返回空 map 表示"用系统链",此时配置里不出现任何 env。
+func mcpAuditEnv(systemPath string) map[string]string {
+	if os.Getenv(audit.EnvLogPath) != "" {
+		return nil
+	}
+	if dirWritable(filepath.Dir(systemPath)) {
+		return nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	return map[string]string{authEnvLogPath: filepath.Join(home, ".local", "share", "daedalus", "audit.jsonl")}
+}
+
+// authEnvLogPath 是 SDK 审计路径覆盖变量名(audit.EnvLogPath 的同值常量,
+// 单独列出便于测试注入;两者漂移由单测钉住)。
+const authEnvLogPath = "DAEDALUS_AUDIT_LOG_PATH"
+
+// dirWritable 用"写一个探针文件再删掉"判目录可写(与 copilot 的
+// directoryWritable 同一手法;探针名带 pid + 纳秒时间戳避免并发互踩)。
+// 目录不存在时先按 SDK LogAudit 的同一手法建出来 —— 审计目录是由**写方**
+// 创建的(root 首次写审计时建),判定口径必须与实际写入一致,否则会把
+// 「root 能写」误判成「不可写」而错误地回退到 $HOME。
+func dirWritable(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	_ = os.MkdirAll(dir, 0o755)
+	probe := filepath.Join(dir, fmt.Sprintf(".daedalus-host-probe-%d-%d", os.Getpid(), time.Now().UnixNano()))
+	if err := os.WriteFile(probe, nil, 0o644); err != nil {
+		return false
+	}
+	_ = os.Remove(probe)
+	return true
 }
 
 // parseMcpConfigArgs 解析 --client <name>(缺省 claude-code)。未知旗标、
@@ -144,25 +195,34 @@ func collectMcpServers(root string) ([]mcpServerEntry, []string, error) {
 
 // renderMcpConfig 按客户端形状渲染配置。JSON 走 map(键序由 encoding/json 排序保证
 // 确定性);TOML 手写最小子集(command/args),不引入 TOML 依赖。
-func renderMcpConfig(client string, entries []mcpServerEntry) (string, error) {
+// auditEnv 非空时,每个服务器都带上这组环境变量(见 mcpAuditEnv)。
+func renderMcpConfig(client string, entries []mcpServerEntry, auditEnv map[string]string) (string, error) {
 	switch client {
 	case mcpClientClaudeCode:
 		servers := map[string]any{}
 		for _, e := range entries {
-			servers[e.Name] = map[string]any{
+			srv := map[string]any{
 				"command": e.Cmd,
 				"args":    nonNilArgs(e.Args),
 			}
+			if len(auditEnv) > 0 {
+				srv["env"] = auditEnv
+			}
+			servers[e.Name] = srv
 		}
 		return marshalJSON(map[string]any{"mcpServers": servers})
 	case mcpClientOpencode:
 		servers := map[string]any{}
 		for _, e := range entries {
 			cmd := append([]string{e.Cmd}, e.Args...)
-			servers[e.Name] = map[string]any{
+			srv := map[string]any{
 				"type":    "local",
 				"command": cmd,
 			}
+			if len(auditEnv) > 0 {
+				srv["environment"] = auditEnv
+			}
+			servers[e.Name] = srv
 		}
 		return marshalJSON(map[string]any{
 			"$schema": "https://opencode.ai/config.json",
@@ -180,12 +240,29 @@ func renderMcpConfig(client string, entries []mcpServerEntry) (string, error) {
 				}
 				fmt.Fprintf(&sb, "args = [%s]\n", strings.Join(quoted, ", "))
 			}
+			if len(auditEnv) > 0 {
+				fmt.Fprintf(&sb, "env = { %s }\n", tomlInlineTable(auditEnv))
+			}
 			sb.WriteString("\n")
 		}
 		return sb.String(), nil
 	default:
 		return "", fmt.Errorf("unknown_client: %s", client)
 	}
+}
+
+// tomlInlineTable 渲染 TOML 内联表(键按字典序,保证输出稳定)。
+func tomlInlineTable(m map[string]string) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s = %s", k, strconv.Quote(m[k])))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // marshalJSON 渲染稳定缩进的 JSON(键序由 encoding/json 的 map 键排序保证)。

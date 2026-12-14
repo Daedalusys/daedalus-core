@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Daedalusys/daedalus-sdk/audit"
 	"github.com/Daedalusys/daedalus-sdk/plugin"
 )
 
@@ -196,4 +197,77 @@ func keysOf[T any](m map[string]T) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// TestMcpAuditEnv_SystemChainWritable 系统链可写时不配任何 env(配置里不出现 env 段)。
+func TestMcpAuditEnv_SystemChainWritable(t *testing.T) {
+	t.Setenv(audit.EnvLogPath, "")
+	dir := t.TempDir()
+	if got := mcpAuditEnv(filepath.Join(dir, "audit.jsonl")); len(got) != 0 {
+		t.Fatalf("系统链可写时不该配 env,got=%v", got)
+	}
+}
+
+// TestMcpAuditEnv_FallsBackToHome 系统链写不进去时回退到当前用户的 $HOME 链,
+// 与 copilot 的 resolveAuditPath 同口径 —— 这是客户端以低权限账号直连时
+// 「MCP 调用还进不进哈希链」的关键。
+func TestMcpAuditEnv_FallsBackToHome(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root 能写任何目录,构造不出不可写场景")
+	}
+	t.Setenv(audit.EnvLogPath, "")
+	locked := t.TempDir()
+	if err := os.Chmod(locked, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	got := mcpAuditEnv(filepath.Join(locked, "audit.jsonl"))
+	want := filepath.Join(home, ".local", "share", "daedalus", "audit.jsonl")
+	if got[authEnvLogPath] != want {
+		t.Fatalf("回退路径=%q, want %q", got[authEnvLogPath], want)
+	}
+	if authEnvLogPath != audit.EnvLogPath {
+		t.Fatalf("常量与 SDK 的变量名漂移: %q != %q", authEnvLogPath, audit.EnvLogPath)
+	}
+}
+
+// TestMcpAuditEnv_CallerOverrideWins 调用方已显式指定审计路径时原样继承,不覆盖。
+func TestMcpAuditEnv_CallerOverrideWins(t *testing.T) {
+	t.Setenv(audit.EnvLogPath, "/tmp/daedalus-probe/audit.jsonl")
+	if got := mcpAuditEnv("/proc/daedalus-nonexistent/audit.jsonl"); len(got) != 0 {
+		t.Fatalf("调用方已指定路径时不该配 env,got=%v", got)
+	}
+}
+
+// TestRenderMcpConfig_EmitsAuditEnv 渲染层:审计 env 非空时,每个服务器都带上
+// 这组变量(claude-code/codex 用 env,opencode 用 environment)。
+// 决策逻辑本身在 mcpAuditEnv 的用例里单独覆盖(那里能注入路径)。
+func TestRenderMcpConfig_EmitsAuditEnv(t *testing.T) {
+	entries := []mcpServerEntry{{Name: "daedalus-fs", Cmd: "/opt/x/daedalus-fs"}}
+	env := map[string]string{authEnvLogPath: "/var/home/u/.local/share/daedalus/audit.jsonl"}
+
+	claude, err := renderMcpConfig(mcpClientClaudeCode, entries, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(claude, `"env"`) || !strings.Contains(claude, "DAEDALUS_AUDIT_LOG_PATH") {
+		t.Errorf("claude-code 形状缺 env:\n%s", claude)
+	}
+	oc, err := renderMcpConfig(mcpClientOpencode, entries, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(oc, `"environment"`) || !strings.Contains(oc, "DAEDALUS_AUDIT_LOG_PATH") {
+		t.Errorf("opencode 形状缺 environment:\n%s", oc)
+	}
+	codex, err := renderMcpConfig(mcpClientCodex, entries, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(codex, "env = { DAEDALUS_AUDIT_LOG_PATH = ") {
+		t.Errorf("codex 形状缺 env 行:\n%s", codex)
+	}
 }

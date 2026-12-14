@@ -29,7 +29,7 @@ Daedalus 的能力服务器有两套边界,平时由 systemd 单元同时给到;
 |---|---|---|
 | 路径边界(`/home`、`/var/log`、`/tmp` 等) | `policy.toml [fs].allowed_dirs` + `pathguard` | **在**(服务进程内强制,越界返回 `Access denied`) |
 | 命令白名单(16 条 + 二进制目录 + 参数规则) | `policy.toml [shell]` + `shellpolicy` | **在**(越界 rc=126,超时 rc=124,不是静默失败) |
-| 哈希链审计 | `daedalus-audit` CLI(所有写入唯一入口) | **在**(见 §4 的落点) |
+| 哈希链审计 | `daedalus-audit` CLI(所有写入唯一入口) | **有条件在**:能力服务器只写系统链,非 root 客户端需配 `DAEDALUS_AUDIT_LOG_PATH`(§4.2) |
 | 进程身份隔离(DynamicUser) | systemd 单元 | **不在**(进程就是客户端用户的进程) |
 | 文件系统围栏(Landlock) | `.service.d/landlock.conf` | **不在** |
 | 系统调用过滤(seccomp) | `.service.d/landlock.conf` | **不在** |
@@ -61,8 +61,10 @@ daedalus-host mcp-config --client codex        # ~/.codex/config.toml 的 [mcp_s
 (`daedalus.copilot` 是 CLI,不是 MCP 服务器,不会出现),
 输出的 `command` 是**本机绝对路径**,`args` 取自 manifest 的 `entrypoint`。
 
-它**不输出任何 `env`** —— 特别是不写 `ALLOW_COMMANDS`:那个变量是**整体替换**语义
+它**不输出白名单类环境变量** —— 特别是不写 `ALLOW_COMMANDS`:那个变量是**整体替换**语义
 (`policy.toml` 明确 REPLACE 而非并集),写进配置等于让客户端拿一份过期白名单覆盖生产策略。
+唯一会输出的是 `DAEDALUS_AUDIT_LOG_PATH`,且**只在当前账号写不进系统审计目录时**
+(见 §4.2)—— 不配它,非 root 客户端的 MCP 调用一条都不会进哈希链。
 
 本版生成 **14 个**服务器(2026-11-20 的接入演练时是 13 个,当时 `daedalus.tx` 还没接 MCP)。
 degraded 插件不会进配置(stderr 里会点名 `skip_degraded: <id>`)。
@@ -194,17 +196,46 @@ MCP 工具名形如 `mcp__<server>__<tool>`,`mcp__<server>__*` 可整台放行/�
 
 ## 4. 审计覆盖范围
 
+### 4.1 哪些动作进链
+
 | 动作 | 进哈希链? | 落点 |
 |---|---|---|
-| 能力服务器工具调用(读写都算) | **进** | `/var/log/daedalus/audit.jsonl`(root);普通用户回退到 `~/.local/share/daedalus/audit.jsonl` |
+| 能力服务器工具调用(读、写都算) | **进** | 见 §4.2 的落点规则 |
 | 事务通道(`daedalus.tx`)每一步 | **进** | 同上,额外盖 TxID/TxStep |
 | `daedalus-host` 子命令 | **进** | 同上(`host_*`),写失败静默不影响退出码 |
 | copilot CLI 的每次翻译/确认/拒绝 | **进** | 同上 |
 | **客户端自带的 shell / 读写 / 抓网页** | **不进** | 与 Daedalus 无关的进程,链上没有它的位置 |
 
-> 核对命令:`sudo daedalus-audit verify --log-path /var/log/daedalus/audit.jsonl`。
-> 普通用户身份写的链在 `~/.local/share/daedalus/audit.jsonl`(v0.1.1 之前会静默丢,已修,实机证据见
-> `tests/real-machine/logs/2026-12-13-nonroot-audit/`)。
+### 4.2 落点规则:系统链 vs 用户链
+
+| 谁在写 | 落点 | 说明 |
+|---|---|---|
+| root | `/var/log/daedalus/audit.jsonl` | 系统链,所有写者共用一条 |
+| copilot CLI(非 root) | `~/.local/share/daedalus/audit.jsonl` | copilot 自己有 `$HOME` 回退(v0.1.1 修,core#189) |
+| **能力服务器(非 root)** | **写不进去 → 静默失败** | 见下 |
+
+**实测(2026-12-14,镜像容器内,`daedalus-sysinfo` 走完整 MCP 握手 + 一次 `os_release`)**:
+
+```
+root 跑      → /var/log/daedalus/audit.jsonl 落 1 条
+普通用户跑    → 工具调用成功,stderr: daedalus-sysinfo: 审计写入失败: audit: 打开日志文件失败:
+                open /var/log/daedalus/audit.jsonl: permission denied
+                链上 0 条新增
+普通用户 + DAEDALUS_AUDIT_LOG_PATH=<可写路径>
+             → 落在该用户自己的文件里,链 intact
+```
+
+原因:能力服务器的审计走 SDK 的 `audit.LogAudit`,它**只认系统路径**,没有 `$HOME` 回退 ——
+那个回退只在 copilot 插件里(core#189 给 copilot 补的)。**客户端用自己的低权限账号直连时,
+MCP 调用默认一条都不进哈希链**,而且只在 stderr 留一行,工具本身照常返回成功。
+
+**`daedalus-host mcp-config` 已经处理了这一条**:生成配置时如果当前账号写不进系统审计目录,
+它会给每个服务器配 `DAEDALUS_AUDIT_LOG_PATH=<该账号家目录>/.local/share/daedalus/audit.jsonl`
+(与 copilot 的口径一致);系统链写得进时不配任何 `env`。
+**用运行客户端的那个账号生成配置** —— 路径是按生成时的家目录算的。
+
+> 核对命令:`sudo daedalus-audit verify --log-path /var/log/daedalus/audit.jsonl`
+> (普通用户链在 `~/.local/share/daedalus/audit.jsonl`)。
 
 ---
 
@@ -222,6 +253,10 @@ MCP 工具名形如 `mcp__<server>__<tool>`,`mcp__<server>__*` 可整台放行/�
    行为差异未实测。
 5. **`daedalus-host --help` 的用法文案还没有 `mcp-config` 这一行**:用法文本在 SDK 的 locale 表里,
    加一行要走一次 SDK 发版 + 跨仓钉版本升级,留给下一次 SDK 发布顺带完成。
+6. **能力服务器的审计写入没有 `$HOME` 回退**(只有 copilot 有,core#189):客户端以非 root 跑时,
+   默认配置下 MCP 调用**全部不进哈希链**,只在 stderr 留一行。`mcp-config` 生成的配置已经
+   带上了回退路径,但**服务端本身**的缺口还在(换别的接入方式、或者不经过生成器时就又没了)——
+   已开 [core#252](https://github.com/Daedalusys/daedalus-core/issues/252) 跟踪。
 
 ---
 
