@@ -154,6 +154,19 @@ daedalus-host mcp-config | <过滤掉上面 6 个有写工具的 server>
 **受限写型** —— 全量 14 个,但把账户换成低权限用户,并在客户端侧关掉一切自带工具(§3.3)。
 写操作是否放行交给 `daedalus.tx` 的档位表:`confirm` 档要条子、`human` 档要人批准。
 
+**但 `daedalus.tx` 有一个前置条件常被忽略**:条子的用量账本**不许落在用户 `$HOME` 下**
+(`apply_grant.go` 的 `rejectUsageUnderHome`:HOME 下的账本属主就是调用者,自己截断再重连
+就能把 `max_uses` 归零),落在 HOME 下会 **fail-closed 拒绝执行**(启动时 stderr 一行
+「条子用量折叠失败(第二档将 fail-closed)」)。
+
+- 真实节点上没问题:`/var/lib/daedalus/tx` 由 `tmpfiles.d/daedalus.conf` 建成 `1777`,
+  `dirs.TxRoot()` 优先取它,账本不在 HOME 下;
+- **容器 / 没有 `systemd-tmpfiles` 的环境**里这个目录不存在,解析链回退到
+  `~/.local/share/daedalus/tx` → 被上面那条规则拒绝,`tx_apply` 的 confirm 档不可用。
+  这种环境请用 `DAEDALUS_TX_DIR=<非 HOME 的可写绝对路径>` 显式指定。
+  (实测:2026-12-14 容器内 14 个服务器全部可连、`fs.write_file` 带审计成功,
+  但 `daedalus.tx` 启动即打这条告警。)
+
 ### 3.3 必须禁用的客户端自带工具(逐项)
 
 **不是「deny bash」,是逐项枚举。** 实测:deny 掉 `bash`/`edit`/`write`/`webfetch`/`task` 之后,
@@ -284,6 +297,9 @@ stderr  = daedalus-fs: 审计写入失败: …permission denied
    默认配置下 MCP 调用**全部不进哈希链**,只在 stderr 留一行。`mcp-config` 生成的配置已经
    带上了回退路径,但**服务端本身**的缺口还在(换别的接入方式、或者不经过生成器时就又没了)——
    已开 [core#252](https://github.com/Daedalusys/daedalus-core/issues/252) 跟踪。
+7. **`daedalus.tx` 在没有 `systemd-tmpfiles` 的环境里不可写**:条子用量账本不许落在 `$HOME` 下,
+   容器里 `/var/lib/daedalus/tx` 不存在就会回退到 `$HOME` 并 fail-closed(见 §3.2)。
+   真实节点不受影响(该目录由 tmpfiles 建)。
 
 ---
 
@@ -296,8 +312,15 @@ daedalus-host mcp-config | python3 -c 'import json,sys; d=json.load(sys.stdin); 
 
 # 整条链:演练脚本(需要 opencode CLI + 一个模型 provider)
 bash tests/mcp/spike-ai-agent.sh
+
+# 协议级端到端(不烧模型;按生成器配置拉起全部服务器 + 一次诊断 + 一次带审计的写)
+bash tests/mcp/spike-mcp-config-e2e.sh
 ```
 
 演练的历史结论(`tests/mcp/EVIDENCE/2026-11-20-ai-agent-on-node.md`):
 「接入是通的:一个真实 AI 客户端能 stdio 连上 13 个服务器,发现工具、调用、拿结果,
 不需要改产品代码。」
+
+按生成器配置接入的实测(`tests/mcp/EVIDENCE/2026-12-14-mcp-config-e2e.md`):
+**14 个服务器 / 50 个工具全部可连、一次诊断成功、一次带审计的写落链且 `hash chain intact`**,
+落点由生成器给的 `DAEDALUS_AUDIT_LOG_PATH` 决定(非 root 时自动回退到该用户家目录)。
