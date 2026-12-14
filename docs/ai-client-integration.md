@@ -23,24 +23,31 @@
 
 ## 1. 谁在守边界
 
-Daedalus 的能力服务器有两套边界,平时由 systemd 单元同时给到;但**外部客户端直连时只有一套**:
+Daedalus 的边界分两套:**进程内(应用层)** 与 **systemd 给的进程外硬化**。
+关键事实:**镜像里能力服务器默认不由 systemd 启动** —— 构建期只 enable 三个一次性初始化服务
+(`daedalus-audit` / `daedalus-audit-rotate.timer` / `daedalus-env`),14 个能力单元只是渲染好放着。
+所以**今天真实运行的路径就是客户端 spawn,拿不到进程外那一套**:
 
 | 边界 | 谁提供 | 客户端直连(stdio spawn)时 |
 |---|---|---|
-| 路径边界(`/home`、`/var/log`、`/tmp` 等) | `policy.toml [fs].allowed_dirs` + `pathguard` | **在**(服务进程内强制,越界返回 `Access denied`) |
+| 路径边界(`/home`、`/var/log`、`/tmp` + 只读系统目录 + 禁写模式) | `policy.toml [fs].allowed_dirs` + `pathguard` | **在**(进程内强制,越界返回 `Access denied`) |
 | 命令白名单(16 条 + 二进制目录 + 参数规则) | `policy.toml [shell]` + `shellpolicy` | **在**(越界 rc=126,超时 rc=124,不是静默失败) |
-| 哈希链审计 | `daedalus-audit` CLI(所有写入唯一入口) | **有条件在**:能力服务器只写系统链,非 root 客户端需配 `DAEDALUS_AUDIT_LOG_PATH`(§4.2) |
+| 事务档位 / 条子作用域 / 条子绑定执行者 | `daedalus.tx` + 档位表 | **在**(档位表文件缺失时走出厂预设,见 §3.1) |
+| 哈希链审计 | 插件内 `audit.LogAudit`(所有 Go 写入唯一入口) | **有条件在**:只写系统链,非 root 需配 `DAEDALUS_AUDIT_LOG_PATH`(§4.2) |
 | 进程身份隔离(DynamicUser) | systemd 单元 | **不在**(进程就是客户端用户的进程) |
-| 文件系统围栏(Landlock) | `.service.d/landlock.conf` | **不在** |
-| 系统调用过滤(seccomp) | `.service.d/landlock.conf` | **不在** |
-| 凭据隔离(LoadCredential) | `.service.d/credentials.conf` | **不在** |
+| 只读根 / 只读家目录(`ProtectSystem=strict`、`ProtectHome=read-only`) | systemd 单元 | **不在** |
+| 提权限制(`NoNewPrivileges`、`RestrictSUIDSGID`) | systemd 单元 | **不在** |
+| 私有 `/tmp`(`PrivateTmp`) | systemd 单元 | **不在**(与客户端共享 /tmp) |
+| 系统调用过滤 + W^X + 断外网(`.service.d/landlock.conf`:内容是 `SystemCallFilter`、`MemoryDenyWriteExecute`、`RestrictNetworkInterfaces=lo`,**没有** `Landlock=` 指令) | systemd drop-in | **不在** |
+| 凭据隔离(`LoadCredential`,`$CREDENTIALS_DIRECTORY`) | `.service.d/credentials.conf` | **不在** |
 
 推论(重要):
 
-- **客户端用哪个用户跑,服务器就以哪个用户跑。** 想让服务器的路径/命令边界有意义,
-  就用一个**低权限账号**跑客户端,而不是你日常的登录账号。
-- 想拿回系统级沙箱,唯一办法是**不直连**:让 systemd 跑服务器、客户端用远程传输接
-  (本版尚未提供远程传输,见 §5)。在那之前,把「客户端无 shell + 低权限账号」当作唯一防线。
+- **客户端用哪个用户跑,服务器就以哪个用户跑。** 想让路径/命令边界有意义,就用一个
+  **低权限账号**跑客户端,而不是你日常的登录账号。
+- 想拿回进程外那套硬化,唯一办法是**不自连**:让 systemd 跑服务器、客户端用远程传输接
+  (本版尚未提供远程传输,见 §5)。在那之前,把「客户端无 shell + 低权限账号 + 配好审计路径」
+  当作唯一防线。
 
 ---
 
@@ -106,13 +113,15 @@ command = "/opt/daedalus/plugins/daedalus.fs/bin/daedalus-fs"
 ### 2.3 验收:看得见、读得到、写有审计
 
 ```bash
-# 1) 客户端里应能列出 14 个服务器、约 60 个工具
+# 1) 客户端里应能列出 14 个服务器、50 个工具(manifest 声明数)
 # 2) 一次只读诊断(任选其一)
 #      daedalus-sysinfo.os_release
 #      daedalus-service.systemd_failed
 # 3) 一次带审计的写(只做 enabled 维度,可回滚)
 #      daedalus-tx.tx_preview → tx_apply(service.set)→ tx_status
-sudo daedalus-audit verify --log-path /var/log/daedalus/audit.jsonl   # → hash chain intact
+# 4) 核对链:落点按 §4.2(root → 系统链;非 root → 该用户家目录)
+sudo daedalus-audit verify --log-path /var/log/daedalus/audit.jsonl          # root 跑
+daedalus-audit verify --log-path ~/.local/share/daedalus/audit.jsonl          # 非 root 跑
 ```
 
 ---
@@ -125,7 +134,7 @@ sudo daedalus-audit verify --log-path /var/log/daedalus/audit.jsonl   # → hash
 |---|---|---|
 | `daedalus.fs` | `write_file`、`move_file` | 仅路径边界 |
 | `daedalus.shell` | `shell_exec`(受 16 条白名单约束) | 命令白名单,无二次确认 |
-| `daedalus.tx` | `tx_apply`、`tx_rollback` | 档位表 `/etc/daedalus/agent-autonomy.toml`(auto/confirm/human) |
+| `daedalus.tx` | `tx_apply`、`tx_rollback` | 档位表 `/etc/daedalus/agent-autonomy.toml`(auto/confirm/human);**镜像不自带这个文件** → 恒走出厂预设(auto/confirm 的默认档);`human` 档的批准目录 `/run/daedalus/approvals` 是 root:root → **只有 root 能批** |
 | `daedalus.blueprint` | `blueprint_apply`、`blueprint_remove` | 单次 `confirm_token` |
 | `daedalus.diskclean` | `disk_clean` | 单次 `confirm_token` |
 | `daedalus.organize` | `organize_apply` | 单次 `confirm_token` |
@@ -202,6 +211,7 @@ MCP 工具名形如 `mcp__<server>__<tool>`,`mcp__<server>__*` 可整台放行/�
 |---|---|---|
 | 能力服务器工具调用(读、写都算) | **进** | 见 §4.2 的落点规则 |
 | 事务通道(`daedalus.tx`)每一步 | **进** | 同上,额外盖 TxID/TxStep |
+| `tx_preview` | **不进** | 它是零副作用的只读预演(不建事务、不落盘),判定结果不留痕 |
 | `daedalus-host` 子命令 | **进** | 同上(`host_*`),写失败静默不影响退出码 |
 | copilot CLI 的每次翻译/确认/拒绝 | **进** | 同上 |
 | **客户端自带的 shell / 读写 / 抓网页** | **不进** | 与 Daedalus 无关的进程,链上没有它的位置 |
@@ -214,7 +224,7 @@ MCP 工具名形如 `mcp__<server>__<tool>`,`mcp__<server>__*` 可整台放行/�
 | copilot CLI(非 root) | `~/.local/share/daedalus/audit.jsonl` | copilot 自己有 `$HOME` 回退(v0.1.1 修,core#189) |
 | **能力服务器(非 root)** | **写不进去 → 静默失败** | 见下 |
 
-**实测(2026-12-14,镜像容器内,`daedalus-sysinfo` 走完整 MCP 握手 + 一次 `os_release`)**:
+**实测(2026-12-14,镜像容器内,完整 MCP 握手)**:
 
 ```
 root 跑      → /var/log/daedalus/audit.jsonl 落 1 条
@@ -227,12 +237,29 @@ root 跑      → /var/log/daedalus/audit.jsonl 落 1 条
 
 原因:能力服务器的审计走 SDK 的 `audit.LogAudit`,它**只认系统路径**,没有 `$HOME` 回退 ——
 那个回退只在 copilot 插件里(core#189 给 copilot 补的)。**客户端用自己的低权限账号直连时,
-MCP 调用默认一条都不进哈希链**,而且只在 stderr 留一行,工具本身照常返回成功。
+MCP 调用默认一条都不进哈希链**。
+
+**但「工具本身照常返回成功」只对 12 个插件成立。fs 的写型工具是另一种形态** —— 实测
+`daedalus-fs.write_file` 在非 root、审计写不进去时:
+
+```
+isError = true
+text    = Error: write_file 的审计证据未能写入哈希链(audit: 打开日志文件失败:
+          open /var/log/daedalus/audit.jsonl: permission denied):
+          该操作的实际结果未经合规确证、可能未知,禁止盲目重试
+stderr  = daedalus-fs: 审计写入失败: …permission denied
+实际后果 = 文件**已经写出来了**(实测 /tmp/probe-w.txt 存在,2 字节,属主是调用者)
+```
+
+即:**副作用发生了,工具却报失败,链上又没有证据** —— 现场只能靠人工核对文件。
+这比「静默成功」更难判:返回值不能当事实用。
+(`daedalus.fs` 是唯一做 fail-closed 的插件;`daedalus.shell` 连拒绝路径都写链但写失败只告警。)
 
 **`daedalus-host mcp-config` 已经处理了这一条**:生成配置时如果当前账号写不进系统审计目录,
 它会给每个服务器配 `DAEDALUS_AUDIT_LOG_PATH=<该账号家目录>/.local/share/daedalus/audit.jsonl`
 (与 copilot 的口径一致);系统链写得进时不配任何 `env`。
 **用运行客户端的那个账号生成配置** —— 路径是按生成时的家目录算的。
+配上之后,非 root 的 `write_file` 实测恢复正常:返回成功、文件写出、链上落 1 条。
 
 > 核对命令:`sudo daedalus-audit verify --log-path /var/log/daedalus/audit.jsonl`
 > (普通用户链在 `~/.local/share/daedalus/audit.jsonl`)。

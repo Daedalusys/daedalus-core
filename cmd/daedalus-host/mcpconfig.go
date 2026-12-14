@@ -5,10 +5,15 @@
 //     (镜像内 /opt/daedalus/plugins,开发态任意目录),手抄样例必然对不上;
 //   - 手抄 ALLOW_COMMANDS 更危险:policy.toml 的 ALLOW_COMMANDS 是**整体替换**
 //     语义(REPLACE 而非并集),样例里写死一份等于让用户复制一份会覆盖生产白名单
-//     的配置,policy 一升级样例即过期。本命令因此**不输出任何 env**。
+//     的配置,policy 一升级样例即过期。本命令因此**不输出白名单类 env**。
 //
-// 纪律与宿主其它子命令一致:只读 manifest 与目录,不 spawn、不落文件,
+// 唯一会输出的是 DAEDALUS_AUDIT_LOG_PATH:能力服务器的审计走 SDK audit.LogAudit,
+// 只认系统路径、没有 $HOME 回退,客户端用低权限账号直连时每次工具调用都写不进
+// 哈希链(见 mcpAuditEnv 的注释与实测)。系统链写得进时不输出任何 env。
+//
+// 纪律与宿主其它子命令一致:只读 manifest 与目录,不 spawn、不改任何配置;
 // 生成的配置由调用方自行重定向/合并(宿主绝不替客户端改配置)。
+// 唯一的写动作是判定「审计目录可写吗」时的探针文件(写完即删)与必要的建目录。
 //
 // 输出面向机器:成功时 stdout 是配置片段(JSON 或 TOML);
 // 失败时 stderr 是稳定错误码(unknown_client / unknown_flag / unexpected_arg /
