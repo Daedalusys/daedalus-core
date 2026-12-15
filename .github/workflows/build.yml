@@ -931,6 +931,14 @@ jobs:
           echo "checkout 五次都失败" >&2
           exit 1
 
+      - name: Clean stale qcow2 in runner workspace
+        # runner 的工作目录跨 run 持久化:上一次 run 留下的半截 qcow2 会一直躺在
+        # $workspace/qcow2 里(2026-12-15 实测:被取消的那次 artifact 下载留下
+        # 255 MB 的残留文件)。取件步骤按「最新」挑,但目录里混着旧残留时,
+        # 谁是谁就说不清了 —— 先清空,让这一步只可能拿到本次 run 的东西。
+        shell: bash
+        run: rm -rf "${{ github.workspace }}/qcow2"
+
       - name: Fetch qcow2 from Release asset (fast path)
         # artifact 走 blob.core.windows.net:在自托管 runner(经 mihomo 代理)上实测
         # 只有 ~60 KB/s,1.27 GB 要 5 小时,会把本 job 的 180 分钟预算烧光
@@ -989,8 +997,14 @@ jobs:
           # run 的产物串到这一次。指纹机制管同一 run 内的复用,这里管跨 run。
           VERIFY_WORK: ${{ github.workspace }}/verify-out-${{ github.run_id }}
         run: |
-          qcow2="$(find "${{ github.workspace }}/qcow2" -name '*.qcow2' -type f | head -1)"
-          [ -n "$qcow2" ] || { echo "ERROR: 没有拿到 qcow2(Release 资产与 artifact 两条路都失败)"; exit 1; }
+          # 取**最新**的一份(按 mtime):$workspace/qcow2 里除了本次取到的文件,
+          # 还可能躺着历史 run 的残留 —— find 的枚举顺序下,旧残留会排在前面
+          # (2026-12-15 实测:255 MB 的残file 被 `find | head -1` 选中,引导进
+          # emergency mode)。候选全部列出来,有歧义要看得见。
+          mapfile -t cands < <(find "${{ github.workspace }}/qcow2" -name '*.qcow2' -type f -printf '%T@ %p\n' | sort -rn | cut -d' ' -f2-)
+          [ "${#cands[@]}" -ge 1 ] || { echo "ERROR: 没有拿到 qcow2(Release 资产与 artifact 两条路都失败)"; exit 1; }
+          for c in "${cands[@]}"; do echo "候选: $(stat -c '%y %s' "$c") $c"; done
+          qcow2="${cands[0]}"
           # sudo 会清环境变量,VERIFY_WORK 必须显式透传
           sudo VERIFY_WORK="$VERIFY_WORK" bash tests/real-machine/bootc-verify.sh --qcow2 "$qcow2"
 
