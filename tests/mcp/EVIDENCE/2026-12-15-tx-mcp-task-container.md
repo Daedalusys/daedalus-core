@@ -8,7 +8,7 @@
 
 | 项 | 值 |
 |---|---|
-| 镜像 | `ghcr.io/daedalusys/daedalus-os:45e6c145746977e8b0cfea1bc5e13a68d36909c6`(core main 的合并提交 #255) |
+| 镜像 | `ghcr.io/daedalusys/daedalus-os:e826a33e43dc03509bc1c097de2eb27bb938bc57`(core main:plugins v0.9.4 = #255 的 tx kind 接入 + #257 的失败分支 tx id 修复) |
 | 镜像内二进制 | `/opt/daedalus/plugins/daedalus.tx/bin/daedalus-tx-mcp`(从镜像抽出后直接在宿主跑) |
 | 宿主 | 本机(`Intel Core i7-3632QM`,**不支持 x86-64-v3**) |
 | 形态 | 宿主进程;配置与落点全部用环境变量指到临时目录 |
@@ -25,7 +25,7 @@
 ```bash
 # 1) 取镜像(需 ghcr 登录)
 GH_TOKEN=$(gh auth token) | podman login ghcr.io -u "$(gh api user --jq .login)" --password-stdin
-podman pull ghcr.io/daedalusys/daedalus-os:45e6c145746977e8b0cfea1bc5e13a68d36909c6
+podman pull ghcr.io/daedalusys/daedalus-os:e826a33e43dc03509bc1c097de2eb27bb938bc57
 
 # 2) 抽出镜像内二进制与策略文件
 podman create --name tmpx2 ghcr.io/daedalusys/daedalus-os:45e6c14...
@@ -311,5 +311,5 @@ daedalus.tx tx_apply proposed | kind=container name=web           tier=human sco
 
 - 设计稿:`docs/superpowers/specs/2026-12-15-tx-mcp-task-container-design.md`
 - 实施计划:`docs/superpowers/plans/2026-12-15-tx-mcp-task-container-kinds.md`
-- 插件仓 PR:Daedalusys/daedalus-plugins#104(release v0.9.3)
-- core PR:Daedalusys/daedalus-core#255(升 pin 到 plugins 0.9.3 + 文档订正)
+- 插件仓 PR:Daedalusys/daedalus-plugins#104(release v0.9.3,tx kind 接入)/ #105(release v0.9.4,失败分支保留 tx id)
+- core PR:Daedalusys/daedalus-core#255(升 pin 到 plugins 0.9.3 + 文档订正)/ #257(升 pin 到 plugins 0.9.4)
