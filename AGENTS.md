@@ -91,7 +91,7 @@ CodeGraph indexes `tests/` and tracked root files (`base_image/` is gitignored).
 | `daedalus-host` | Go binary | `cmd/daedalus-host/` (镜像态 `usr/local/bin/daedalus-host`) | 插件 list/inspect/verify/run-plugin/render-unit;**非父进程,零 spawn**;`paths.go` / `paths_demo.go` build-tag 互斥(dev 路径重写仅 demo 编译期常驻) |
 | `daedalus-audit` | Go binary | `cmd/daedalus-audit/` (镜像态 `usr/local/bin/`) | 哈希链审计 CLI;所有审计写入唯一入口 |
 | `daedalus-tx` | Go binary | `cmd/daedalus-tx/` | 事务 CLI;`begin`→`propose`→`apply`→`rollback`;service/package/task/container 适配器;user-scope-only (service/task/container-rootless) / root-only (package) euid 守门;**与插件 `daedalus.tx` 的 `bin/daedalus-tx-mcp` 是两回事** |
-| `daedalus.tx` | Go binary (插件) | `../daedalus-plugins/tx/cmd/daedalus-tx-mcp/` (镜像态 `opt/daedalus/plugins/daedalus.tx/bin/daedalus-tx-mcp`) | MCP 侧唯一写通道;7 工具 `tx_preview`/`tx_apply`/`tx_status`/`tx_list`/`tx_pending`/`tx_grants`/`tx_rollback`;`tx_apply` 目前只接 `service.set` 一种 kind,其余 kind 未接 MCP(core#242) |
+| `daedalus.tx` | Go binary (插件) | `../daedalus-plugins/tx/cmd/daedalus-tx-mcp/` (镜像态 `opt/daedalus/plugins/daedalus.tx/bin/daedalus-tx-mcp`) | MCP 侧唯一写通道;7 工具 `tx_preview`/`tx_apply`/`tx_status`/`tx_list`/`tx_pending`/`tx_grants`/`tx_rollback`;`tx_apply` 接 `service.set`/`task.set`/`container.set` 三种 kind(task/container 恒 human 档,回滚只能由人走 CLI);`package`/`policy` 不接(core#242) |
 | `daedalus-smoke` | Go binary | `cmd/daedalus-smoke/` | 镜像内端到端 smoke;CI 每次镜像构建后执行 |
 | `daedalus-plugin-pack` | Go binary | `cmd/daedalus-plugin-pack/` | zip 打包器;checksums 注入 + manifest 规范化自摘要 + zip-slip 防线 |
 | `controller` | Go pkg | `internal/controller/` | 决策 25 契约缝锁定包;host/tx 共享 |
@@ -220,7 +220,7 @@ Daedalus implements OS capability servers adhering to the Model Context Protocol
 
 ### 4d. Transaction Server (`daedalus.tx` plugin / `bin/daedalus-tx-mcp`)
 - **Purpose**: MCP 侧唯一的写入口。`tx_preview` 只读回答「能不能改、会跑哪条 argv」;真正的变更由 core 的 `daedalus-tx` CLI 事务落地(`begin`→`propose`→`apply`→`rollback`)。**二进制名是 `bin/daedalus-tx-mcp`**,与 core 的事务 CLI `daedalus-tx`(镜像态 `/usr/local/bin/daedalus-tx`)不是一回事。
-- **Tools (7)**: `tx_preview` / `tx_apply` / `tx_status` / `tx_list` / `tx_pending` / `tx_grants` / `tx_rollback`。`tx_preview` 零副作用(只读 systemctl 观测,不建事务、不落盘,故不写审计链);其余六个可执行,但 `tx_apply` 目前只构造 `service.set` 一种 kind —— `package`/`task`/`container`/`policy` 尚未接 MCP 入口(core#242)。
+- **Tools (7)**: `tx_preview` / `tx_apply` / `tx_status` / `tx_list` / `tx_pending` / `tx_grants` / `tx_rollback`。`tx_preview` 零副作用(只读 systemctl 观测,不建事务、不落盘,故不写审计链);其余六个可执行,`tx_apply` 接 `service.set`/`task.set`/`container.set` 三种 kind —— task/container 没有只读观测 ⇒ 恒落 human 档(每次需人批),其回滚由 MCP 整笔拒绝、只能由人执行 `daedalus-tx rollback`;`task.absent` 与 `container.present` 不在 MCP 面;`package`/`policy` 不接(core#242)。
 - **档位判定**: 启动时读 `/etc/daedalus/agent-autonomy.toml`(缺失用内置保守预设;读坏拒绝启动),三档与危险名单见 §4「Agent Autonomy Tiers」。
 - **Systemd**: `daedalus-tx.service` + `.service.d/{landlock,credentials}.conf`,沙箱基线与其他能力服务器一致;`/run/daedalus` 的放行在 landlock drop-in。
 

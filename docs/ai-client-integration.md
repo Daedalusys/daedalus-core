@@ -134,7 +134,7 @@ daedalus-audit verify --log-path ~/.local/share/daedalus/audit.jsonl          # 
 |---|---|---|
 | `daedalus.fs` | `write_file`、`move_file` | 仅路径边界 |
 | `daedalus.shell` | `shell_exec`(受 16 条白名单约束) | 命令白名单,无二次确认 |
-| `daedalus.tx` | `tx_apply`、`tx_rollback` | 档位表 `/etc/daedalus/agent-autonomy.toml`(auto/confirm/human);**镜像不自带这个文件** → 恒走出厂预设(auto/confirm 的默认档);`human` 档的批准目录 `/run/daedalus/approvals` 是 root:root → **只有 root 能批** |
+| `daedalus.tx` | `tx_apply`、`tx_rollback` | 档位表 `/etc/daedalus/agent-autonomy.toml`(auto/confirm/human);**镜像不自带这个文件** → 恒走出厂预设(auto/confirm 的默认档);`human` 档的批准目录 `/run/daedalus/approvals` 是 root:root → **只有 root 能批**。`tx_apply` 现接三种 kind:`service` / `task`(systemd user 域 timer)/ `container`(rootless podman);task 与 container **恒落 human 档**(每次需人批),其回滚只能由人执行 `daedalus-tx rollback`;`task.absent` 与 `container.present` 不在 MCP 面 |
 | `daedalus.blueprint` | `blueprint_apply`、`blueprint_remove` | 单次 `confirm_token` |
 | `daedalus.diskclean` | `disk_clean` | 单次 `confirm_token` |
 | `daedalus.organize` | `organize_apply` | 单次 `confirm_token` |
@@ -281,10 +281,16 @@ stderr  = daedalus-fs: 审计写入失败: …permission denied
 
 ## 5. 已知缺口(写出来,免得当成 bug)
 
-1. **MCP 侧只有一个 kind 能写**:`daedalus.tx` 的 `tx_apply` 目前只构造 `service.set`;
-   `package` / `task` / `container` / `policy` 还没有 MCP 入口(见
-   [core#242](https://github.com/Daedalusys/daedalus-core/issues/242))。
-   所以「升级一个包」现在要么走 `daedalus-tx` CLI,要么退回客户端 shell(不推荐)。
+1. **MCP 侧现接三种 kind**:`daedalus.tx` 的 `tx_apply` 构造 `service.set` / `task.set` /
+   `container.set`(2026-12-15 裁决,见
+   [core#242](https://github.com/Daedalusys/daedalus-core/issues/242));
+   `package` / `policy` 按同批裁决**不接**:
+   - `package`:装包必须 root,而本仓推荐的形态是「用低权限账号跑客户端」⇒ 非 root 客户端只能出待办;
+     且 core 没有「只读查包」命令,agent 连当前状态都查不到 ⇒ 属性未知 ⇒ 恒第三档。
+   - `policy`:三段都要求 root,且 Daedalus 节点是只读系统(`/opt/daedalus/shared/policy.toml`
+     写不进去,core#188 已裁决:策略变更走镜像重建 + `bootc upgrade`)⇒ 接上 MCP 也只服务
+     "非 atomic 且 root 直连"的边角场景。
+   两者都**留 CLI 通道**:人可直接执行 `daedalus-tx` 并留审计。
 2. **没有远程传输**:MCP 只支持 stdio 直连,拿不到 systemd 沙箱(§1)。
    想隔离,只能用低权限账号跑客户端。
 3. **工具级过滤是客户端语义**:Daedalus 只保证「这个工具被调用时边界成立」,
