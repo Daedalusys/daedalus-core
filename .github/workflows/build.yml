@@ -372,6 +372,11 @@ jobs:
           # 外因照样把出货腿判红,而静态 grep「文件里有没有这个词」完全挡不住。
           # 判定表只有真跑(抽块 + 喂输入 + 看判定与退出码)才钉得住。
           bash tests/ci/iso-verdict-test.sh
+          # KVM 引导腿取 qcow2 的形状门禁:主路径(Release 资产 + SHA256SUMS 校验)
+          # 与兜底(artifact)必须同时在,且兜底只在主路径失败时跑。退化回「只剩
+          # artifact」意味着 1.27 GB 走 Azure blob CDN(实测 ~60 KB/s,一条挂死的
+          # 连接能把 180 分钟的 job 预算烧光 —— 2026-12-15 实测)。
+          bash tests/ci/kvm-qcow2-source-test.sh
 
       - name: Workflow hygiene gate (cross-repo credential invariants)
         # 四仓 workflow 的 persist-credentials / cache / SHA 钉版不变式集中在此守门:
@@ -926,7 +931,51 @@ jobs:
           echo "checkout 五次都失败" >&2
           exit 1
 
-      - name: Download qcow2 artifact
+      - name: Fetch qcow2 from Release asset (fast path)
+        # artifact 走 blob.core.windows.net:在自托管 runner(经 mihomo 代理)上实测
+        # 只有 ~60 KB/s,1.27 GB 要 5 小时,会把本 job 的 180 分钟预算烧光
+        # (2026-12-15 实测:run 49444937175 的这条腿就是被一条挂死的连接拖到超时
+        # 判 cancelled)。同一份字节作为 Release 资产(release-assets.githubusercontent.com)
+        # 实测 ~1.1 MB/s,20 分钟内下完 —— 同一条代理线路,只是 CDN 换了。
+        #
+        # 信任边界不变:资产由 build-qcow2 腿从**同一份文件**晋级而来(硬链接,零拷贝),
+        # SHA256SUMS 就是从那份字节现算的。下载前先确认 Release 指向本 run 的 commit,
+        # 下载后逐字校验,校验不过就不用(降级到下一步的 artifact 兜底)。
+        id: qcow2_release
+        # 主路径失败不直接判红:交给 artifact 兜底;两者都失败时 boot 步骤会因找不到
+        # .qcow2 而红,方向不会丢。
+        continue-on-error: true
+        # 死连接的兜底:单连接挂死最多吃 45 分钟,不把整个 job 的预算耗光。
+        timeout-minutes: 45
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG:-$(printf '%s' "$GITHUB_SHA" | cut -c1-12)}"
+          name="qcow2-${tag}.qcow2"
+          pointed="$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2>/dev/null || true)"
+          if [ "$pointed" != "$GITHUB_SHA" ]; then
+            echo "ERROR: Release $tag 指向 ${pointed:-不存在},不是本 run 的 $GITHUB_SHA" >&2
+            exit 1
+          fi
+          stagedir="${RUNNER_TEMP:?RUNNER_TEMP 未设置}/qcow2-release"
+          rm -rf "$stagedir"
+          mkdir -p "$stagedir"
+          timeout 2400 gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$name" --pattern SHA256SUMS --dir "$stagedir"
+          [ -s "$stagedir/$name" ] || { echo "ERROR: Release 里没拿到 $name" >&2; exit 1; }
+          ( cd "$stagedir" && sha256sum -c --ignore-missing SHA256SUMS )
+          dest="${{ github.workspace }}/qcow2"
+          mkdir -p "$dest"
+          mv "$stagedir/$name" "$dest/$name"
+          echo "已从 Release 资产取得 $name(sha256 校验通过)"
+
+      - name: Download qcow2 artifact (fallback)
+        # Release 资产拿不到时的兜底:同一份字节的 artifact 副本。它比 Release 资产慢
+        # 一个数量级,但至少是本次 run 直接上传的那一份。
+        if: ${{ always() && steps.qcow2_release.outcome != 'success' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: daedalus-os-qcow2-headless
@@ -941,7 +990,7 @@ jobs:
           VERIFY_WORK: ${{ github.workspace }}/verify-out-${{ github.run_id }}
         run: |
           qcow2="$(find "${{ github.workspace }}/qcow2" -name '*.qcow2' -type f | head -1)"
-          [ -n "$qcow2" ] || { echo "ERROR: artifact 里没有 .qcow2"; exit 1; }
+          [ -n "$qcow2" ] || { echo "ERROR: 没有拿到 qcow2(Release 资产与 artifact 两条路都失败)"; exit 1; }
           # sudo 会清环境变量,VERIFY_WORK 必须显式透传
           sudo VERIFY_WORK="$VERIFY_WORK" bash tests/real-machine/bootc-verify.sh --qcow2 "$qcow2"
 
