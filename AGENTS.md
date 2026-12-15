@@ -71,7 +71,7 @@ Daedalusys/                    # 本仓 = daedalus-core (镜像编排 + 5 个 co
 | Copilot 侧冻结副本 | `plugin/copilot/policy.ts` | 与 `../daedalus-sdk/shellpolicy` 同步义务;契约由 `tests/deno/shellpolicy_contract.test.ts` 钉 |
 | Audit hash chain | `../daedalus-sdk/audit/` + `cmd/daedalus-audit/` | genesis `0`*64, syscall.Flock, sha256 链, Python 金样字节级兼容 (`../daedalus-sdk/audit/testdata/golden.jsonl`) |
 | 事务通道(service/package/task/container) | `cmd/daedalus-tx/` + `internal/tx/` | begin→propose→apply→rollback;service/package/task/container 适配器;euid 守门;sidecar 落盘必捕获 |
-| 事务 MCP 服务器(`daedalus.tx` 插件) | `../daedalus-plugins/tx/cmd/daedalus-tx-mcp/` + `files/system/usr/lib/systemd/system/daedalus-tx.service` | MCP 侧唯一写通道;二进制 `bin/daedalus-tx-mcp`(**不是** core 的 `daedalus-tx` CLI);6 工具;档位表见 §4 |
+| 事务 MCP 服务器(`daedalus.tx` 插件) | `../daedalus-plugins/tx/cmd/daedalus-tx-mcp/` + `files/system/usr/lib/systemd/system/daedalus-tx.service` | MCP 侧唯一写通道;二进制 `bin/daedalus-tx-mcp`(**不是** core 的 `daedalus-tx` CLI);7 工具;档位表见 §4 |
 | 档位表 / 条子 / 批准 | `/etc/daedalus/agent-autonomy.toml`(运行时,root 可改) + `files/system/usr/lib/{sysusers,tmpfiles}.d/daedalus.conf` | 三档 auto/confirm/human;`daedalus-signers` 只决定 grants 目录写权,签发权在 `[[signer]]` 名单 |
 | 控制面 fleet 调度 / 心跳口径 | `internal/fleet/{scheduler,liveness,risk}.go` | 批→机→intent **串行**下发 + 风险×N1/N2/N3 分桶;下发前一次活性预检(`Scheduler.Probe`,时限 = `[fleet].heartbeat_timeout_seconds`)**只判心跳,不套 ApplyIntent**;工作 RPC 兜底仍是 `defaultCallTimeout`(60s);`Probe==nil` = 跳过预检;`Run` 整批只读一次注册表(一次 `List`) |
 | 节点注册表(身份 / 观测分家) | `internal/fleet/registry.go` + `internal/fleet/seen.go` | **身份**在 `nodes.jsonl`(整表原子替换:临时文件 → fsync → rename,`node_id` 唯一键后者胜);**观测**在 `seen.log`(append-only、**不** fsync,崩溃只丢最近的 last_seen,节点身份不受影响);读时折叠(同节点**最后一条**胜),`node list` 的 `last_seen_unix` 是折叠后的值;`MarkSeen` 对未注册节点仍报错。残余 O(n) 纯读:`MarkSeen` 为未注册校验读一遍身份表,`List`/`Get` 仍整表读 —— 单批 ≈ 400 台起(2n 次整表读,本机口径已 4.8 s,二次曲线)或注册表落网络盘时再上内存索引 / write-behind(那要重新回答「崩溃丢什么」) |
@@ -91,7 +91,7 @@ CodeGraph indexes `tests/` and tracked root files (`base_image/` is gitignored).
 | `daedalus-host` | Go binary | `cmd/daedalus-host/` (镜像态 `usr/local/bin/daedalus-host`) | 插件 list/inspect/verify/run-plugin/render-unit;**非父进程,零 spawn**;`paths.go` / `paths_demo.go` build-tag 互斥(dev 路径重写仅 demo 编译期常驻) |
 | `daedalus-audit` | Go binary | `cmd/daedalus-audit/` (镜像态 `usr/local/bin/`) | 哈希链审计 CLI;所有审计写入唯一入口 |
 | `daedalus-tx` | Go binary | `cmd/daedalus-tx/` | 事务 CLI;`begin`→`propose`→`apply`→`rollback`;service/package/task/container 适配器;user-scope-only (service/task/container-rootless) / root-only (package) euid 守门;**与插件 `daedalus.tx` 的 `bin/daedalus-tx-mcp` 是两回事** |
-| `daedalus.tx` | Go binary (插件) | `../daedalus-plugins/tx/cmd/daedalus-tx-mcp/` (镜像态 `opt/daedalus/plugins/daedalus.tx/bin/daedalus-tx-mcp`) | MCP 侧唯一写通道;6 工具 `tx_preview`/`tx_apply`/`tx_status`/`tx_list`/`tx_pending`/`tx_rollback`;当前实现仅 `tx_preview` 可用,其余按契约注册但返回 `unsupported in this phase` |
+| `daedalus.tx` | Go binary (插件) | `../daedalus-plugins/tx/cmd/daedalus-tx-mcp/` (镜像态 `opt/daedalus/plugins/daedalus.tx/bin/daedalus-tx-mcp`) | MCP 侧唯一写通道;7 工具 `tx_preview`/`tx_apply`/`tx_status`/`tx_list`/`tx_pending`/`tx_grants`/`tx_rollback`;`tx_apply` 接 `service.set`/`task.set`/`container.set` 三种 kind(task/container 恒 human 档,回滚只能由人走 CLI);`package`/`policy` 不接(core#242) |
 | `daedalus-smoke` | Go binary | `cmd/daedalus-smoke/` | 镜像内端到端 smoke;CI 每次镜像构建后执行 |
 | `daedalus-plugin-pack` | Go binary | `cmd/daedalus-plugin-pack/` | zip 打包器;checksums 注入 + manifest 规范化自摘要 + zip-slip 防线 |
 | `controller` | Go pkg | `internal/controller/` | 决策 25 契约缝锁定包;host/tx 共享 |
@@ -220,7 +220,7 @@ Daedalus implements OS capability servers adhering to the Model Context Protocol
 
 ### 4d. Transaction Server (`daedalus.tx` plugin / `bin/daedalus-tx-mcp`)
 - **Purpose**: MCP 侧唯一的写入口。`tx_preview` 只读回答「能不能改、会跑哪条 argv」;真正的变更由 core 的 `daedalus-tx` CLI 事务落地(`begin`→`propose`→`apply`→`rollback`)。**二进制名是 `bin/daedalus-tx-mcp`**,与 core 的事务 CLI `daedalus-tx`(镜像态 `/usr/local/bin/daedalus-tx`)不是一回事。
-- **Tools (6)**: `tx_preview` / `tx_apply` / `tx_status` / `tx_list` / `tx_pending` / `tx_rollback`。当前实现只有 `tx_preview` 可用,其余五个按契约注册但返回结构化错误 `unsupported in this phase` —— 工具名与参数不随分期变化。
+- **Tools (7)**: `tx_preview` / `tx_apply` / `tx_status` / `tx_list` / `tx_pending` / `tx_grants` / `tx_rollback`。`tx_preview` 零副作用(只读 systemctl 观测,不建事务、不落盘,故不写审计链);其余六个可执行,`tx_apply` 接 `service.set`/`task.set`/`container.set` 三种 kind —— task/container 没有只读观测 ⇒ 恒落 human 档(每次需人批),其回滚由 MCP 整笔拒绝、只能由人执行 `daedalus-tx rollback`;`task.absent` 与 `container.present` 不在 MCP 面;`package`/`policy` 不接(core#242)。
 - **档位判定**: 启动时读 `/etc/daedalus/agent-autonomy.toml`(缺失用内置保守预设;读坏拒绝启动),三档与危险名单见 §4「Agent Autonomy Tiers」。
 - **Systemd**: `daedalus-tx.service` + `.service.d/{landlock,credentials}.conf`,沙箱基线与其他能力服务器一致;`/run/daedalus` 的放行在 landlock drop-in。
 
@@ -278,7 +278,13 @@ Only the copilot plugin runs on Deno; its permission flags are manifest entrypoi
 
 ## 5. Tamper-Evident Audit Logging
 
-Every MCP tool invocation, Copilot translation, security rejection, confirmation, user edit, and host operation is logged to `/var/log/daedalus/audit.jsonl` (with unprivileged fallback to `$HOME/.local/share/daedalus/audit.jsonl`) using a cryptographic hash chain. Implementation: `../daedalus-sdk/audit/` (Go), exposed as the `daedalus-audit` CLI (`--identity/--tool/--args/--outcome/--log-path`, `verify` subcommand). All writers (servers, host, copilot `audit.ts` via `DAEDALUS_AUDIT_BIN`) go through this CLI — direct file writes are forbidden.
+Every MCP tool invocation, Copilot translation, security rejection, confirmation, user edit, and host operation is logged with a cryptographic hash chain. Implementation: `../daedalus-sdk/audit/` (Go), exposed as the `daedalus-audit` CLI (`--identity/--tool/--args/--outcome/--log-path`, `verify` subcommand).
+
+**落点与回退不是全局一致的**(2026-12-14 实测,详见 `docs/ai-client-integration.md` §4.2):
+
+- 14 个能力服务器(Go)直接调 SDK `audit.LogAudit`(不经 CLI),落点 = `DAEDALUS_AUDIT_LOG_PATH` → 策略 `[audit].log_path` → `/var/log/daedalus/audit.jsonl`。**没有 `$HOME` 回退** —— 非 root 且未配该变量时写不进去:fs 的写型工具 fail-closed 返回错误(但副作用已发生),其余插件只 stderr 告警、工具照常成功。缺口跟踪见 core#252。
+- copilot(`plugin/copilot/audit.ts`)是唯一有 `$HOME` 回退的写者(经 `daedalus-audit` CLI,core#189)。
+- `daedalus-host` 子命令(`host_*`)同样走 SDK 写入,写失败静默不影响退出码。
 
 ### Hash Chaining Specification
 - `timestamp`, `identity`, `tool`, `args`, `policy_version`, `outcome`, `prev_hash`, `entry_hash`.
@@ -343,7 +349,7 @@ Daedalus strictly forbids hardcoding API tokens, private keys, or passwords insi
 
 ## ANTI-PATTERNS (THIS PROJECT)
 - **NEVER** `shell=True` / `bash -c` / `sh -c` in subprocess.
-- **NEVER** run a command outside the 15-entry `allowed_commands`, nor from a binary dir other than `/usr/bin /bin /usr/sbin /sbin`.
+- **NEVER** run a command outside the 16-entry `allowed_commands`, nor from a binary dir other than `/usr/bin /bin /usr/sbin /sbin`.
 - **NEVER** accept relative paths, null bytes, or paths resolving outside allowlist.
 - **NEVER** hardcode secrets in the image — credentials flow via `LoadCredential` or user-scoped config.
 - **NEVER** directly execute arbitrary shell commands inside Copilot (`daedalus`) — always route through the sandboxed `daedalus-shell` MCP bridge.
