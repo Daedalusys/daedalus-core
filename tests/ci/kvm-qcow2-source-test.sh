@@ -37,6 +37,8 @@ BLOCK="$(awk -v job="deploy-verify-kvm" '
 printf '== kvm-qcow2-source-test.sh ==\n'
 st 1 "$([ -n "$BLOCK" ] && echo 1 || echo 0)" "抽得出 deploy-verify-kvm job 块"
 st 1 "$(printf '%s' "$BLOCK" | grep -c 'Fetch qcow2 from Release asset')" "有 Release 资产主路径步骤"
+st 1 "$(printf '%s' "$BLOCK" | grep -c 'Clean stale qcow2 in runner workspace')" "取件前清空 runner 工作目录里的旧 qcow2"
+st 1 "$(printf '%s' "$BLOCK" | grep -c 'rm -rf "\${{ github.workspace }}/qcow2"')" "清空步骤删的就是取件目录"
 st 1 "$(printf '%s' "$BLOCK" | grep -c 'id: qcow2_release')" "主路径带 id(qcow2_release)"
 st 1 "$(printf '%s' "$BLOCK" | grep -c 'gh release download')" "主路径用 gh release download"
 st 1 "$(printf '%s' "$BLOCK" | grep -c 'sha256sum -c')" "下载后按 SHA256SUMS 校验"
@@ -45,6 +47,12 @@ st 1 "$(printf '%s' "$BLOCK" | grep -c 'timeout-minutes: 45')" "主路径有界�
 st 1 "$(printf '%s' "$BLOCK" | grep -c 'Download qcow2 artifact (fallback)')" "保留 artifact 兜底步骤"
 st 1 "$(printf '%s' "$BLOCK" | grep -c "steps\.qcow2_release\.outcome != 'success'")" "兜底只在主路径失败时跑"
 st 1 "$(printf '%s' "$BLOCK" | grep -c 'name: daedalus-os-qcow2-headless')" "兜底取的是同一个 artifact"
+# 取件必须按 mtime 取最新,不能按 find 的枚举顺序(`find ... | head -1`):
+# 2026-12-15 实测,历史 run 留下的 255 MB 残file 在枚举顺序下排在前面,引导进
+# emergency mode —— 静态形状里挡住它。
+st 1 "$(printf '%s' "$BLOCK" | grep -c "%T@")" "引导步骤按 mtime 取最新的 qcow2"
+st 1 "$(printf '%s' "$BLOCK" | grep -c 'sort -rn')" "引导步骤对候选按时间排序"
+st 0 "$(printf '%s' "$BLOCK" | grep -c "find.*qcow2.*'\\*.qcow2'.*| head -1")" "不再按 find 枚举顺序取 qcow2"
 
 printf 'RESULT: %s (%d 项)\n' "$([ "$FAIL_N" -eq 0 ] && echo 'SELFTEST PASS' || echo 'SELFTEST FAIL')" "$((PASS_N + FAIL_N))"
 [ "$FAIL_N" -eq 0 ]
