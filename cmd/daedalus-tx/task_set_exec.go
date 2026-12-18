@@ -44,3 +44,22 @@ func observeUnitEnabledState(ctx context.Context, unit string) (string, error) {
 	}
 	return s, nil
 }
+
+// observeUnitEnabledStateForObserve 是 observeUnitEnabledState 的观测面变体:
+// 把「进程级故障」与「查不到该单元」分开 —— 前者让调用方 fail-closed 退非零,
+// 后者是合法观测结果(known=false + rc=0)。写入面(task.set / service.set)继续用
+// observeUnitEnabledState: 那里两个错误都当失败。
+func observeUnitEnabledStateForObserve(ctx context.Context, unit string) (state string, procFailed bool, err error) {
+	res := systemctlUser(ctx, "is-enabled", unit)
+	if res.Error != "" {
+		return "", true, fmt.Errorf("is-enabled 观测失败: %s", res.Error)
+	}
+	s := strings.TrimSpace(res.Stdout)
+	if s == "" {
+		return "", false, fmt.Errorf("is-enabled 无输出(查不到该单元)")
+	}
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	return s, false, nil
+}
