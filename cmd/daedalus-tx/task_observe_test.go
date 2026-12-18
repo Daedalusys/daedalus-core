@@ -54,6 +54,20 @@ func parseTaskObserve(t *testing.T, out string) taskObserveResult {
 	return doc
 }
 
+// dirEntryNames 列目录条目名(排序后拼接): 用于断言「调用前后工作目录文件集合不变」。
+func dirEntryNames(dir string) (string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	return strings.Join(names, ","), nil
+}
+
 func TestTaskObserve_DocShape(t *testing.T) {
 	_, rc := harness(t)
 	unitDir := t.TempDir()
@@ -181,19 +195,19 @@ func TestTaskObserve_ZeroSideEffect(t *testing.T) {
 	}
 	capture := fakeSystemctlShow(t, []string{"enabled"}, 0)
 
-	before, err := os.ReadDir(".")
+	before, err := dirEntryNames(".")
 	if err != nil {
 		t.Fatalf("读取工作目录失败: %v", err)
 	}
 	if code, out, errOut := rc("task-observe", "--unit-dir", unitDir, "--name", "demo.timer"); code != exitOK {
 		t.Fatalf("退出码 = %d, want 0; out=%s; stderr: %s", code, out, errOut)
 	}
-	after, err := os.ReadDir(".")
+	after, err := dirEntryNames(".")
 	if err != nil {
 		t.Fatalf("读取工作目录失败: %v", err)
 	}
-	if len(after) != len(before) {
-		t.Fatalf("观测前后工作目录文件集合变了: %d → %d", len(before), len(after))
+	if after != before {
+		t.Fatalf("观测前后工作目录文件集合变了:\nbefore=%s\nafter =%s", before, after)
 	}
 	// 不写审计(证据层归消费侧): 审计日志文件根本不该被创建。
 	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
