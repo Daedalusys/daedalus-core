@@ -185,6 +185,18 @@ func (containerSetAdapter) Apply(ctx context.Context, step tx.Step) tx.OpResult 
 		return tx.OpResult{}
 
 	case "absent":
+		// 幂等兑现:容器不存在 = 目标态已达成 ⇒ 不做任何变更,rc=0。
+		// 用 Apply 期的观测而不是 Propose 期的快照:两者之间容器可能已被别人
+		// 删掉(此时 rm 会失败),也可能被别人建起来(此时必须删)。
+		// 观测口径与 present 分支同款(纵深防御)。
+		_, _, _, _, exists, err := observeContainerState(ctx, in.Name)
+		if err != nil {
+			// podman 本身坏了 ≠ 容器不存在:fail-closed,不放行任何删除动作。
+			return tx.OpResult{Returncode: 1, Error: err.Error()}
+		}
+		if !exists {
+			return tx.OpResult{} // no-op: 已在目标态
+		}
 		res := podmanExec(ctx, "rm", "--force", in.Name)
 		if res.Returncode != 0 && res.Error == "" {
 			res.Error = fmt.Sprintf("podman rm --force %s 失败: rc=%d %s", in.Name, res.Returncode, res.Stderr)

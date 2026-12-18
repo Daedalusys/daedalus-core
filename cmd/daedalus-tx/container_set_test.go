@@ -335,9 +335,12 @@ func TestContainerSet_Apply_Present_Idempotent(t *testing.T) {
 	}
 }
 
-func TestContainerSet_Apply_Absent_RmForce(t *testing.T) {
+// TestContainerSet_Apply_Absent_RmForceWhenContainerExists 锁「容器存在时才 rm」:
+// inspect 回存在容器 ⇒ Apply 先观测再发 rm --force。
+func TestContainerSet_Apply_Absent_RmForceWhenContainerExists(t *testing.T) {
 	withNonRootEuid(t)
-	capture := installFakePodman(t, "[]", 0)
+	capture := installFakePodman(t,
+		`[{"Id":"abc123","State":{"Running":true},"Image":"nginx:latest","Status":"Up"}]`, 0)
 
 	a := containerSetAdapter{}
 	res := a.Apply(context.Background(), tx.Step{
@@ -347,7 +350,7 @@ func TestContainerSet_Apply_Absent_RmForce(t *testing.T) {
 	if res.Returncode != 0 {
 		t.Fatalf("apply 意外失败: %+v", res)
 	}
-	want := []string{"rm --force web"}
+	want := []string{"inspect --type container --format json web", "rm --force web"}
 	if got := readPodmanCalls(t, capture); !reflect.DeepEqual(got, want) {
 		t.Errorf("podman 调用序列 got %v want %v", got, want)
 	}
