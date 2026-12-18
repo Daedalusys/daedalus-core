@@ -983,7 +983,15 @@ jobs:
       - name: Download qcow2 artifact (fallback)
         # Release 资产拿不到时的兜底:同一份字节的 artifact 副本。它比 Release 资产慢
         # 一个数量级,但至少是本次 run 直接上传的那一份。
+        #
+        # 这条路自己也得有界:artifact 走 blob.core.windows.net,实测 ~62 KB/s
+        # (1.27 GB 要 5 小时),一条挂死的连接曾把本 job 的 180 分钟预算烧光
+        # (2026-12-15 实测:run 49444937175 的这条腿正是如此被取消)。主路径有界
+        # 不等于整条腿有界 —— 主路径一失败就落到这条路上。
+        # 超时不当场判红:交给 boot 步报「两条路都失败」,证据步骤(if: always())照跑。
         if: ${{ always() && steps.qcow2_release.outcome != 'success' }}
+        continue-on-error: true
+        timeout-minutes: 30
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: daedalus-os-qcow2-headless

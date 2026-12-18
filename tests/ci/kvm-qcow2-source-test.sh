@@ -8,8 +8,9 @@
 #   资产(release-assets.githubusercontent.com)实测 ~1.1 MB/s。
 #   于是主路径改成「Release 资产 + SHA256SUMS 校验」,artifact 降级为兜底。
 #   这条门禁钉住形状:主路径还在(且校验和/commit 身份都在)、兜底还在、主路径有
-#   有界超时、兜底只在主路径失败时跑 —— 任何一条退化回「只剩 artifact」或
-#   「不校验就用」,都该在这里红。
+#   有界超时、兜底只在主路径失败时跑、兜底自己也有界(否则主路径一失败就回到
+#   原来的烧法) —— 任何一条退化回「只剩 artifact」「不校验就用」或「兜底无上限」,
+#   都该在这里红。
 #
 # 用法: bash tests/ci/kvm-qcow2-source-test.sh    # 全绿打印 RESULT: SELFTEST PASS
 set -uo pipefail
@@ -47,6 +48,19 @@ st 1 "$(printf '%s' "$BLOCK" | grep -c 'timeout-minutes: 45')" "主路径有界�
 st 1 "$(printf '%s' "$BLOCK" | grep -c 'Download qcow2 artifact (fallback)')" "保留 artifact 兜底步骤"
 st 1 "$(printf '%s' "$BLOCK" | grep -c "steps\.qcow2_release\.outcome != 'success'")" "兜底只在主路径失败时跑"
 st 1 "$(printf '%s' "$BLOCK" | grep -c 'name: daedalus-os-qcow2-headless')" "兜底取的是同一个 artifact"
+
+# 兜底步自己也得有界:artifact 走 blob CDN(实测 ~62 KB/s),一条挂死的连接曾把
+# 180 分钟的 job 预算烧光(run 49444937175)。主路径有界不等于整条腿有界 ——
+# 主路径一失败就落到兜底,兜底没有步级上限就回到原来的烧法。
+FB_BLOCK="$(printf '%s' "$BLOCK" | awk '
+    /- name: Download qcow2 artifact \(fallback\)/ { f = 1; print; next }
+    f && /^      - name:/ { exit }
+    f { print }')"
+st 1 "$(printf '%s' "$FB_BLOCK" | grep -c 'timeout-minutes:')" "兜底步有步级超时"
+st 1 "$(printf '%s' "$FB_BLOCK" | grep -c 'continue-on-error: true')" "兜底步超时不当场判红(交给 boot 步报两条路都失败)"
+FB_TO="$(printf '%s' "$FB_BLOCK" | sed -n 's/.*timeout-minutes: *\([0-9]\{1,\}\).*/\1/p' | head -1)"
+st 1 "$([ -n "$FB_TO" ] && [ "$FB_TO" -le 60 ] && echo 1 || echo 0)" "兜底步超时 ≤ 60 分钟(实测 ${FB_TO:-无})"
+st 0 "$(printf '%s' "$FB_BLOCK" | grep -c 'timeout-minutes: 1[0-9][0-9]')" "兜底步超时小于 job 级 180 分钟预算"
 # 取件必须按 mtime 取最新,不能按 find 的枚举顺序(`find ... | head -1`):
 # 2026-12-15 实测,历史 run 留下的 255 MB 残file 在枚举顺序下排在前面,引导进
 # emergency mode —— 静态形状里挡住它。
