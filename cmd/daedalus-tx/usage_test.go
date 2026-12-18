@@ -94,3 +94,35 @@ func TestTx_EmptyTxIDNeverReusedAndStatusShape(t *testing.T) {
 		t.Fatalf("status 形态异常: %+v", st)
 	}
 }
+
+// TestUsageListsObserveSubcommands 钉住 usage 文本与 CLI 分派的一致性: 三个观测
+// 子命令都必须在帮助文本里列全(用法清单 + stdout 契约段), 且分派真的走观测实现
+// (缺旗标时是「用法错」而不是「未知子命令」)。
+func TestUsageListsObserveSubcommands(t *testing.T) {
+	u := usage()
+	for _, want := range []string{
+		"daedalus-tx service-observe --unit <name>",
+		"daedalus-tx task-observe --name <timer> [--unit-dir <path>]",
+		"daedalus-tx container-observe --name <name>",
+		"task-observe → {\"timer\",\"enabled_state\",\"unit_file_exists\",\"enabled\",\"known\"}(恰五键)",
+		"container-observe → {\"container\",\"exists\",\"state_running\",\"image\",\"status\",\"known\"}(恰六键)",
+	} {
+		if !strings.Contains(u, want) {
+			t.Fatalf("usage 文本缺 %q:\n%s", want, u)
+		}
+	}
+
+	// 分派: 缺 --name ⇒ 用法错(2) + error 文档, 不是「未知子命令」(那也返 2,
+	// 但 stdout 无 error 文档 ⇒ 靠 error 文档区分)。
+	_, rc := harness(t)
+	for _, sub := range []string{"task-observe", "container-observe"} {
+		code, out, _ := rc(sub)
+		if code != exitUsage {
+			t.Fatalf("%s 缺 --name 退出码 = %d, want 2", sub, code)
+		}
+		var e errDoc
+		if json.Unmarshal([]byte(strings.TrimSpace(out)), &e) != nil || e.Error == "" {
+			t.Fatalf("%s 缺 --name 应回 {\"error\":...}: %q", sub, out)
+		}
+	}
+}

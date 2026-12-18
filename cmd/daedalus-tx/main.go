@@ -9,6 +9,8 @@
 //	daedalus-tx resolve  <tx-id>
 //	daedalus-tx status   <tx-id>
 //	daedalus-tx service-observe --unit <name>
+//	daedalus-tx task-observe --name <timer> [--unit-dir <path>]
+//	daedalus-tx container-observe --name <name>
 //	daedalus-tx grant add --scope <scope> [--ttl <dur>] [--count N] [--note <text>] [--for <user>]
 //	daedalus-tx grant list
 //	daedalus-tx grant revoke <id>
@@ -21,6 +23,8 @@
 //   - begin   → {"tx_id":"<16hex>"}
 //   - propose/apply/rollback/resolve/status → 事务日志全文(id/created_at/status/steps/rollback_plan)
 //   - service-observe → {"unit","active_state","unit_file_state","enabled","running","known"}(恰六键)
+//   - task-observe → {"timer","enabled_state","unit_file_exists","enabled","known"}(恰五键)
+//   - container-observe → {"container","exists","state_running","image","status","known"}(恰六键)
 //   - grant add/list/revoke → 条子文档 / 条子列表 / {"revoked":"<id>"}
 //   - pending list → {"pending":[...],"invalid":[...]}; pending show → 待办视图
 //     (两者都带 requested_by / requested_by_uid, 归属取自待办文件的 stat 属主)
@@ -185,6 +189,8 @@ func usage() string {
 		"  daedalus-tx resolve   <tx-id>\n" +
 		"  daedalus-tx status   <tx-id>\n" +
 		"  daedalus-tx service-observe --unit <name>\n" +
+		"  daedalus-tx task-observe --name <timer> [--unit-dir <path>]\n" +
+		"  daedalus-tx container-observe --name <name>\n" +
 		"  daedalus-tx grant add    --scope <scope> [--scope <scope>...] [--ttl <dur>] [--count N] [--note <text>] [--for <user>]\n" +
 		"  daedalus-tx grant list\n" +
 		"  daedalus-tx grant revoke <id>\n" +
@@ -196,6 +202,8 @@ func usage() string {
 		"      不给时按 $HOME/.config/systemd/user 解析; 只影响解析目录, 守卫恒生效)。\n" +
 		"  --unit <name> —— service-observe 观测的 user 域单元名; 必须带 .service 后缀\n" +
 		"      (观测侧绝不隐式补后缀或改名: 防「以为观测 A、实际查 B」)。\n" +
+		"  --name <name> —— task-observe / container-observe 观测的名字; task 侧必须带\n" +
+		"      .timer 后缀(绝不隐式补后缀或改名), container 侧必须过容器名称门。\n" +
 		"  --scope <scope> —— grant add 覆盖的作用域, 可重复; 严格形态\n" +
 		"      systemd:user:<action>:<target> 或 <runtime>:<action>:<target>。\n" +
 		"  --ttl <dur> —— grant add 的有效期(默认 30m), 全局上限 24h。\n" +
@@ -216,6 +224,8 @@ func usage() string {
 		"输出: 每条子命令向 stdout 打印恰一份机器可读 JSON 文档;\n" +
 		"      begin → {\"tx_id\":\"<16hex>\"}; propose/apply/rollback/resolve/status → 事务日志全文;\n" +
 		"      service-observe → {\"unit\",\"active_state\",\"unit_file_state\",\"enabled\",\"running\",\"known\"}(恰六键);\n" +
+		"      task-observe → {\"timer\",\"enabled_state\",\"unit_file_exists\",\"enabled\",\"known\"}(恰五键);\n" +
+		"      container-observe → {\"container\",\"exists\",\"state_running\",\"image\",\"status\",\"known\"}(恰六键);\n" +
 		"      grant add → 条子文档; grant list → {\"grants\":[...],\"invalid\":[...]}; grant revoke → {\"revoked\":\"<id>\"};\n" +
 		"      pending list → {\"pending\":[...],\"invalid\":[...]}; pending show → 待办视图;\n" +
 		"      approve → 批准记录文档(含被批准的 argv 回显); 错误 → {\"error\":\"...\"}。\n" +
@@ -223,6 +233,9 @@ func usage() string {
 		"退出码: 0 成功 / 1 运行期 / 2 用法错误。\n" +
 		"      service-observe 细分: 单元级失败(单元不存在/属性取不到)⇒ 0 且 known=false;\n" +
 		"      systemctl 进程级故障(起不来 126 / 超时 124)⇒ 1; 用法错(含非 .service 单元)⇒ 2。\n" +
+		"      task-observe / container-observe 同款三分: 单元/容器查不到是合法结果 ⇒ 0\n" +
+		"      (task 侧 known=false, container 侧 known=true + exists=false); 进程级故障 ⇒ 1;\n" +
+		"      用法错(含无 .timer 后缀 / 非法容器名)⇒ 2。\n" +
 		"      known=false 时 stderr 会给出原因, 故「stderr 非空」不等于失败。\n"
 }
 
