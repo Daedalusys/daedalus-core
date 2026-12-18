@@ -104,6 +104,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		return cmdServiceObserve(args, stdout, stderr)
 	case "task-observe":
 		return cmdTaskObserve(args, stdout, stderr)
+	case "container-observe":
+		return cmdContainerObserve(args, stdout, stderr)
 	case "grant":
 		return cmdGrant(args, stdout, stderr)
 	case "pending":
