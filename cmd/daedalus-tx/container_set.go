@@ -3,8 +3,10 @@ package main
 // container_set.go —— container.set 事务适配器(rootless podman 生命周期)。
 //
 // desired_state 四值封闭 present|absent|started|stopped;present/started/stopped
-// 要求容器已存在(absent 允许不存在,idempotent)。absent 走 rm --force,不可回滚
-// (podman rm 后无 run-spec 无法 recreate)。euid==0 拒:只管理当前用户 rootless 域。
+// 要求容器已存在(absent 允许不存在,idempotent)。absent:容器存在时走 rm --force,
+// 容器不存在时 Apply 判定已在目标态 ⇒ no-op rc=0(幂等,2026-12-18 修:原先无条件
+// rm,容器不在时 rm 失败 rc≠0,人工批准已被消费)。absent 不可回滚(podman rm 后无
+// run-spec 无法 recreate)。euid==0 拒:只管理当前用户 rootless 域。
 // shared / rootful 容器走 quadlet + service.set,不归本适配器。
 
 import (
@@ -151,7 +153,7 @@ func (containerSetAdapter) Propose(ctx context.Context, args json.RawMessage) (j
 
 // Apply: 三连重校验(args / name / euid / 词表)→ 按 desired_state 路由:
 //   - present: 二次 inspect 确认仍存在(纵深防御); 存在 → rc=0 no-op; 不存在 → rc=1.
-//   - absent:  podman rm --force <name>,rc 原值透传.
+//   - absent:  二次 inspect 判存在性; 不存在 → rc=0 no-op; 存在 → podman rm --force,rc 原值透传.
 //   - started: 若 before.StateRunning==false → podman start; 已 running → no-op.
 //   - stopped: 若 before.StateRunning==true → podman stop; 已 stopped → no-op.
 //
@@ -185,6 +187,18 @@ func (containerSetAdapter) Apply(ctx context.Context, step tx.Step) tx.OpResult 
 		return tx.OpResult{}
 
 	case "absent":
+		// 幂等兑现:容器不存在 = 目标态已达成 ⇒ 不做任何变更,rc=0。
+		// 用 Apply 期的观测而不是 Propose 期的快照:两者之间容器可能已被别人
+		// 删掉(此时 rm 会失败),也可能被别人建起来(此时必须删)。
+		// 观测口径与 present 分支同款(纵深防御)。
+		_, _, _, _, exists, err := observeContainerState(ctx, in.Name)
+		if err != nil {
+			// podman 本身坏了 ≠ 容器不存在:fail-closed,不放行任何删除动作。
+			return tx.OpResult{Returncode: 1, Error: err.Error()}
+		}
+		if !exists {
+			return tx.OpResult{} // no-op: 已在目标态
+		}
 		res := podmanExec(ctx, "rm", "--force", in.Name)
 		if res.Returncode != 0 && res.Error == "" {
 			res.Error = fmt.Sprintf("podman rm --force %s 失败: rc=%d %s", in.Name, res.Returncode, res.Stderr)

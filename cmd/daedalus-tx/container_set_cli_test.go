@@ -84,8 +84,10 @@ func TestContainerSet_CLI_RoundTrip_AbsentUnidirectional(t *testing.T) {
 	if st.Steps[0].OpResult.Returncode != 0 {
 		t.Errorf("absent rollback 应返 rc=0(单向), got %+v", st.Steps[0].OpResult)
 	}
-	// argv: inspect(propose) + rm(apply);rollback 无 podman.
+	// argv: inspect(propose) + inspect(apply 期存在性判定) + rm(apply);
+	// rollback 无 podman.
 	want := []string{
+		"inspect --type container --format json web",
 		"inspect --type container --format json web",
 		"rm --force web",
 	}
