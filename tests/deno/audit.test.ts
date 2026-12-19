@@ -92,7 +92,7 @@ Deno.test("Copilot Audit - resolveAuditPath returns primary path when the primar
   setup();
   const root = Deno.makeTempDirSync();
   try {
-    // 判据是"能真正落一个探测文件",不是 stat/mode 位(见 #189):直接给可写目录。
+    // The criterion is a real probe file, not stat/mode bits (see #189): pass a writable directory directly.
     expect(resolveAuditPath({ primaryDir: root, home: `${root}/home` })).toBe(
       `${root}/audit.jsonl`,
     );
@@ -105,8 +105,8 @@ Deno.test("Copilot Audit - resolveAuditPath returns primary path when the primar
 Deno.test("Copilot Audit - resolveAuditPath falls back to $HOME/.local/share/daedalus when primary is not writable", () => {
   setup();
   const root = Deno.makeTempDirSync();
-  // 把"主目录"指向一个普通文件下的子路径:即使 root 也写不进去(ENOTDIR),
-  // 避免依赖 chmod 0555 在 root 下失效。
+  // Point the primary directory at a path under a regular file: even root cannot
+  // write there (ENOTDIR), avoiding reliance on chmod 0555 which root bypasses.
   const blocked = `${root}/not-a-dir`;
   Deno.writeTextFileSync(blocked, "");
   try {
@@ -114,7 +114,7 @@ Deno.test("Copilot Audit - resolveAuditPath falls back to $HOME/.local/share/dae
     expect(resolveAuditPath({ primaryDir: `${blocked}/primary`, home })).toBe(
       `${home}/.local/share/daedalus/audit.jsonl`,
     );
-    // 回退目录必须被 mkdir -p 出来,否则 daedalus-audit 仍会写失败。
+    // The fallback directory must be created via mkdir -p, otherwise daedalus-audit would still fail to write.
     expect(Deno.statSync(`${home}/.local/share/daedalus`).isDirectory).toBe(true);
   } finally {
     Deno.removeSync(root, { recursive: true });
@@ -128,7 +128,7 @@ Deno.test("Copilot Audit - resolveAuditPath returns empty string when neither pr
   const blocked = `${root}/not-a-dir`;
   Deno.writeTextFileSync(blocked, "");
   try {
-    // 空串是显式"审计不可用"信号,让 runCopilot fail-closed 拒启。
+    // Empty string is the explicit "audit unavailable" signal so runCopilot fails closed at startup.
     expect(resolveAuditPath({ primaryDir: `${blocked}/primary`, home: blocked })).toBe("");
   } finally {
     Deno.removeSync(root, { recursive: true });
@@ -147,9 +147,9 @@ Deno.test("Copilot Audit - getAuditBinary uses DAEDALUS_AUDIT_BIN when provided"
 });
 
 Deno.test("Copilot Audit - getAuditBinary resolves an existing daedalus-audit candidate without env override", () => {
-  // 注意：本测试不使用 setup() 的 stat 桩件。
-  // setup() 中 mock 的 statSync 对任意路径都返回成功，无法验证真实的多候选探测行为；
-  // 因此这里直接操作真实环境变量与真实文件系统，并在结束时恢复，避免污染其他测试。
+  // This test does not use setup()'s stat stub: the mocked statSync succeeds
+  // for every path and cannot verify real multi-candidate probing. It therefore
+  // uses real env vars and the real filesystem, restoring both at the end.
   const origEnv = Deno.env.get("DAEDALUS_AUDIT_BIN");
   try {
     Deno.env.delete("DAEDALUS_AUDIT_BIN");
@@ -161,11 +161,11 @@ Deno.test("Copilot Audit - getAuditBinary resolves an existing daedalus-audit ca
     } catch {
       exists = false;
     }
-    // 解析结果必须是磁盘上真实存在的 Go 审计 CLI（生产 /usr/local/bin 或开发态仓库构建产物）
+    // The resolved binary must be a real Go audit CLI on disk (production /usr/local/bin or a dev repo build artifact)
     expect(exists).toBe(true);
     expect(resolved.endsWith("daedalus-audit")).toBe(true);
   } finally {
-    // 恢复真实环境，确保环境变量被清理
+    // Restore the real environment so the env var does not leak
     if (origEnv !== undefined) {
       Deno.env.set("DAEDALUS_AUDIT_BIN", origEnv);
     } else {

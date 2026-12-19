@@ -1,15 +1,16 @@
 /**
- * Daedalus OS Copilot i18n 模块单元测试。
+ * Unit tests for the Daedalus OS Copilot i18n module.
  *
- * 覆盖：
- * - t() 命中 / 未命中（返 key 本身）/ 占位符替换 / 缺参空串（永不抛）;
- * - detectLocale()：LC_ALL > LANG > en_US;POSIX 解析 zh_CN.UTF-8 → zh_CN;
- * - loadLocale fallback 链：zh_CN → zh → en_US;
- * - initI18n() 之后 t() 同步可用。
+ * Covers:
+ * - t() hit / miss (returns the key itself) / placeholder substitution / missing
+ *   args as empty string (never throws);
+ * - detectLocale(): LC_ALL > LANG > en_US; POSIX parsing zh_CN.UTF-8 -> zh_CN;
+ * - loadLocale fallback chain: zh_CN -> zh -> en_US;
+ * - t() is synchronous after initI18n().
  *
- * 环境变量说明：当前钉住的 Deno 的 TestContext 上没有 t.Setenv，
- * 因此用 Deno.env.set / delete +
- * try/finally 手工实现每例隔离，语义与 t.Setenv 等价。
+ * Env-var note: the pinned Deno TestContext has no t.Setenv, so each test
+ * isolates env vars manually with Deno.env.set / delete + try/finally, which
+ * is semantically equivalent to t.Setenv.
  */
 
 import { expect } from "jsr:@std/expect@1";
@@ -21,8 +22,9 @@ import {
 } from "../../plugin/copilot/i18n.ts";
 
 /**
- * 设置环境变量并返回恢复函数。
- * 恢复时按设置前快照还原：原本未设置的键删除，原本有值的键写回。
+ * Set env vars and return a restore function.
+ * Restores the pre-set snapshot: unset keys are deleted, set keys get their
+ * original value back.
  */
 function withEnv(entries: Record<string, string | undefined>): () => void {
   const saved = new Map<string, string | undefined>();
@@ -34,7 +36,7 @@ function withEnv(entries: Record<string, string | undefined>): () => void {
       try {
         Deno.env.delete(k);
       } catch {
-        // 未设置过则忽略
+        // Ignore if never set
       }
     } else {
       Deno.env.set(k, v);
@@ -46,7 +48,7 @@ function withEnv(entries: Record<string, string | undefined>): () => void {
         try {
           Deno.env.delete(k);
         } catch {
-          // 原本就未设置
+          // Was already unset
         }
       } else {
         Deno.env.set(k, v);
@@ -55,13 +57,12 @@ function withEnv(entries: Record<string, string | undefined>): () => void {
   };
 }
 
-// ============ t() 行为（en_US 兜底） ============
+// ============ t() behavior (en_US fallback) ============
 
 Deno.test("Copilot i18n - t hits en_US fallback after initI18n", async () => {
   const restore = withEnv({ LC_ALL: "en_US.UTF-8" });
   try {
     await initI18n();
-    // 命中 en_US 兜底字典
     expect(t("repl.prompt")).toBe("daedalus> ");
     expect(t("help.usage")).toBe("Usage:");
   } finally {
@@ -73,7 +74,7 @@ Deno.test("Copilot i18n - t returns the key itself for missing keys (never throw
   const restore = withEnv({ LC_ALL: "en_US.UTF-8" });
   try {
     await initI18n();
-    // 未命中返 key 本身;带参数同样不抛
+    // Miss returns the key itself; passing args still does not throw
     expect(t("nonexistent.key")).toBe("nonexistent.key");
     expect(t("nonexistent.key", "arg0")).toBe("nonexistent.key");
   } finally {
@@ -85,7 +86,6 @@ Deno.test("Copilot i18n - t replaces {0} placeholder printf-style", async () => 
   const restore = withEnv({ LC_ALL: "en_US.UTF-8" });
   try {
     await initI18n();
-    // {0} 替换为传入参数
     expect(t("confirm.request", "show memory")).toBe("Request: show memory");
   } finally {
     restore();
@@ -96,24 +96,23 @@ Deno.test("Copilot i18n - t formats multiple placeholders and defaults missing a
   const restore = withEnv({ LC_ALL: "en_US.UTF-8" });
   try {
     await initI18n();
-    // 多占位符：verbose.preview 只有一个 {0},此处用合造消息验证多 arg 行为
+    // verbose.preview has a single {0}; exercise the multi-arg path directly.
     expect(t("verbose.preview", "df -h")).toBe("→ df -h");
-    // 缺参 → 空串,不抛(构造一个带 {0} 的 key 缺失场景外的直查:
-    // error.config 的 {0} 缺省时为空串)
+    // Missing args become an empty string without throwing: error.config's {0}
+    // defaults to empty.
     expect(t("error.config")).toBe("Configuration error: ");
-    // 未命中 key + undefined 参数:占位符不存在,参数被忽略,返 key 本身
+    // Missed key with undefined arg: no placeholder exists, the arg is ignored and the key is returned
     expect(t("foo", undefined)).toBe("foo");
   } finally {
     restore();
   }
 });
 
-// ============ detectLocale() 探测 ============
+// ============ detectLocale() probing ============
 
 Deno.test("Copilot i18n - detectLocale parses LC_ALL zh_CN.UTF-8 to zh_CN (priority over LANG)", () => {
   const restore = withEnv({ LC_ALL: "zh_CN.UTF-8", LANG: "en_US.UTF-8" });
   try {
-    // LC_ALL 优先于 LANG
     expect(detectLocale()).toBe("zh_CN");
   } finally {
     restore();
@@ -132,20 +131,20 @@ Deno.test("Copilot i18n - detectLocale falls back to LANG when LC_ALL unset", ()
 Deno.test("Copilot i18n - detectLocale defaults to en_US when env is empty", () => {
   const restore = withEnv({ LC_ALL: undefined, LANG: undefined });
   try {
-    // env 全空 → 兜底 en_US
+    // Empty env falls back to en_US
     expect(detectLocale()).toBe("en_US");
   } finally {
     restore();
   }
 });
 
-// ============ locale fallback 链 ============
+// ============ locale fallback chain ============
 
 Deno.test("Copilot i18n - zh_CN locale loads Chinese strings end-to-end via initI18n", async () => {
   const restore = withEnv({ LC_ALL: "zh_CN.UTF-8" });
   try {
     await initI18n();
-    // 精确命中 zh_CN.json;currentLocale 同步生效
+    // Exact match for zh_CN.json; currentLocale reflects it too
     expect(currentLocale()).toBe("zh_CN");
     expect(t("confirm.prompt")).toBe("执行? [y]是 / [e]改 / [n]否(给反馈) / [q]退: ");
     expect(t("dryrun.would_execute", "df -h")).toBe("[dry-run] 建议命令(本次未运行): df -h");
@@ -158,7 +157,7 @@ Deno.test("Copilot i18n - unknown locale falls back through language level to en
   const restore = withEnv({ LC_ALL: "fr_FR.UTF-8" });
   try {
     await initI18n();
-    // fr_FR 无文件 → 语言级 fr 无文件 → en_US 兜底;字典可用,currentLocale 仍记录原始 locale
+    // No fr_FR file -> no language-level fr file -> en_US fallback; the dict works while currentLocale keeps the original locale
     expect(currentLocale()).toBe("fr_FR");
     expect(t("repl.prompt")).toBe("daedalus> ");
     expect(t("confirm.request", "x")).toBe("Request: x");
@@ -171,7 +170,6 @@ Deno.test("Copilot i18n - initI18n makes t synchronous afterwards (no await need
   const restore = withEnv({ LC_ALL: "en_US.UTF-8" });
   try {
     await initI18n();
-    // initI18n 后 t() 是普通同步函数
     const out = t("version.banner", "9.9.9");
     expect(out).toBe("daedalus-copilot 9.9.9");
     expect(typeof out).toBe("string");

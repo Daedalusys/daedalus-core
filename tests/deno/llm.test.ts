@@ -3,12 +3,13 @@ import { join } from "jsr:@std/path@1";
 import { readConfig, translate, revise } from "../../plugin/copilot/llm.ts";
 
 let tempDir: string;
-// 隔离配置文件路径：指向临时目录下【不存在】的文件。
-// llm.ts 的 resolveConfigFilePath() 在 DAEDALUS_CONFIG_PATH 未设置时会回退到
-// 真实 HOME 下的 ~/.config/daedalus/copilot.json，因此仅 delete 该环境变量
-// 并不等于隔离——开发机上的个人配置会污染断言。显式指向不存在的路径后，
-// resolveConfigFilePath() 优先返回该路径，tryReadConfigFile() 静默返回 null，
-// HOME 根本不会被读取，无需再对 HOME 做双隔离。
+// Isolated config path pointing at a nonexistent file under the temp dir.
+// When DAEDALUS_CONFIG_PATH is unset, llm.ts resolveConfigFilePath() falls back
+// to ~/.config/daedalus/copilot.json under the real HOME, so deleting the env
+// var alone is not isolation: personal config on a dev machine would leak into
+// assertions. With an explicit nonexistent path, resolveConfigFilePath() returns
+// it first and tryReadConfigFile() silently returns null, so HOME is never read
+// and no second HOME isolation layer is needed.
 let isolatedConfigPath: string;
 const originalFetch = globalThis.fetch;
 
@@ -20,8 +21,9 @@ function setup() {
 
   tempDir = Deno.makeTempDirSync({ prefix: "daedalus-llm-test-" });
 
-  // 关键隔离步骤：不再 delete DAEDALUS_CONFIG_PATH，而是显式指向不存在的临时路径，
-  // 保证「无配置文件」语义与宿主机个人配置无关（hermetic）。
+  // Key isolation step: instead of deleting DAEDALUS_CONFIG_PATH, point it at a
+  // nonexistent temp path so "no config file" semantics stay independent of the
+  // host's personal config (hermetic).
   isolatedConfigPath = join(tempDir, "isolated", "copilot.json");
   Deno.env.set("DAEDALUS_CONFIG_PATH", isolatedConfigPath);
 }
@@ -37,15 +39,15 @@ function teardown() {
   try {
     Deno.removeSync(tempDir, { recursive: true });
   } catch {
-    // 忽略清理错误
+    // Ignore cleanup errors
   }
 }
 
 Deno.test("Copilot LLM - readConfig throws error when apiKey is missing from overrides, env, and config file", () => {
   setup();
   try {
-    // hermetic 前提检查：隔离配置路径必须不存在，
-    // 否则会读到宿主机真实配置导致本断言环境耦合失败
+    // Hermetic precondition: the isolated config path must not exist, otherwise
+    // this test would read the host's real config and couple to the environment.
     expect(() => Deno.statSync(isolatedConfigPath)).toThrow();
     expect(() => readConfig()).toThrow(
       "missing LLM API key. Set DAEDALUS_LLM_API_KEY or configure ~/.config/daedalus/copilot.json",
@@ -151,11 +153,11 @@ Deno.test("Copilot LLM - readConfig enforces precedence: overrides > env vars > 
     );
     Deno.env.set("DAEDALUS_CONFIG_PATH", configPath);
 
-    // 环境变量覆盖配置文件
+    // Environment variables override the config file
     Deno.env.set("DAEDALUS_LLM_API_KEY", "env-key");
     Deno.env.set("DAEDALUS_LLM_MODEL", "env-model");
 
-    // 显式覆盖优先于环境变量和配置文件
+    // Explicit overrides take precedence over env vars and the config file
     const config = readConfig({
       model: "override-model",
     });
@@ -216,7 +218,7 @@ Deno.test("Copilot LLM - translate sends correct JSON-formatted payload and head
     expect(capturedBody.response_format).toEqual({ type: "json_object" });
     expect(Array.isArray(capturedBody.messages)).toBe(true);
     expect(capturedBody.messages[0].role).toBe("system");
-    // QQ pivot:system prompt 不再枚举白名单,改为 advisor 定位
+    // The system prompt positions the model as an advisor rather than enumerating a whitelist
     expect(capturedBody.messages[0].content).toContain("No fixed whitelist");
     expect(capturedBody.messages[1].role).toBe("user");
     expect(capturedBody.messages[1].content).toBe("show disk usage");
@@ -271,7 +273,7 @@ Deno.test("Copilot LLM - translate sends correct payload and headers to Anthropi
     expect(capturedBody.model).toBe("claude-3-5-haiku-latest");
     expect(capturedBody.max_tokens).toBe(1024);
     expect(typeof capturedBody.system).toBe("string");
-    // QQ pivot:system prompt 不再枚举白名单,改为 advisor 定位
+    // The system prompt positions the model as an advisor rather than enumerating a whitelist
     expect(capturedBody.system).toContain("No fixed whitelist");
     expect(Array.isArray(capturedBody.messages)).toBe(true);
     expect(capturedBody.messages.length).toBe(1);

@@ -1,29 +1,31 @@
-// W6 跨模块集成聚合层:验证 copilot 事务通道全链路
-//   state read(真文件)→ translate(注入捕获)→ classify → exec tx(mock 链)
-// 行为符合验收标准。本文件是**最后一层**聚合断言:单模块行为已在
-// main/exec/policy/audit/i18n 各自测试锁定,此处只验跨模块联动 +
-// i18n/audit 防回退完整性断言。
+// Cross-module integration aggregate layer: verifies the full copilot tx
+// channel flow: state read (real file) -> translate (injected capture) ->
+// classify -> exec tx (mock chain). This is the outermost aggregate assertion:
+// per-module behavior is pinned by main/exec/policy/audit/i18n tests; here we
+// only verify cross-module wiring plus i18n/audit anti-regression invariants.
 //
-// 继承的既有模式(不重写 setup/teardown):
-// - txBeginFn/txProposeFn/txPreviewFn/txApplyFn 4 注入 + 调用序记录
-// - DAEDALUS_STATE_PATH 基线锁 + withStateEnv 覆写还原
-// - 聚合差异化:state 读取走**真文件真解析**(Deno.makeTempDir + 真
-//   state.jsonl,readStateFn 不注入),tx 链走 mock 注入(绝 spawn 真二进制)。
+// Inherited patterns (setup/teardown not rewritten):
+// - inject txBeginFn/txProposeFn/txPreviewFn/txApplyFn and record call order;
+// - pin the DAEDALUS_STATE_PATH baseline and override/restore via withStateEnv;
+// - aggregate difference: state reads use a real file and real parsing
+//   (Deno.makeTempDir + real state.jsonl, readStateFn not injected); the tx
+//   chain uses mock injection (never spawns a real binary).
 import { expect } from "jsr:@std/expect@1";
 import { runCopilot } from "../../plugin/copilot/main.ts";
 import { ALLOWED_AUDIT_TOOLS, type AuditTool } from "../../plugin/copilot/audit.ts";
 import { initI18n, t } from "../../plugin/copilot/i18n.ts";
 import type { TxApplyOutcome, TxJournal, TxPreviewOutcome, TxProposeOutcome, TxStep } from "../../plugin/copilot/exec.ts";
 
-// locale 基线锁(main.test.ts 同族纪律):断言基于 en_US 文案硬编码。
+// Locale baseline lock (same discipline as main.test.ts): assertions hardcode en_US copy.
 if ((globalThis as any).Deno?.env?.set) {
   Deno.env.set("LC_ALL", "en_US.UTF-8");
 } else {
   process.env.LC_ALL = "en_US.UTF-8";
 }
 
-// state 基线锁(同法):默认把 DAEDALUS_STATE_PATH 钉到不存在路径,
-// 开发者真实 ~/.local/share 状态记忆绝不泄漏进断言;聚合用例各自覆写。
+// State baseline lock (same method): pin DAEDALUS_STATE_PATH to a nonexistent
+// path by default so the developer's real ~/.local/share state memory never
+// leaks into assertions; aggregate cases override it individually.
 const BASELINE_STATE = "/tmp/daedalus-tx-aggregate-baseline-missing.jsonl";
 if ((globalThis as any).Deno?.env?.set) {
   Deno.env.set("DAEDALUS_STATE_PATH", BASELINE_STATE);
@@ -154,7 +156,7 @@ async function withStateEnv(path: string, fn: () => Promise<void>): Promise<void
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// 聚合断言 1-5:状态注入 × 事务提议 联动(真 state 文件读 → 事务通道分流)
+// Aggregate assertions 1-5: state injection x tx proposal wiring (real state file read -> tx channel routing)
 // ═══════════════════════════════════════════════════════════════════════
 
 Deno.test("Aggregate T29 - real state file feeds KNOWN STATE into translate; L0 tx.propose runs begin->propose->preview->y->apply", async () => {
@@ -187,17 +189,17 @@ Deno.test("Aggregate T29 - real state file feeds KNOWN STATE into translate; L0 
       txApplyFn: tx.txApplyFn,
     });
 
-    // 联动①:真文件 → readStateSummary 解析 → systemContext 含该观测
+    // Wiring 1: real file -> readStateSummary parse -> systemContext contains the observation
     expect(capturedSystemContext).toBeDefined();
     expect(capturedSystemContext!.toLowerCase()).toContain("known state");
     expect(capturedSystemContext).toContain("sshd.service: ActiveState=active, SubState=running (observed 2026-09-07T02:00:00Z)");
-    // 联动②:detectTxIntent 命中 → 事务通道五步严格调用序
+    // Wiring 2: detectTxIntent hits -> strict tx channel call order
     expect(code).toBe(0);
     expect(tx.calls).toEqual(["begin", "propose", "preview", "apply"]);
     const allStdout = stdoutChunks.join("");
     expect(allStdout).toContain(`Planned changes (transaction ${TX_ID}`);
     expect(allStdout).toContain(`Transaction ${TX_ID} applied`);
-    // 联动③:审计链 translate(tx_propose)→ tx_propose → tx_apply(auto:false)
+    // Wiring 3: audit chain translate(tx_propose) -> tx_propose -> tx_apply(auto:false)
     const translateLog = auditLogs.find((l) => l.tool === "copilot_translate");
     expect(translateLog?.args.tx_kind).toBe("tx_propose");
     expect(translateLog?.args.risk_level).toBe("safe");
@@ -207,7 +209,7 @@ Deno.test("Aggregate T29 - real state file feeds KNOWN STATE into translate; L0 
     expect(proposeLog?.args.desired_state).toBe("stopped");
     const applyLog = auditLogs.find((l) => l.tool === "copilot_tx_apply");
     expect(applyLog?.args.auto).toBe(false);
-    // shell 通道绝不参与
+    // The shell channel must never participate
     expect(auditLogs.some((l) => l.tool === "copilot_confirm")).toBe(false);
     expect(stderrChunks.join("")).toBe("");
   });
@@ -249,7 +251,7 @@ Deno.test("Aggregate T29 - real state + L1 tx.apply restarted is display-only: n
       txApplyFn: tx.txApplyFn,
     });
 
-    // 状态注入照常生效,但 caution 事务绝不进执行通道(连 begin 都不发起)
+    // State injection still works, but caution tx never enters the execution channel (not even begin)
     expect(capturedSystemContext).toContain("sshd.service: ActiveState=active");
     expect(code).toBe(0);
     expect(readLineCalls).toBe(0);
@@ -272,8 +274,9 @@ Deno.test("Aggregate T29 - state read I/O failure degrades gracefully: empty con
   await initI18n();
   const dir = await Deno.makeTempDir({ prefix: "t29-state-io-err-" });
 
-  // 把 DAEDALUS_STATE_PATH 指向**目录** → 非 NotFound 的真实 I/O 错
-  // (root 下 chmod 000 恒放行,目录读取错误分类与 euid 无关,更稳)。
+  // Point DAEDALUS_STATE_PATH at a directory -> a real non-NotFound I/O error
+  // (chmod 000 is always bypassed under root; reading a directory is
+  // euid-independent and more reliable).
   await withStateEnv(dir, async () => {
     setup();
     const tx = makeTxMocks();
@@ -297,15 +300,16 @@ Deno.test("Aggregate T29 - state read I/O failure degrades gracefully: empty con
       txApplyFn: tx.txApplyFn,
     });
 
-    // 降级三钉:① 翻译继续且 systemContext 为空(未注入 → undefined);
-    // ② 错误路径经 state.summary.error 打 stderr(开发者可见);
-    // ③ 事务 L0 happy path 不受状态读取失败影响,五步照常走完。
+    // Three degradation pins: (1) translation proceeds with empty systemContext
+    // (not injected -> undefined); (2) the error path writes through
+    // state.summary.error to stderr (visible to developers); (3) the L0 tx happy
+    // path is unaffected by the state read failure and completes all steps.
     expect(code).toBe(0);
     expect(capturedSystemContext).toBeUndefined();
     expect(stderrChunks.join("")).toContain(`copilot: state read permission denied: ${dir}`);
     expect(tx.calls).toEqual(["begin", "propose", "preview", "apply"]);
     expect(stdoutChunks.join("")).toContain(`Transaction ${TX_ID} applied`);
-    // state 读取零审计事件(派生缓存≠证据)
+    // State reads produce zero audit events (derived cache != evidence)
     expect(auditLogs.some((l) => l.tool.includes("state"))).toBe(false);
   });
 
@@ -346,7 +350,7 @@ Deno.test("Aggregate T29 - non-TTY auto-authorized L0 tx with real state read re
     expect(capturedSystemContext).toContain("nginx.service: ActiveState=inactive");
     expect(tx.calls).toEqual(["begin", "propose", "preview", "apply"]);
     const applyLog = auditLogs.find((l) => l.tool === "copilot_tx_apply");
-    expect(applyLog?.args.auto).toBe(true); // 非 TTY = 系统自动授权
+    expect(applyLog?.args.auto).toBe(true); // Non-TTY = system auto-authorization
     expect(auditLogs.some((l) => l.tool === "copilot_tx_reject")).toBe(false);
   });
 
@@ -381,7 +385,7 @@ Deno.test("Aggregate T29 - user 'n' after real state read drops L0 tx: begin/pro
     });
 
     expect(code).toBe(0);
-    expect(tx.calls).toEqual(["begin", "propose", "preview"]); // apply 绝无
+    expect(tx.calls).toEqual(["begin", "propose", "preview"]); // apply never runs
     const rejectLog = auditLogs.find((l) => l.tool === "copilot_tx_reject");
     expect(rejectLog?.outcome).toBe("denied");
     expect(rejectLog?.args.reason).toBe("user denied tx");
@@ -394,7 +398,7 @@ Deno.test("Aggregate T29 - user 'n' after real state read drops L0 tx: begin/pro
 });
 
 // ═══════════════════════════════════════════════════════════════════════
-// 聚合断言 6-7:i18n 完整性(纯 Deno 实现,无 jq shell 调用)
+// Aggregate assertions 6-7: i18n completeness (pure Deno, no jq shell call)
 // ═══════════════════════════════════════════════════════════════════════
 
 async function loadLocaleDict(locale: string): Promise<Record<string, string>> {
@@ -413,7 +417,7 @@ Deno.test("Aggregate T29 - i18n key-set parity: en_US and zh_CN keys are strictl
   expect(onlyZh).toEqual([]);
   expect(enKeys.length).toBeGreaterThan(0);
   expect(enKeys.length).toBe(zhKeys.length);
-  // 全集下限:79 键(tx + state 通道补齐后的既有规模)
+  // Minimum full-set size: 79 keys (scale once tx + state channels were added)
   expect(enKeys.length).toBeGreaterThanOrEqual(79);
 });
 
@@ -421,7 +425,7 @@ Deno.test("Aggregate T29 - every t(\"literal\") in main.ts has a translation in 
   const mainSrc = await Deno.readTextFile(
     new URL("../../plugin/copilot/main.ts", import.meta.url),
   );
-  // (?<![\w$]) 排除 get("/split(" 等尾缀 t 的误报;只取字面量首参键名
+  // (?<![\w$]) excludes suffix-t false positives such as get( / split(; only literal first-arg keys are taken
   const re = /(?<![\w$])t\(\s*"([^"]+)"/g;
   const keys = [...new Set([...mainSrc.matchAll(re)].map((m) => m[1]))];
   expect(keys.length).toBeGreaterThanOrEqual(50);
@@ -433,14 +437,14 @@ Deno.test("Aggregate T29 - every t(\"literal\") in main.ts has a translation in 
   expect(missingEn).toEqual([]);
   expect(missingZh).toEqual([]);
 
-  // 运行时零兜底:LC_ALL 已钉 en_US,t(key) 绝不返回原 key
+  // Zero runtime fallback: LC_ALL is pinned to en_US, so t(key) never returns the raw key
   await initI18n();
   const rawFallback = keys.filter((k) => t(k) === k);
   expect(rawFallback).toEqual([]);
 });
 
 // ═══════════════════════════════════════════════════════════════════════
-// 聚合断言 8-9:audit 事件白名单完整性(防回退)
+// Aggregate assertions 8-9: audit event allowlist completeness (anti-regression)
 // ═══════════════════════════════════════════════════════════════════════
 
 Deno.test("Aggregate T29 - ALLOWED_AUDIT_TOOLS contains the tx event trio and the legacy six (regression guard)", async () => {
@@ -458,15 +462,16 @@ Deno.test("Aggregate T29 - ALLOWED_AUDIT_TOOLS contains the tx event trio and th
   for (const tool of required) {
     expect(ALLOWED_AUDIT_TOOLS.has(tool)).toBe(true);
   }
-  // tx 三事件是防回退核心:单独再钉一遍(语义显式)
+  // The tx trio is the anti-regression core: pin it again explicitly
   expect(ALLOWED_AUDIT_TOOLS.has("copilot_tx_propose")).toBe(true);
   expect(ALLOWED_AUDIT_TOOLS.has("copilot_tx_apply")).toBe(true);
   expect(ALLOWED_AUDIT_TOOLS.has("copilot_tx_reject")).toBe(true);
 });
 
 Deno.test("Aggregate T29 - AuditTool union stays in sync with ALLOWED_AUDIT_TOOLS (type-level exhaustive + set equality)", async () => {
-  // 类型级收口:Record<AuditTool,true> 必须逐成员给键——union 增员不改此表
-  // 编译即红(deno check/test 类型门);union 删员则字面量键报错。
+  // Type-level closure: Record<AuditTool,true> requires every member key -- adding
+  // a union member without updating this table fails compilation (deno check/test
+  // type gate); removing a member makes the extra literal key error.
   const unionExhaustive: Record<AuditTool, true> = {
     copilot_translate: true,
     copilot_reject: true,
@@ -479,7 +484,7 @@ Deno.test("Aggregate T29 - AuditTool union stays in sync with ALLOWED_AUDIT_TOOL
     copilot_tx_reject: true,
   };
   const unionMembers = Object.keys(unionExhaustive);
-  // 双向集合相等:白名单 ⊆ union 且 union ⊆ 白名单(任何一侧漂移即红)
+  // Bidirectional set equality: allowlist subset union and union subset allowlist (any drift turns red)
   for (const m of unionMembers) {
     expect(ALLOWED_AUDIT_TOOLS.has(m as string)).toBe(true);
   }

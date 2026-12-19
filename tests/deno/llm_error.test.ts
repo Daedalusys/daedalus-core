@@ -1,15 +1,18 @@
 /**
- * advisor-robustness:LLM 调用鲁棒性测试(TDD 红先行)。
+ * LLM call robustness tests.
  *
- * 覆盖(advisor-robustness plan 任务 1+2+3+6):
- * - parseTimeoutMs:DAEDALUS_LLM_TIMEOUT_MS 解析、非法回退 30000、clamp [1000, 300000]
- * - classifyFetchError:4 种错误分类(timeout / http / network / config)
- * - isRetryable:timeout/network/5xx 可重试;4xx(含 408/429)/config 不可重试
- * - callProvider 透明重试流:mock globalThis.fetch 控制调用次数与响应序列,
- *   断言重试只 1 次、最终错误带 kind/fields、重试成功无 error 痕迹
+ * Covers:
+ * - parseTimeoutMs: DAEDALUS_LLM_TIMEOUT_MS parsing, invalid values fall back
+ *   to 30000, clamped to [1000, 300000];
+ * - classifyFetchError: 4 error classes (timeout / http / network / config);
+ * - isRetryable: timeout/network/5xx are retryable; 4xx (incl. 408/429) and
+ *   config are not;
+ * - callProvider transparent retry flow: mock globalThis.fetch to control call
+ *   count and responses, asserting only 1 retry, final errors carry kind/fields,
+ *   and retry success leaves no error trace.
  *
- * 全部纯 mock:不碰真实网络(fetch 被 stub)、不碰 i18n json、不 sleep 真 2s
- * (经 _retryDelayMsForTest 注入口清零)。
+ * Fully mocked: no real network (fetch stubbed), no i18n JSON, no real 2s sleep
+ * (the _retryDelayMsForTest hook zeroes the delay).
  */
 import { expect } from "jsr:@std/expect@1";
 import { join } from "jsr:@std/path@1";
@@ -23,15 +26,16 @@ import {
 } from "../../plugin/copilot/llm.ts";
 
 const originalFetch = globalThis.fetch;
-// 集成测试统一走 openai baseUrl=http://127.0.0.1:1/v1 → endpoint 拼接结果(去尾斜杠 + /chat/completions)。
+// Integration tests use openai baseUrl=http://127.0.0.1:1/v1 -> endpoint composition (trim trailing slash + /chat/completions).
 const TEST_ENDPOINT = "http://127.0.0.1:1/v1/chat/completions";
 let tempDir = "";
 
 /**
- * 搭建 fetch 集成用例的隔离环境:
- * - DAEDALUS_CONFIG_PATH 指向不存在的临时路径 → 屏蔽宿主机个人配置(hermetic)
- * - API key / BASE_URL 经 env 注入(endpoint 无所谓,fetch 已被 stub)
- * - 超时设 1000ms;重试退避经注入口清零,测试免等真 2s
+ * Set up an isolated environment for fetch integration cases:
+ * - DAEDALUS_CONFIG_PATH points at a nonexistent temp path (hermetic, hides
+ *   host personal config);
+ * - API key / BASE_URL injected via env (endpoint is irrelevant, fetch is stubbed);
+ * - timeout 1000ms; retry backoff zeroed through the test hook, no real 2s sleep.
  */
 function setupLlmEnv(): void {
   tempDir = Deno.makeTempDirSync({ prefix: "daedalus-llm-error-test-" });
@@ -54,11 +58,11 @@ function teardownLlmEnv(): void {
   try {
     Deno.removeSync(tempDir, { recursive: true });
   } catch {
-    // 忽略清理错误
+    // Ignore cleanup errors
   }
 }
 
-/** 构造合法的 OpenAI 200 响应(content 为字符串即成功提取)。 */
+/** Build a valid OpenAI 200 response (string content is extracted as success). */
 function openaiOk(content: string): Response {
   return new Response(
     JSON.stringify({ choices: [{ message: { content } }] }),
@@ -67,7 +71,7 @@ function openaiOk(content: string): Response {
 }
 
 // ---------------------------------------------------------------------------
-// parseTimeoutMs:env 解析与 clamp 边界
+// parseTimeoutMs: env parsing and clamp boundaries
 // ---------------------------------------------------------------------------
 
 Deno.test("parseTimeoutMs - 未设置环境变量时回退默认 30000", () => {
@@ -76,8 +80,9 @@ Deno.test("parseTimeoutMs - 未设置环境变量时回退默认 30000", () => {
 });
 
 Deno.test("parseTimeoutMs - 非正数与形状非法的字符串一律回退默认 30000", () => {
-  // 后半组是 parseInt 静默前缀解析的回归用例:"1e5" 会被读成 1、"30s" 读成 30,
-  // 落到 clamp 下限后每条请求 1s 就 abort——形状门必须把它们整体拒回默认。
+  // The second half is a regression guard against parseInt's silent prefix
+  // parsing: "1e5" reads as 1 and "30s" as 30, which clamps to 1s per request
+  // and aborts every call. The shape gate must reject them all back to default.
   for (const raw of ["0", "-100", "abc", "", "  ", "1e5", "30s", "0x10", "+5000", "5_000"]) {
     Deno.env.set("DAEDALUS_LLM_TIMEOUT_MS", raw);
     expect(parseTimeoutMs()).toBe(30_000);
@@ -106,7 +111,7 @@ Deno.test("parseTimeoutMs - 过小值 clamp 到下界 1000", () => {
 });
 
 // ---------------------------------------------------------------------------
-// classifyFetchError:4 种错误分类
+// classifyFetchError: 4 error classes
 // ---------------------------------------------------------------------------
 
 Deno.test("classifyFetchError - TimeoutError(DOMException 与普通 Error)归类 timeout", () => {
@@ -141,7 +146,7 @@ Deno.test("classifyFetchError - 自带 kind 的自抛错误原样返回(引用�
       fields: { endpoint: TEST_ENDPOINT, status: 503, body: "busy", timeoutMs: 1000 },
     },
   );
-  // 已规范化的错误不得被再分类/包装,直接透传
+  // Already-normalized errors must not be reclassified or wrapped; pass through as-is
   expect(classifyFetchError(own, TEST_ENDPOINT, 1000)).toBe(own);
 });
 
@@ -152,7 +157,7 @@ Deno.test("classifyFetchError - 其余错误兜底归 network(保守分类)", ()
 });
 
 // ---------------------------------------------------------------------------
-// isRetryable:重试判定
+// isRetryable: retry decision
 // ---------------------------------------------------------------------------
 
 Deno.test("isRetryable - timeout/network/5xx 为瞬态错,可重试", () => {
@@ -170,9 +175,9 @@ Deno.test("isRetryable - 4xx(含 408/429)与 config 为语义错,不可重试", 
 });
 
 // ---------------------------------------------------------------------------
-// callProvider 重试流(集成:mock globalThis.fetch)
-// 注意:AbortSignal.timeout 的定时器可能存活到信号超时之后,
-// 这些用例关闭 op/resource 消毒器以容忍残留 timer(仅限本组用例)。
+// callProvider retry flow (integration: mock globalThis.fetch)
+// Note: AbortSignal.timeout timers may outlive the signal timeout; these cases
+// disable op/resource sanitizers to tolerate a leftover timer (this group only).
 // ---------------------------------------------------------------------------
 
 Deno.test("重试流 - 第一次 TimeoutError 第二次成功,translate 正常返回且 fetch 恰 2 次", { sanitizeOps: false, sanitizeResources: false }, async () => {
@@ -187,7 +192,7 @@ Deno.test("重试流 - 第一次 TimeoutError 第二次成功,translate 正常�
       return openaiOk('{"command":"uptime","args":[],"explanation":"Check uptime"}');
     };
 
-    // 重试成功 = happy path:不产生任何 error 痕迹,直接拿到内容
+    // Retry success = happy path: no error trace, content returned directly
     const result = await translate("show uptime");
     expect(result).toBe('{"command":"uptime","args":[],"explanation":"Check uptime"}');
     expect(calls).toBe(2);
@@ -285,7 +290,7 @@ Deno.test("重试流 - 超时持续失败:fetch 恰 2 次(只重试 1 次),最�
     expect(thrown!.kind).toBe("timeout");
     expect(thrown!.fields.endpoint).toBe(TEST_ENDPOINT);
     expect(thrown!.fields.timeoutMs).toBe(1000);
-    // 最多 1 次重试 → 最多 2 次调用
+    // At most 1 retry -> at most 2 calls
     expect(calls).toBe(2);
   } finally {
     teardownLlmEnv();
@@ -311,7 +316,7 @@ Deno.test("重试流 - 第二次失败以第二次的规范化错误为准(先 t
       thrown = e as Error & NormalizedLLMError;
     }
     expect(thrown).not.toBeNull();
-    // 最终抛的是第二次(更新更准)的错误,而不是第一次的 timeout
+    // The final thrown error is the second (fresher, more accurate) one, not the first timeout
     expect(thrown!.kind).toBe("http");
     expect(thrown!.fields.status).toBe(401);
     expect(calls).toBe(2);
