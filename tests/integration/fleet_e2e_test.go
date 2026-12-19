@@ -1,10 +1,10 @@
-// Package integration_test 的 fleet 腿:Plan C 端到端(控制面侧)。
+// Package integration_test fleet leg: Plan C end-to-end (control-plane side).
 //
-// 本文件把 tests/fleet/fixtures/ 里的两份 Plan 真跑一遍——不是 mock Dispatch,
-// 而是起一个**真实 mTLS 的假 agent**(loopback TCP + 双向证书),让控制面经
-// fleet.NewScheduler 走完整链路:Register 填 registry → ApplyIntent → 分桶。
-// 这样 5/6/7 三类判定(低危跑完 / 高危遇无回滚点当场 dirty / 结果文案点名
-// snapshot 能力)在 CI 里就是可重复的判据,不依赖真机。
+// This file really runs the two Plans in tests/fleet/fixtures/ -- not mock Dispatch,
+// but a **real mTLS fake agent** (loopback TCP + mutual certs), driving the control plane through
+// fleet.NewScheduler over the full path: Register fills registry -> ApplyIntent -> bucketing.
+// This makes the 5/6/7 verdict classes (low-risk completes / high-risk dirty on a node without a rollback point /
+// message names the snapshot capability) repeatable criteria in CI without real machines.
 package integration_test
 
 import (
@@ -34,8 +34,8 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/policy"
 )
 
-// fixturePath 返回 tests/fleet/fixtures 下的夹具路径
-// (go test 的 CWD 是包目录 tests/integration)。
+// fixturePath returns the fixture path under tests/fleet/fixtures
+// (go test's CWD is the package dir tests/integration).
 func fixturePath(t *testing.T, name string) string {
 	t.Helper()
 	p, err := filepath.Abs(filepath.Join("..", "fleet", "fixtures", name))
@@ -48,7 +48,7 @@ func fixturePath(t *testing.T, name string) string {
 	return p
 }
 
-// loadFixture 按 objectmodel.Plan 解进夹具并校验(夹具必须自身合法)。
+// loadFixture decodes the fixture into objectmodel.Plan and validates it (the fixture itself must be legal).
 func loadFixture(t *testing.T, name string) objectmodel.Plan {
 	t.Helper()
 	raw, err := os.ReadFile(fixturePath(t, name))
@@ -65,8 +65,8 @@ func loadFixture(t *testing.T, name string) objectmodel.Plan {
 	return plan
 }
 
-// fakeAgent 是只做 Register / ApplyIntent 的被控端桩:snapshot 能力按 agent_id
-// 决定(名字带 "no-snapshot" 的机器故意回 NONE,复现 RF1 场景)。
+// fakeAgent is an agent stub implementing only Register / ApplyIntent: snapshot capability is decided by agent_id
+// (a machine whose name contains "no-snapshot" deliberately returns NONE, reproducing the RF1 scenario).
 type fakeAgent struct {
 	agentv1.UnimplementedAgentServiceServer
 	applied []string
@@ -77,15 +77,15 @@ func (a *fakeAgent) Register(_ context.Context, req *agentv1.RegisterRequest) (*
 	if strings.Contains(req.GetAgentId(), "no-snapshot") {
 		cap = agentv1.SnapshotCapability_SNAPSHOT_CAPABILITY_NONE
 	}
-	// node_id 由控制面在响应里给出:本桩让它等于 agent_id(= 夹具的 machine_id),
-	// 使 Plan 的 machine_id 可以直接引用。
+	// node_id is supplied by the control plane in the response: this stub makes it equal agent_id (= fixture machine_id),
+	// so the Plan's machine_id can reference it directly.
 	return &agentv1.RegisterResponse{
 		NodeId:             req.GetAgentId(),
 		SnapshotCapability: cap,
 	}, nil
 }
 
-// Heartbeat 回 Ack=true:调度器下发前会做一次活性预检,健康节点必须答活。
+// Heartbeat returns Ack=true: the scheduler probes liveness before dispatch, so a healthy node must answer.
 func (a *fakeAgent) Heartbeat(_ context.Context, _ *agentv1.HeartbeatRequest) (*agentv1.HeartbeatResponse, error) {
 	return &agentv1.HeartbeatResponse{Ack: true}, nil
 }
@@ -98,8 +98,8 @@ func (a *fakeAgent) ApplyIntent(_ context.Context, req *agentv1.ApplyIntentReque
 	}, nil
 }
 
-// toolFakeAgent 在 fakeAgent 之上实现只读工具调用面:工具清单由用例给定,
-// 调用回报可以切成「插件自报错误」(RPC 仍然成功)。
+// toolFakeAgent implements the read-only tool-call surface on top of fakeAgent: the tool list is given by the case,
+// and call responses can be switched to "plugin self-reported error" (the RPC still succeeds).
 type toolFakeAgent struct {
 	fakeAgent
 	tools   []*agentv1.ToolDescriptor
@@ -121,8 +121,8 @@ func (a *toolFakeAgent) CallTool(_ context.Context, req *agentv1.CallToolRequest
 	return resp, nil
 }
 
-// startFakeAgent 在 loopback 上起一个双向 TLS 的 agent 桩,并把控制面的凭证
-// 环境变量指向它,返回监听地址。
+// startFakeAgent starts a mutual-TLS agent stub on loopback, points the control plane's credential
+// env vars at it, and returns the listen address.
 func startFakeAgent(t *testing.T, agent agentv1.AgentServiceServer) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -153,9 +153,9 @@ func startFakeAgent(t *testing.T, agent agentv1.AgentServiceServer) string {
 	return lis.Addr().String()
 }
 
-// TestFleetE2E_LowRiskPlanCompletes 是 spec §5.3 的低危腿:3 台机、1 条
-// package.set nginx(low)、count size=2 → 全部落地、status=complete、
-// 每条结果都带 tx_id(可回滚点存在)。
+// TestFleetE2E_LowRiskPlanCompletes is the spec §5.3 low-risk leg: 3 machines, 1
+// package.set nginx (low), count size=2 -> all land, status=complete,
+// every result carries tx_id (a rollback point exists).
 func TestFleetE2E_LowRiskPlanCompletes(t *testing.T) {
 	agent := &fakeAgent{}
 	addr := startFakeAgent(t, agent)
@@ -182,13 +182,13 @@ func TestFleetE2E_LowRiskPlanCompletes(t *testing.T) {
 	}
 }
 
-// TestFleetE2E_HighRiskPlanStopsOnNodeWithoutSnapshot 是 RF1:该 kind 既没有内建
-// 回滚点、执行器也产不出回滚凭据时(container),高危 intent 在**下发前**就被拒,
-// 且文案点名 snapshot 能力;整批转 dirty,一个 RPC 都不发。
+// TestFleetE2E_HighRiskPlanStopsOnNodeWithoutSnapshot is RF1: when this kind has neither a built-in
+// rollback point nor an executor that can produce rollback credentials (container), the high-risk intent is rejected **before dispatch**,
+// the message names the snapshot capability, and the whole batch turns dirty with zero RPCs sent.
 //
-// 2026-11-15:准入改为与执行侧同口径(objectmodel.AdmitsHighRisk)后,"没有还原
-// 手段"不再由节点自报的 snapshot 能力决定,而由 kind 决定 —— 所以这条用例改用
-// container 夹具:package / service 有执行器凭据,本来就该下发(见下一条)。
+// 2026-11-15: after admission aligned with the exec side (objectmodel.AdmitsHighRisk), "no restore
+// means" is no longer decided by the node's self-reported snapshot capability but by kind -- so this case switched to
+// the container fixture: package / service have executor credentials and should be dispatched (see next test).
 func TestFleetE2E_HighRiskPlanStopsOnNodeWithoutSnapshot(t *testing.T) {
 	agent := &fakeAgent{}
 	addr := startFakeAgent(t, agent)
@@ -214,12 +214,12 @@ func TestFleetE2E_HighRiskPlanStopsOnNodeWithoutSnapshot(t *testing.T) {
 	}
 }
 
-// TestFleetE2E_HighRiskPackageAdmittedOnAgentNodes 钉住 2026-11-15 定的口径:
-// package 高危在 agent 节点上**要**下发 —— 执行器靠 dnf/apt 的回滚凭据还原,
-// 节点自报的宿主快照能力(BTRFS/LVM/rsync/NONE)不参与这条判定。
+// TestFleetE2E_HighRiskPackageAdmittedOnAgentNodes pins the 2026-11-15 ruling:
+// high-risk package **must** be dispatched on agent nodes -- the executor restores via dnf/apt rollback credentials,
+// and the node's self-reported host snapshot capability (BTRFS/LVM/rsync/NONE) does not participate in this decision.
 //
-// 反证意义:改动之前控制面按 kind==file 判,package 高危在 agent 节点恒拒,
-// 而 agent 其实收得下 —— 同一份契约两种口径,真机验收就是这么撞上的。
+// Counter-example rationale: before the change the control plane decided by kind==file, so high-risk package was always rejected on agent nodes
+// even though agents can accept it -- one contract with two criteria, exactly what real-machine acceptance hit.
 func TestFleetE2E_HighRiskPackageAdmittedOnAgentNodes(t *testing.T) {
 	agent := &fakeAgent{}
 	addr := startFakeAgent(t, agent)
@@ -238,9 +238,9 @@ func TestFleetE2E_HighRiskPackageAdmittedOnAgentNodes(t *testing.T) {
 	}
 }
 
-// TestFleetE2E_ToolCallerReadOnlySurface 把巡检链路的工具面走一遍真 mTLS:
-// 工具清单与节点报的一致、调用参数原样到达节点、插件自报错误归到「工具失败」
-// (不是「被拒」也不是「节点不可达」)。
+// TestFleetE2E_ToolCallerReadOnlySurface walks the verification tool surface over real mTLS:
+// the tool list matches what the node reported, call arguments reach the node verbatim, and plugin self-reported errors map to "tool failed"
+// (neither "rejected" nor "node unreachable").
 func TestFleetE2E_ToolCallerReadOnlySurface(t *testing.T) {
 	want := []*agentv1.ToolDescriptor{
 		{PluginId: "daedalus.shell", ToolName: "shell_exec", Description: "受控命令执行", ReadOnly: true},
@@ -308,8 +308,8 @@ func TestFleetE2E_ToolCallerReadOnlySurface(t *testing.T) {
 	}
 }
 
-// registerFixtureMachines 经真实 Register 把 Plan 里的目标机登记进 registry
-// (agent_id 取 machine_id,使假 agent 能按名字决定 snapshot 能力)。
+// registerFixtureMachines registers the Plan's target machines into the registry via real Register
+// (agent_id = machine_id so the fake agent can decide snapshot capability by name).
 func registerFixtureMachines(t *testing.T, addr string, plan objectmodel.Plan) *fleet.Registry {
 	t.Helper()
 	reg, err := fleet.OpenRegistry()
@@ -323,8 +323,8 @@ func registerFixtureMachines(t *testing.T, addr string, plan objectmodel.Plan) *
 			AgentID: m.MachineID,
 			Kind:    m.Kind,
 			Distro:  "ubuntu",
-			// 版本故意给矩阵外的值 → support_level 走分级诚实度(与夹具的
-			// experimental 那台对得上;supported 那台在本测试里不参与断言)。
+			// Version deliberately outside the matrix -> support_level exercises graded honesty (matching the fixture's
+			// experimental machine; the supported one does not participate in assertions here).
 			DistroVersion: "99.99",
 		})
 		if err != nil {
@@ -337,9 +337,9 @@ func registerFixtureMachines(t *testing.T, addr string, plan objectmodel.Plan) *
 	return reg
 }
 
-// ---------------- 测试用 PKI(仅本文件用;与 internal/fleet 的测试夹具同构) ----
+// ---------------- test-only PKI (used only in this file; isomorphic to internal/fleet test fixtures) ----
 
-// newCA 生成自签 CA 并落盘 ca.pem,返回证书与私钥。
+// newCA generates a self-signed CA and writes ca.pem, returning the certificate and private key.
 func newCA(t *testing.T, dir string) (*x509.Certificate, *ecdsa.PrivateKey) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -367,7 +367,7 @@ func newCA(t *testing.T, dir string) (*x509.Certificate, *ecdsa.PrivateKey) {
 	return cert, key
 }
 
-// issueCert 由 CA 签发一张证书,返回加载好的 tls.Certificate 与证书/私钥路径。
+// issueCert has the CA issue one certificate and returns the loaded tls.Certificate plus cert/key paths.
 func issueCert(t *testing.T, dir string, ca *x509.Certificate, caKey *ecdsa.PrivateKey, name string, dns []string, ips []net.IP) (tls.Certificate, string, string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -403,7 +403,7 @@ func issueCert(t *testing.T, dir string, ca *x509.Certificate, caKey *ecdsa.Priv
 	return cert, certPath, keyPath
 }
 
-// writePEM 落一个 PEM 块。
+// writePEM writes one PEM block.
 func writePEM(t *testing.T, path, blockType string, der []byte) {
 	t.Helper()
 	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: blockType, Bytes: der}), 0o600); err != nil {

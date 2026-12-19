@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# 跨仓制品边钉版本门禁:SDK 与 plugins 的版本只有 files/scripts/cross-repo-pins.env
-# 一个事实源,四个消费点都必须与它一致,且任何一处都不得回落到「默认分支 / latest」。
-# 全静态:不下载、不联网、不碰镜像。
+# Cross-repo artifact pin gate: SDK and plugins versions have exactly one source of truth,
+# files/scripts/cross-repo-pins.env; all four consumers must agree with it, and none may
+# fall back to a default branch or latest.
+# Fully static: no downloads, no network, no image access.
 #
-# 为什么要有这条门禁:2026-11-17 之前 go.mod 是占位版本(CI 回退 SDK 默认分支)、
-# 插件取 `gh release download` 不带 tag(永远 latest)。同一个 commit 隔天重跑会拿到
-# 不同的 SDK / 插件,「某个 sha 构建出的镜像」无法回查 —— 证据链在这里断掉。
+# Why this gate exists: before 2026-11-17 go.mod carried a placeholder version (CI fell back
+# to the SDK default branch) and plugins were fetched with `gh release download` without a
+# tag (always latest). Re-running the same commit the next day could pull different SDK /
+# plugin code, so "the image built from sha X" could not be reproduced -- the evidence chain
+# broke here.
 #
-# 用法: cross-repo-pin.sh [--selftest]
+# Usage: cross-repo-pin.sh [--selftest]
 set -euo pipefail
 
 ROOT="${CROSS_REPO_PIN_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
@@ -21,14 +24,15 @@ fail_n=0
 fail() { printf 'FAIL: %s\n' "$1" >&2; fail_n=$((fail_n + 1)); }
 ok() { printf '  OK  %s\n' "$1"; }
 
-# non_comment_lines <文件> —— 去掉整行注释与空行后的有效行。
-# 「字符串出现过」不等于「代码真在」:注释掉的 source 行、注释里的同名字样都曾让
-# 门禁假绿,故凡是断言"某动作存在"的判据一律只看非注释行。
+# non_comment_lines <file> -- effective lines after dropping full-line comments and blanks.
+# "The string appears" is not "the code is present": a commented-out source line or the same
+# token in a comment once gave the gate a false green, so every "action exists" assertion
+# looks only at non-comment lines.
 non_comment_lines() {
     awk '!/^[[:space:]]*#/ && !/^[[:space:]]*$/' "$1" 2>/dev/null || true
 }
 
-# load_pins —— 以子 shell 读取两项,缺失即空串。
+# load_pins -- read both values in a subshell; missing values become empty strings.
 load_pins() {
     [ -f "$ENV_FILE" ] || return 0
     # shellcheck disable=SC1090
@@ -40,7 +44,8 @@ read_pins() {
     IFS=$'\t' read -r SDK_VERSION PLUGINS_VERSION <<<"$(load_pins)" || true
 }
 
-# 形态先立:下游每个消费点都拿这两项当输入,形态错会让后续判据与构建一起失真。
+# Establish shape first: every downstream consumer takes these two as input; a bad shape
+# distorts both later checks and the build.
 check_env_form() {
     if [ ! -f "$ENV_FILE" ]; then
         fail "缺少 files/scripts/cross-repo-pins.env(跨仓版本唯一事实源)"
@@ -54,8 +59,9 @@ check_env_form() {
     if [ "$fail_n" -eq 0 ]; then ok "cross-repo-pins.env 两项形态合法(SDK $SDK_VERSION / plugins $PLUGINS_VERSION)"; fi
 }
 
-# go.mod 是 Go 工具链唯一认的版本位;它与事实源不一致时,CI 的 checkout ref 会
-# 悄悄变成另一个版本 —— 那正是「占位版本回退默认分支」这条老漏洞的入口。
+# go.mod is the only version location the Go toolchain recognizes; if it disagrees with the
+# source of truth, CI's checkout ref silently becomes another version -- the entry point for
+# the old "placeholder falls back to default branch" hole.
 check_gomod() {
     if [ ! -f "$GOMOD" ]; then fail "缺少 go.mod"; return; fi
     if grep -qF 'v0.0.0-00010101000000-000000000000' "$GOMOD"; then
@@ -70,8 +76,9 @@ check_gomod() {
     fi
 }
 
-# 平级布局的 workspace replace 必须跟着 require 走:漏了它,本机 go build 会去解析
-# 一个不存在的 ../daedalus-plugins/daedalus-sdk 路径,表现为「改了依赖本地编不过」。
+# The side-by-side workspace replace must follow require: without it local go build tries
+# to resolve a non-existent ../daedalus-plugins/daedalus-sdk path and "local build breaks
+# after changing the dependency".
 check_gowork_example() {
     if [ ! -f "$GOWORK_EXAMPLE" ]; then fail "缺少 go.work.example"; return; fi
     if ! non_comment_lines "$GOWORK_EXAMPLE" \
@@ -82,8 +89,9 @@ check_gowork_example() {
     fi
 }
 
-# CI 的取值链:版本必须从一个 step 的输出流到 checkout ref / 下载 tag,
-# 且生产端 step 必须在位(step 消失后表达式仍"合法",只是永远解析成空串 → 浮动)。
+# CI value chain: the version must flow from one step's output to the checkout ref / download
+# tag, and the producing step must exist (if it disappears the expression still looks legal
+# but always resolves to an empty string -> floating).
 check_workflow() {
     if [ ! -f "$WORKFLOW" ]; then fail "缺少 .github/workflows/build.yml"; return; fi
     local body
@@ -93,8 +101,8 @@ check_workflow() {
         fail "build.yml 里没有 'id: cross-repo-pins' 的 step(版本取值链的生产端不存在)"
     fi
 
-    # SDK checkout 的 ref:必须是 pins 输出的表达式,不许留空、不许写字面量。
-    # 取「repository: Daedalusys/daedalus-sdk」之后的第一个 ref: 行。
+    # SDK checkout ref: must be the expression from pins output, never empty or a literal.
+    # Take the first ref: line after `repository: Daedalusys/daedalus-sdk`.
     local sdk_ref
     sdk_ref="$(awk '
         /repository:[[:space:]]*Daedalusys\/daedalus-sdk[[:space:]]*$/ { want=1; next }
@@ -109,10 +117,10 @@ check_workflow() {
         ok "build.yml 的 SDK checkout 钉在 pins 输出的 tag 上"
     fi
 
-    # 插件下载:凡是从 daedalus-plugins 的 release 取 zip,必须带上钉死的版本。
-    # gh release download 的 tag 是**位置参数**(没有 --tag 这个 flag —— 写过
-    # `--tag` 的版本在 CI 上直接 "unknown flag: --tag" 断掉),故判据是
-    # 「下载行里带版本表达式」。
+    # Plugin download: anything fetching zips from the daedalus-plugins release must carry
+    # the pinned version. The gh release download tag is a **positional argument** (there is
+    # no --tag flag -- a version using `--tag` failed in CI with "unknown flag: --tag"), so
+    # the criterion is "the download line carries the version expression".
     local dl
     dl="$(grep 'gh release download' <<<"$body" | grep 'Daedalusys/daedalus-plugins' || true)"
     if [ -z "$dl" ]; then
@@ -126,7 +134,7 @@ check_workflow() {
     fi
 }
 
-# 本机腿必须与 CI 同源:否则本机验过的镜像和 CI 出的镜像是两套依赖。
+# The local leg must use the same source as CI, or locally tested and CI-built images use different dependencies.
 check_fetch_script() {
     if [ ! -f "$FETCH" ]; then fail "缺少 scripts/fetch-plugins.sh"; return; fi
     local body dl
@@ -159,7 +167,7 @@ run_checks() {
     return "$fail_n"
 }
 
-# 自检:门禁必须能对一份已知不合格的树变红,否则它只是一段永远打印 OK 的脚本。
+# Selftest: the gate must turn red on a known-bad tree, otherwise it is just a script that always prints OK.
 selftest() {
     local tmp good bad rc=0
     tmp="$(mktemp -d)"
@@ -235,8 +243,8 @@ EOF
         echo "PASS selftest/gowork-drift"
     fi
 
-    # --tag 是真实踩过的坑:gh release download 没有这个 flag,CI 上直接
-    # "unknown flag: --tag"。门禁必须把这种写法判红,否则它又会溜进 workflow。
+    # --tag is a real pitfall: gh release download has no such flag and CI fails with
+    # "unknown flag: --tag". The gate must flag this form or it slips back into the workflow.
     bad="$tmp/bad4"; mk_good_tree "$bad"
     sed -i 's|gh release download "v${{ steps.cross-repo-pins.outputs.plugins_version }}" |gh release download --tag "v${{ steps.cross-repo-pins.outputs.plugins_version }}" |' \
         "$bad/.github/workflows/build.yml"

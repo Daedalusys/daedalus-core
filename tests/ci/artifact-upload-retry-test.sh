@@ -1,32 +1,36 @@
 #!/usr/bin/env bash
-# artifact-upload-retry-test.sh —— 自托管腿的证据上传必须「成对」:第一次失败让出来,
-# 第二步用 overwrite: true 重传,且第二步自己不许 continue-on-error。
+# artifact-upload-retry-test.sh -- evidence upload in the self-hosted leg must come in pairs:
+# the first attempt is allowed to fail, the second retries with overwrite: true, and the
+# second must not use continue-on-error itself.
 #
-# 为什么必须有(2026-12-18 实测,run 50308745724):
-#   `Upload guest probe evidence` 在 blob.core.windows.net 上报
-#   `Failed to FinalizeArtifact: Unable to make request: ECONNRESET` —— 一次传输层
-#   抖动让整条腿变红,而那一刻网络并没有真的坏(与 #261 查到的 mihomo 代理慢链路
-#   同源)。actions/upload-artifact 没有 retry 输入,能给的只有「再来一次」;
-#   但「再来一次」若也加上 continue-on-error,就变成「证据永远缺失却没人知道」——
-#   所以这里同时钉住两侧:第一次失败可以放过,重试那一次失败必须判红。
+# Why this is required (measured 2026-12-18, run 50308745724):
+#   `Upload guest probe evidence` against blob.core.windows.net reported
+#   `Failed to FinalizeArtifact: Unable to make request: ECONNRESET` -- one transport-layer
+#   blip turned the whole leg red although the network was not really down (same root cause
+#   as the slow mihomo proxy path from #261). actions/upload-artifact has no retry input, so
+#   the only option is "try again"; but if "try again" also used continue-on-error, evidence
+#   would be missing forever with nobody knowing. Hence both sides are pinned here: the first
+#   attempt may fail, a failed retry must turn red.
 #
-# 判定是 mapping 结构解析,不是全文 grep:注释与 run 块里的字样不算步骤。
+# Detection is structural mapping parsing, not a full-text grep: mentions in comments or
+# run blocks do not count as steps.
 #
-# 用法:
-#   bash tests/ci/artifact-upload-retry-test.sh             # 扫真实 workflow
-#   bash tests/ci/artifact-upload-retry-test.sh --selftest  # 合成样本证伪守门本身
+# Usage:
+#   bash tests/ci/artifact-upload-retry-test.sh             # scan the real workflow
+#   bash tests/ci/artifact-upload-retry-test.sh --selftest  # falsify the gate with synthetic samples
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 WF="${WF:-$ROOT/.github/workflows/build.yml}"
-# 覆盖度下限:真实 workflow 里证据上传的 artifact 至少这么多对(每对 2 步)。
-# 低于它即认为步骤被改名/删掉 —— 守门不得静默变绿。
+# Coverage floor: the real workflow must contain at least this many evidence upload pairs
+# (2 steps each). Below it, steps are assumed renamed/deleted -- the gate must not go green silently.
 MIN_EVIDENCE_PAIRS=4
 
-# parse_steps <wf> —— 把 workflow 的步骤摊平成一行一条记录(\x1f 分隔,空字段保得住):
-#   idx name id uses if continue-on-error with.name with.path with.retention-days
-#   with.overwrite line
-# 为什么用 \x1f 而不是 \t:bash 的 read 对空白分隔符会把连续空字段吞掉。
+# parse_steps <wf> -- flatten workflow steps into one record per line (\x1f separated so
+# empty fields survive): idx name id uses if continue-on-error with.name with.path
+# with.retention-days with.overwrite line.
+# Why \x1f instead of \t: bash read treats whitespace separators specially and collapses
+# consecutive empty fields.
 parse_steps() {
     awk -f - "$1" <<'AWK'
 function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
@@ -59,7 +63,7 @@ BEGIN {
     t = code
     while (substr(t, 1, 1) == " ") { ind++; t = substr(t, 2) }
 
-    # 块标量(run: | / run: >)的内容不是 YAML 结构 —— 整段跳过。
+    # Block scalar (run: | / run: >) content is not YAML structure -- skip the whole block.
     if (block_indent >= 0) {
         if (code ~ /^[ \t]*$/) next
         if (ind >= block_indent) next
@@ -67,13 +71,13 @@ BEGIN {
     }
     if (code ~ /^[ \t]*$/) next
 
-    # 块标量起始(key: | 形态)
+    # Block scalar start (key: | form)
     if (code ~ /^[ \t]*[A-Za-z0-9_".-]+:[ \t]*[|>][-+0-9]*[ \t]*$/) {
         block_indent = ind + 1
         next
     }
 
-    # 步骤起始:`- <步骤键>:` 开头的列表项(与 workflow-hygiene.sh 同款判据)
+    # Step start: list item starting with `- <step key>:` (same criterion as workflow-hygiene.sh)
     if (code ~ /^[ \t]*-[ \t]*(name|uses|id|shell|run|with|env|if|working-directory|continue-on-error|timeout-minutes)[ \t]*:/) {
         emit()
         instep = 1; idx++; startline = NR; step_indent = ind
@@ -116,7 +120,7 @@ END { emit() }
 AWK
 }
 
-# check_file <wf> <证据 artifact 对的下限> —— 有违规逐条打到 stdout 并返回 1。
+# check_file <wf> <evidence artifact pair floor> -- print each violation to stdout and return 1.
 check_file() {
     local wf="$1" min_pairs="$2" recs viol=0
     recs="$(mktemp)"
@@ -128,7 +132,7 @@ check_file() {
     while IFS=$'\x1f' read -r idx name id uses cond coe w_name w_path w_ret w_over line; do
         [ -n "$idx" ] || continue
         case "$uses" in
-            actions/upload-artifact@*) ;;   # 只有上传步参与判定
+            actions/upload-artifact@*) ;;   # only upload steps participate
             *) continue ;;
         esac
         u_idx+=("$idx"); u_name+=("$name"); u_id+=("$id"); u_uses+=("$uses")
@@ -138,9 +142,9 @@ check_file() {
     rm -f "$recs"
 
     local n=${#u_idx[@]} i j
-    # 规则A:任何 upload-artifact 带 overwrite: true 的,其 if 必须含
-    # `outcome == 'failure'` —— 直接把 overwrite 加在第一次上传上,等于每次
-    # 都先删已有 artifact 再传,并发/重跑时把别人刚传好的同名证据抹掉。
+    # Rule A: any upload-artifact with overwrite: true must have `outcome == 'failure'` in
+    # its if -- adding overwrite to the first upload deletes an existing artifact before
+    # every upload and wipes same-named evidence another run just uploaded under concurrency/rerun.
     for ((i = 0; i < n; i++)); do
         if [ "${u_wover[$i]}" = "true" ] && [ "${u_cond[$i]//outcome == \'failure\'/}" = "${u_cond[$i]}" ]; then
             printf '  规则A %s:%s upload-artifact 带 overwrite: true 但 if 不含 outcome == '\''failure'\'': %s\n' \
@@ -149,14 +153,14 @@ check_file() {
         fi
     done
 
-    # 规则B:名字以 -evidence 结尾的上传步必须成对(第一次 + 重试)。
+    # Rule B: upload steps whose name ends in -evidence must come in pairs (first + retry).
     local pairs=0 checked_names=" "
     for ((i = 0; i < n; i++)); do
         case "${u_wname[$i]}" in
             *-evidence) ;;
             *) continue ;;
         esac
-        # 同一个 artifact 名只处理一次(按首次出现)
+        # Process each artifact name once (at first appearance)
         case "$checked_names" in *" ${u_wname[$i]} "*) continue ;; esac
         checked_names="$checked_names${u_wname[$i]} "
 
@@ -175,7 +179,7 @@ check_file() {
         fi
         pairs=$((pairs + 1))
 
-        # 第一步:失败让出来(id + continue-on-error: true + if 含 always())
+        # Step 1: let failure through (id + continue-on-error: true + if contains always())
         if [ -z "${u_id[$first]}" ]; then
             printf '  规则B %s:%s 证据上传 %s 第一步缺 id(重试步没法引用它的 outcome)\n' \
                 "$wf" "${u_line[$first]}" "$wnam"
@@ -197,8 +201,8 @@ check_file() {
             viol=$((viol + 1))
         fi
 
-        # 第二步:只在第一步失败时跑,overwrite: true 覆盖半截 artifact,
-        # 且自己**不许** continue-on-error(真失败仍判红)。
+        # Step 2: run only when step 1 failed, overwrite: true replaces the partial artifact,
+        # and it must **not** use continue-on-error (a real failure still turns red).
         local want="steps.${u_id[$first]}.outcome == 'failure'"
         [ -n "${u_id[$first]}" ] || want="steps.<空id>.outcome == 'failure'"
         case "${u_cond[$second]}" in
@@ -234,7 +238,7 @@ check_file() {
         fi
     done
 
-    # 规则C:覆盖度 —— 扫到的证据对低于下限,说明步骤被改名/删掉了,不是「全绿」。
+    # Rule C: coverage -- fewer evidence pairs than the floor means steps were renamed/deleted, not "all green".
     if [ "$pairs" -lt "$min_pairs" ]; then
         printf '  规则C %s 证据上传对只有 %d 对(下限 %d)—— 步骤被改名/删了?不得报 OK\n' \
             "$wf" "$pairs" "$min_pairs"
@@ -266,7 +270,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:'
 
-    # 正确的两步形态。$1 可改写「重试步的 if / overwrite / continue-on-error」。
+    # Correct two-step shape; $1 can rewrite "retry step if / overwrite / continue-on-error".
     good() {
         printf '%s\n' "$HDR
       - name: Upload e
@@ -295,7 +299,7 @@ jobs:
     st 0 "$rc" "正确形态(两步 + overwrite: true + 重试不吞失败) → 放行"
     st 1 "$(grep -c '^OK: ' "$tmp/out")" "放行时打印 OK 与对数"
 
-    # 缺重试步(退回「一次上传」)
+    # Missing retry step (falls back to a single upload)
     printf '%s\n' "$HDR
       - name: Upload e
         if: always()
@@ -308,7 +312,7 @@ jobs:
     st 1 "$rc" "缺重试步(只剩一次上传) → 拒"
     st 1 "$(grep -c '规则B' "$tmp/out")" "缺重试步 → 逐条定位"
 
-    # 重试步也 continue-on-error(真失败被吞 → 证据永远缺失却绿)
+    # Retry step also uses continue-on-error (real failure swallowed -> evidence missing yet green)
     printf '%s\n' "$HDR
       - name: Upload e
         if: always()
@@ -331,7 +335,7 @@ jobs:
     rc=0; check_file "$tmp/w.yml" 1 >"$tmp/out" 2>&1 || rc=$?
     st 1 "$rc" "重试步也 continue-on-error(吞掉真失败) → 拒"
 
-    # 重试步缺 overwrite: true(同名 artifact 已存在 → 重试必然失败)
+    # Retry step missing overwrite: true (same-named artifact exists -> retry always fails)
     printf '%s\n' "$HDR
       - name: Upload e
         if: always()
@@ -352,7 +356,7 @@ jobs:
     rc=0; check_file "$tmp/w.yml" 1 >"$tmp/out" 2>&1 || rc=$?
     st 1 "$rc" "重试步缺 overwrite: true → 拒"
 
-    # 第一次上传就带 overwrite: true(并发/重跑时抹掉别人刚传好的同名证据)
+    # First upload carries overwrite: true (wipes another run's same-named evidence)
     printf '%s\n' "$HDR
       - name: Upload e
         if: always()
@@ -367,7 +371,7 @@ jobs:
     rc=0; check_file "$tmp/w.yml" 1 >"$tmp/out" 2>&1 || rc=$?
     st 1 "$rc" "第一次上传就 overwrite: true → 拒(规则A)"
 
-    # 重试步 if 引用了不存在的 id(条件永不成立 → 重试形同虚设)
+    # Retry step if references a non-existent id (condition never true -> retry is useless)
     printf '%s\n' "$HDR
       - name: Upload e
         if: always()
@@ -389,12 +393,12 @@ jobs:
     rc=0; check_file "$tmp/w.yml" 1 >"$tmp/out" 2>&1 || rc=$?
     st 1 "$rc" "重试步 if 引用了别的 id → 拒"
 
-    # 覆盖度:1 对但下限 4 → 拒(不得静默变绿)
+    # Coverage: 1 pair but floor 4 -> reject (must not go green silently)
     good >/dev/null 2>&1 || true
     rc=0; check_file "$tmp/w.yml" 4 >"$tmp/out" 2>&1 || rc=$?
     st 1 "$rc" "证据对低于下限 → 拒(规则C,不得静默变绿)"
 
-    # 注释与 run 块里的字样不算步骤
+    # Mentions in comments and run blocks do not count as steps
     printf '%s\n' "$HDR
       # - uses: $S
       - name: gen

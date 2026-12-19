@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# daedalus-blueprint-ui 单元门禁:把「UI 与 MCP 是同一套判定、同一套沙箱」钉住。
+# daedalus-blueprint-ui unit gate: pins "UI and MCP share one decision path and one sandbox".
 #
-# 三道检查:
-#  ① 单元存在,ExecStart 走插件安装态的同一个二进制 + `ui` 子命令,监听地址必须是回环
-#     —— 写成 0.0.0.0 等于把"本机运维界面"变成局域网服务,这一条不许靠人眼。
-#  ② 沙箱 drop-in 的 [Service] 指令段与 daedalus-blueprint.service.d/landlock.conf 相等
-#     —— 两条入口跑同一个 applyOnce、写同一批目录、spawn 同一批 post_check,沙箱面
-#     不许因入口不同而弱一档。这类漂移不会报错,只会静默变松,故必须逐行比。
-#  ③ 两份 CORE_UNITS(76 构建脚本 / plugin-inventory 门禁)都含 blueprint-ui 且彼此相等
-#     —— 少一处,构建期的「插件单元集合 == CAPS」反向比对就会失败,但报错信息离真因很远。
+# Three checks:
+#  1) The unit exists, ExecStart uses the installed plugin binary with the `ui` subcommand,
+#     and the listen address is loopback -- 0.0.0.0 would turn the local operations UI
+#     into a LAN service, which cannot be left to eyeballing.
+#  2) The sandbox drop-in [Service] directives equal daedalus-blueprint.service.d/landlock.conf.
+#     Both entrypoints run the same applyOnce, write the same directories and spawn the same
+#     post_check; a per-entrypoint sandbox drift fails silently and only becomes looser, so
+#     the directive sets must be compared line by line.
+#  3) Both CORE_UNITS tables (76 build script / plugin-inventory gate) contain blueprint-ui
+#     and equal each other -- a missing entry breaks the build-time reverse set comparison
+#     with an error far from the root cause.
 #
-# 用法:
-#   blueprint-ui-unit.sh            校验仓库现状(任一检查不过即 exit 1)
-#   blueprint-ui-unit.sh --selftest 证明本门禁没变瞎(逐条注入缺陷,必须被抓)
+# Usage:
+#   blueprint-ui-unit.sh            check the repo as-is (exit 1 on any failed check)
+#   blueprint-ui-unit.sh --selftest prove the gate is not blind (inject each defect)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -20,8 +23,8 @@ UNIT_DIR="$ROOT/files/system/usr/lib/systemd/system"
 SCRIPT76="$ROOT/files/scripts/76-daedalus-plugin-gen.sh"
 INVENTORY="$ROOT/tests/build/plugin-inventory.sh"
 
-# section_directives <file> —— 只取 [Service] 段的指令行(去注释/空行,排序)。
-# 排序后比较:本检查问的是"真下发的指令集合是否相同",不是书写顺序。
+# section_directives <file> -- [Service] directive lines only (comments/blanks removed, sorted).
+# Sorting makes the comparison about the effective directive set, not line order.
 section_directives() {
     sed -n '/^\[Service\]/,$p' "$1" \
         | grep -v '^[[:space:]]*#' \
@@ -30,12 +33,12 @@ section_directives() {
         | sort
 }
 
-# core_units <script> —— 读该脚本里的 CORE_UNITS="..."(单一事实源,不另维护名单)。
+# core_units <script> -- read CORE_UNITS="..." from the script (single source, no second list).
 core_units() {
     sed -n 's/^CORE_UNITS="\(.*\)"$/\1/p' "$1" | head -n 1 | tr ' ' '\n' | sed '/^$/d' | sort
 }
 
-# check <unit_dir> <script76> <inventory> —— 跑三道检查,逐条打印 FAIL,返回失败数。
+# check <unit_dir> <script76> <inventory> -- run the three checks, print FAIL lines, return count.
 check() {
     local unit_dir="$1" s76="$2" inv="$3"
     local unit="$unit_dir/daedalus-blueprint-ui.service"
@@ -43,7 +46,7 @@ check() {
     local mcp_dropin="$unit_dir/daedalus-blueprint.service.d/landlock.conf"
     local fails=0
 
-    # ① 单元 + ExecStart + 回环监听
+    # 1) unit + ExecStart + loopback listener
     if [ ! -f "$unit" ]; then
         echo "FAIL 单元缺失: $unit"; fails=$((fails+1))
     else
@@ -63,7 +66,7 @@ check() {
         fi
     fi
 
-    # ② 沙箱 drop-in 与 MCP 那份相等
+    # 2) sandbox drop-in equals the MCP one
     if [ ! -f "$ui_dropin" ]; then
         echo "FAIL 沙箱 drop-in 缺失: $ui_dropin"; fails=$((fails+1))
     elif [ ! -f "$mcp_dropin" ]; then
@@ -74,7 +77,7 @@ check() {
         fails=$((fails+1))
     fi
 
-    # ③ CORE_UNITS 双表
+    # 3) both CORE_UNITS tables
     local a b
     a="$(core_units "$s76")"
     b="$(core_units "$inv")"
@@ -95,12 +98,12 @@ check() {
     return "$fails"
 }
 
-# --- 自检:逐条注入缺陷,证明每道检查都真的会红 ------------------------------
+# --- selftest: inject each defect to prove every check can turn red ----------------
 if [ "${1:-}" = "--selftest" ]; then
-    # 自检要故意制造失败:check 返回非零是**期望结果**,不能让它触发 set -e。
+    # Deliberate failures: a non-zero check result is expected and must not trip set -e.
     set +e
     fail_n=0
-    st() { # st <期望失败数> <实际失败数> <说明>
+    st() { # st <expected failures> <actual failures> <label>
         if [ "$1" = "$2" ]; then printf '  PASS  %s\n' "$3"
         else printf '  FAIL  %s (期望 %s,实际 %s)\n' "$3" "$1" "$2"; fail_n=$((fail_n+1)); fi
     }
@@ -109,7 +112,7 @@ if [ "${1:-}" = "--selftest" ]; then
     s="$(mktemp -d)"
     trap 'rm -rf "$s"' EXIT
 
-    # 基线夹具:一份"正确"的单元树 + 两份含 blueprint-ui 的脚本。
+    # Baseline fixture: one valid unit tree plus two scripts containing blueprint-ui.
     mkdir -p "$s/units/daedalus-blueprint.service.d" "$s/units/daedalus-blueprint-ui.service.d"
     cat > "$s/units/daedalus-blueprint.service.d/landlock.conf" <<'EOF'
 [Service]
@@ -138,18 +141,19 @@ EOF
 
     st 0 "$(check "$s/units" "$s/76.sh" "$s/inv.sh" >/dev/null 2>&1; echo $?)" "基线夹具全绿(rc=0)"
 
-    # ①-1 ExecStart 监听 0.0.0.0 → 必须抓
+    # 1-1 ExecStart listening on 0.0.0.0 must be caught
     cp "$s/units/daedalus-blueprint-ui.service" "$s/ui.bak"
     sed -i 's/127\.0\.0\.1:8787/0.0.0.0:8787/' "$s/units/daedalus-blueprint-ui.service"
     st 1 "$(check "$s/units" "$s/76.sh" "$s/inv.sh" 2>&1 | grep -c '不是回环地址')" "监听 0.0.0.0 必须被抓"
     cp "$s/ui.bak" "$s/units/daedalus-blueprint-ui.service"
 
-    # ①-2 ExecStart 丢了 ui 子命令(退化成 MCP stdio 形态)→ 必须抓
+    # 1-2 ExecStart missing the ui subcommand (falls back to MCP stdio) must be caught
     sed -i 's/ ui --listen [^ ]*//' "$s/units/daedalus-blueprint-ui.service"
     st 1 "$(check "$s/units" "$s/76.sh" "$s/inv.sh" 2>&1 | grep -c 'ExecStart 不是')" "缺 ui 子命令必须被抓"
     cp "$s/ui.bak" "$s/units/daedalus-blueprint-ui.service"
 
-    # ② drop-in 少一条 seccomp/加固指令 → 必须抓(顺序不同不算漂移,上面基线已证明)
+    # 2) drop-in missing one seccomp/hardening directive must be caught
+    #    (order differences are not drift, as the baseline fixture proves)
     sed -i '/MemoryDenyWriteExecute/d' "$s/units/daedalus-blueprint-ui.service.d/landlock.conf"
     st 1 "$(check "$s/units" "$s/76.sh" "$s/inv.sh" 2>&1 | grep -c '两入口沙箱漂移')" "drop-in 少一条指令必须被抓"
     cat > "$s/units/daedalus-blueprint-ui.service.d/landlock.conf" <<'EOF'
@@ -159,16 +163,16 @@ CPUQuota=50%
 SystemCallFilter=@system-service
 EOF
 
-    # ③-1 76 脚本的 CORE_UNITS 缺 blueprint-ui → 必须抓
+    # 3-1 76 script CORE_UNITS missing blueprint-ui must be caught
     printf 'CAPS="fs blueprint"\nCORE_UNITS="audit"\n' > "$s/76.sh"
     st 1 "$(check "$s/units" "$s/76.sh" "$s/inv.sh" 2>&1 | grep -c '76 脚本的 CORE_UNITS 缺')" "76 的 CORE_UNITS 缺项必须被抓"
 
-    # ③-2 plugin-inventory 缺 blueprint-ui → 必须抓
+    # 3-2 plugin-inventory CORE_UNITS missing blueprint-ui must be caught
     printf 'CAPS="fs blueprint"\nCORE_UNITS="audit blueprint-ui"\n' > "$s/76.sh"
     printf 'CORE_UNITS="audit"\n' > "$s/inv.sh"
     st 1 "$(check "$s/units" "$s/76.sh" "$s/inv.sh" 2>&1 | grep -c 'plugin-inventory 的 CORE_UNITS 缺')" "inventory 的 CORE_UNITS 缺项必须被抓"
 
-    # ③-3 两份表互不相等 → 必须抓
+    # 3-3 two tables differing from each other must be caught
     printf 'CORE_UNITS="audit env blueprint-ui"\n' > "$s/76.sh"
     printf 'CORE_UNITS="audit blueprint-ui"\n' > "$s/inv.sh"
     st 1 "$(check "$s/units" "$s/76.sh" "$s/inv.sh" 2>&1 | grep -c '两份 CORE_UNITS 不等')" "两份 CORE_UNITS 不等必须被抓"
@@ -177,7 +181,7 @@ EOF
     echo "RESULT: SELFTEST FAIL ($fail_n)"; exit 1
 fi
 
-# --- 正式流程 ---------------------------------------------------------------
+# --- main flow ------------------------------------------------------------------
 n=0
 check "$UNIT_DIR" "$SCRIPT76" "$INVENTORY" || n=$?
 if [ "$n" -ne 0 ]; then

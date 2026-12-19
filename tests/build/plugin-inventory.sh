@@ -1,36 +1,41 @@
 #!/usr/bin/env bash
-# 插件清单集合相等门禁:四份清单必须相等 ———
-#   ① 76 脚本的 CAPS          (镜像接线面的事实源,硬门禁)
-#   ② 被追踪的插件 systemd 单元 (daedalus-<cap>.service,排除 core 自身 4 个,硬门禁)
-#   ③ 兄弟仓 plugins 的作者态 manifest (daedalus-plugins/<cap>/daedalus.plugin.json)
-#   ④ 兄弟仓 plugins 的 release 供料 cap 集合(其 release 工作流的 env.CAPS)
-# 任一份多出或少一个 cap 即 exit 1 —— 「有 manifest 没二进制」的插件不得再随镜像交付。
-# ③④ 依赖兄弟仓:来源不可用(兄弟仓缺失)时各自打印 NOTE 并跳过该对(单仓 clone 场景),
-# 不得静默当作通过;core 自己的 CI 四仓平级检出,两份都在,故 CI 里恒为硬核对。
+# Plugin inventory set-equality gate: four lists must agree --
+#   1) CAPS in the 76 script            (source of truth for image wiring, hard gate)
+#   2) tracked plugin systemd units     (daedalus-<cap>.service, excluding core's own units, hard gate)
+#   3) sibling plugins repo author-side manifests (daedalus-plugins/<cap>/daedalus.plugin.json)
+#   4) sibling plugins repo release feed cap set (its release workflow env.CAPS)
+# Any extra or missing cap in any list exits 1 -- a plugin with a manifest but no binary
+# must never ship in the image again.
+# 3 and 4 depend on the sibling repo: when the source is unavailable (missing sibling in a
+# single-repo clone) each prints a NOTE and skips that comparison; it must never be treated
+# as a silent pass. core's own CI checks out all four repos side by side, so both are
+# present and these are always hard checks in CI.
 #
-# 用法:plugin-inventory.sh [--selftest]
+# Usage: plugin-inventory.sh [--selftest]
 set -euo pipefail
 
-# core 自身的单元不是插件,集合比对时必须排除,否则永远不等:
+# core's own units are not plugins and must be excluded from set comparison or the sets
+# can never match:
 #   daedalus-audit / daedalus-audit-rotate / daedalus-env / daedalus-host-controller
-#   daedalus-blueprint-ui —— daedalus.blueprint 二进制的常驻 UI 模式(非 manifest 渲染)
-#   daedalus-patrol —— core 巡检 oneshot(不挂任何插件 manifest)
+#   daedalus-blueprint-ui -- resident UI mode of the daedalus.blueprint binary (not manifest-rendered)
+#   daedalus-patrol -- core patrol oneshot (not tied to any plugin manifest)
 CORE_UNITS="audit audit-rotate env host-controller blueprint-ui patrol"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CAPS_SRC="$ROOT/files/scripts/76-daedalus-plugin-gen.sh"
-# 第三/四份来源的兄弟仓根。兄弟仓缺失(如单仓 clone)时两份各自降级为 NOTE,不失败。
+# Sibling repo root for sources 3 and 4. If the sibling is missing (single-repo clone), both
+# degrade to NOTE instead of failing.
 PLUGINS_ROOT="${DAEDALUS_PLUGINS_ROOT:-$ROOT/../daedalus-plugins}"
-# 第四份来源:兄弟仓 plugins 的 release 工作流供料名单。
-# 环境变量可覆盖:仅供 --selftest 指向一份「存在但解析不出名单」的构造文件,
-# 验证正式流程 fail-closed;生产路径恒为兄弟仓的 release 工作流。
+# Fourth source: cap list fed by the sibling plugins repo's release workflow.
+# Overridable via env: only --selftest points it at a synthetic "exists but yields no list"
+# file to verify the main flow fails closed; production always uses the sibling release workflow.
 PLUGINS_RELEASE_YML="${DAEDALUS_PLUGINS_RELEASE_YML:-$PLUGINS_ROOT/.github/workflows/release.yml}"
 
-# caps_from_76 —— 从 76 脚本读 CAPS(单一事实源,不另维护一份名单)。
+# caps_from_76 -- read CAPS from the 76 script (single source of truth, no second list).
 caps_from_76() {
     sed -n 's/^CAPS="\(.*\)"$/\1/p' "$CAPS_SRC" | head -n 1 | tr ' ' '\n' | sed '/^$/d' | sort
 }
 
-# units_from_tree —— 仓里被追踪的插件单元(cap 名)。
+# units_from_tree -- tracked plugin units in this repo (cap names).
 units_from_tree() {
     local d="$ROOT/files/system/usr/lib/systemd/system"
     local f base cap cu skip
@@ -45,15 +50,18 @@ units_from_tree() {
     done | sort
 }
 
-# manifests_from_sibling —— 兄弟仓 plugins 里**作者态**的插件 manifest(cap 名)。
+# manifests_from_sibling -- author-side plugin manifests in the sibling plugins repo (cap names).
 #
-# 第③份为什么不再读本仓安装态:files/system/opt/daedalus/plugins/ 是构建产物目录
-# (just build 链的 fetch-plugins / just plugin-pack 把 release zip 解进去),其 manifest
-# 带 Pack 注入的**编译产物 sha256**。编译产物不可跨机器/跨提交复现(实测同一份源码在
-# 默认旗标 / -buildvcs=false / 入库值三种条件下三个不同哈希),那份 manifest 一旦入库,
-# 任何一次 plugin-pack 都会把它改脏且无从判断是真漂移还是本机工具链差异。故该目录整体
-# 不入库(见 .gitignore 与 AGENTS「镜像安装态策略」),第③份回到作者态事实源:插件仓里
-# 声明了 manifest 的 cap 目录。核对语义不变 —— 有 manifest 的插件必须被镜像交付。
+# Why source 3 no longer reads this repo's installed tree: files/system/opt/daedalus/plugins/
+# is a build-product directory (fetch-plugins / just plugin-pack unpack release zips there),
+# and its manifest carries a Pack-injected **build-product sha256**. Build products are not
+# reproducible across machines/commits (measured: the same source yields three different
+# hashes under default flags, -buildvcs=false, and a committed value), so if that manifest
+# were committed, every plugin-pack run would dirty it with no way to tell real drift from
+# local toolchain differences. The whole directory is therefore untracked (see .gitignore and
+# AGENTS "image install-state policy"), and source 3 returns to the author-side source of
+# truth: cap directories in the plugin repo that declare a manifest. The check semantics are
+# unchanged -- every plugin with a manifest must be shipped in the image.
 manifests_from_sibling() {
     local d="$PLUGINS_ROOT"
     local f cap
@@ -65,13 +73,14 @@ manifests_from_sibling() {
     done | sort
 }
 
-# release_caps —— 兄弟仓 plugins 的 release.yml 供料 cap 集合(可选来源)。
+# release_caps -- cap list fed by the sibling plugins repo's release.yml (optional source).
 #
-# plugins 仓自 #72 起把清单收敛为 workflow 级 `env.CAPS` 单一事实源,release 步骤
-# 里写成 `for cap in $CAPS; do`。取到 `$CAPS` 这类**引用**时必须回同一文件的 env
-# 段解析出真实名单 —— 否则会把字面量 `$CAPS` 当成一个 cap,门禁报出根本不存在的
-# 漂移(2026-11-04 起 core main 的 CI 就红在这个假漂移上)。
-# 解析不出 → 返回空,由调用方 fail-closed:不得静默跳过第四份核对。
+# Since #72 the plugins repo consolidates its list into a workflow-level `env.CAPS` single
+# source of truth, and release steps write `for cap in $CAPS; do`. When the value is a
+# **reference** like `$CAPS`, resolve the real list from the env section of the same file --
+# otherwise the literal `$CAPS` is treated as a cap and the gate reports a drift that does
+# not exist (core main CI was red on this false drift starting 2026-11-04).
+# Unresolvable -> return empty and let the caller fail closed: never silently skip source 4.
 release_caps() {
     local f="$1" raw resolved var
     [ -f "$f" ] || return 1
@@ -99,8 +108,8 @@ release_caps() {
     printf '%s\n' "$resolved" | tr ' ' '\n' | sed '/^$/d' | sort
 }
 
-# compare_sets <标签A> <集合A> <标签B> <集合B> —— 两个集合(换行分隔、已排序)不等即打印
-# 差异并返回 1。comm 要求输入已排序,调用方保证。
+# compare_sets <labelA> <setA> <labelB> <setB> -- if the two newline-separated, sorted sets
+# differ, print the difference and return 1. comm requires sorted input; callers guarantee it.
 compare_sets() {
     local la="$1" a="$2" lb="$3" b="$4"
     [ "$a" = "$b" ] && return 0
@@ -110,10 +119,11 @@ compare_sets() {
     return 1
 }
 
-# inventory_check <CAPS> <单元> <manifest> [<release 供料>] —— 逐对比较四份集合。
-# 拆成独立函数是为了 --selftest 能用合成输入驱动它(不碰真实文件树)。
-# ③④ 传空集 = 该来源不可用(兄弟仓缺失),跳过该对;调用方负责打印 NOTE ——
-# 门禁静默变窄正是它要消灭的假绿,所以"跳过"必须留痕,且不得被当成"通过"。
+# inventory_check <CAPS> <units> <manifests> [<release feed>] -- compare the four sets pairwise.
+# Split into its own function so --selftest can drive it with synthetic input (no real tree).
+# Empty manifests/release means that source is unavailable (missing sibling) and the pair is
+# skipped; the caller prints the NOTE -- silent narrowing is the false green this gate exists
+# to kill, so "skipped" must leave a mark and must not count as "passed".
 inventory_check() {
     local caps="$1" units="$2" manifests="$3" release="${4:-}"
     local rc=0
@@ -127,14 +137,14 @@ inventory_check() {
     return "$rc"
 }
 
-# --- 自检:证明门禁没变瞎 ---------------------------------------------------
+# --- selftest: prove the gate is not blind -----------------------------------
 if [ "${1:-}" = "--selftest" ]; then
     fail_n=0
-    st() { # st <期望> <实际> <说明>
+    st() { # st <expected> <actual> <label>
         if [ "$1" = "$2" ]; then printf '  PASS  %s\n' "$3"
         else printf '  FAIL  %s (期望 %s,实际 %s)\n' "$3" "$1" "$2"; fail_n=$((fail_n + 1)); fi
     }
-    # rc <命令...> —— 只回退出码的 0/1,屏蔽被驱动命令的 stderr。
+    # rc <command...> -- print only the exit code as 0/1, suppressing the command's stderr.
     rc() { "$@" >/dev/null 2>&1 && echo 0 || echo 1; }
     printf '== plugin-inventory.sh --selftest ==\n'
 
@@ -146,25 +156,26 @@ if [ "${1:-}" = "--selftest" ]; then
     st 1 "$(rc inventory_check "$good" "$extra" "$good" "$good")" "多出一个单元 → 判不等"
     st 1 "$(rc inventory_check "$good" "$good" "$extra" "$good")" "多出一个 manifest → 判不等"
     st 1 "$(rc inventory_check "$short" "$good" "$good" "$good")" "CAPS 少一个 → 判不等"
-    # ③ 来源不可用(空集)→ 跳过该对,不得判不等;也不得把它当作"已核对"。
+    # Source 3/4 unavailable (empty set) -> skip the pair, never report mismatch and never
+    # treat it as "verified".
     st 0 "$(rc inventory_check "$good" "$good" "" "$good")" "manifest 来源不可用(空集)→ 跳过该对"
     st 0 "$(rc inventory_check "$good" "$good" "$good" "")" "release 来源不可用(空集)→ 跳过该对"
 
-    # 5) 第四份来源「存在但解析不出名单」→ 正式流程必须 fail-closed(exit 1),
-    #    不得静默跳过(跳过会让第四份核对凭空消失,门禁却仍报 OK)。
+    # 5) Source 4 exists but yields no list -> main flow must fail closed (exit 1), never
+    #    silently skip (skipping would erase the fourth check while the gate still says OK).
     doctored="$(mktemp)"
     printf 'name: daedalus-plugins\non: push\n' > "$doctored"
     rc=0
     msg="$(DAEDALUS_PLUGINS_RELEASE_YML="$doctored" bash "$0" 2>&1 >/dev/null)" || rc=$?
     st 1 "$rc" "release.yml 存在但无 'for cap in' 行 → 正式流程 exit 1(fail-closed)"
-    # 诊断行必须在:fail-closed 静默退出(不打印原因)会让排障者只看到裸 rc=1。
+    # The diagnostic line is required: a silent fail-closed exit leaves only a bare rc=1.
     st 1 "$(printf '%s' "$msg" | grep -c '解析不出 cap 集合')" "同一场景必须打印「解析不出 cap 集合」的诊断"
     rm -f "$doctored"
 
-    # 6) plugins 仓自 #72 起把清单收敛为 workflow 级 `env.CAPS` 单一事实源,
-    #    release 步骤写成 `for cap in $CAPS; do`。解析器必须回 env 段取回真实名单,
-    #    不能把字面量 `$CAPS` 当成一个 cap —— 那正是 2026-11-04 起 core main
-    #    CI 报「集合不等」的假漂移。
+    # 6) Since #72 the plugins repo uses a workflow-level `env.CAPS` single source of truth
+    #    and release steps write `for cap in $CAPS; do`. The parser must resolve the real list
+    #    from the env section instead of treating `$CAPS` as a cap -- that was the false drift
+    #    that kept core main CI red starting 2026-11-04.
     envform="$(mktemp)"
     cat > "$envform" <<'ENVEOF'
 env:
@@ -180,8 +191,8 @@ ENVEOF
     st $'blueprint\ndupe' "$(release_caps "$envform")" "release.yml 的 for cap in \$CAPS → 回 env.CAPS 解析出名单"
     rm -f "$envform"
 
-    # 7) `$CAPS` 引用但 env 段解析不出 → 必须为空(fail-closed),
-    #    不得把字面量 `$CAPS` 当成一个 cap 混进集合。
+    # 7) `$CAPS` reference with no resolvable env section -> must be empty (fail-closed),
+    #    never let the literal `$CAPS` slip into the set as a cap.
     noenv="$(mktemp)"
     printf 'jobs:\n  release:\n    steps:\n      - run: for cap in $CAPS; do echo x; done\n' > "$noenv"
     st "" "$(release_caps "$noenv")" "\$CAPS 解析不出 → 空(fail-closed)"
@@ -191,11 +202,11 @@ ENVEOF
     echo "RESULT: SELFTEST FAIL ($fail_n)"; exit 1
 fi
 
-# --- 正式流程:算出四方集合,逐对比较 -----------------------------------------
+# --- main flow: compute the four sets and compare pairwise ----------------------
 caps="$(caps_from_76)"
 units="$(units_from_tree)"
-# `|| true` 同 release_caps:manifests_from_sibling 在兄弟仓缺失时返回 1,
-# set -e 会在赋值处直接退出,那样下面的 NOTE 永远打不出来。
+# `|| true` as with release_caps: manifests_from_sibling returns 1 when the sibling repo is
+# missing, and set -e would exit at the assignment so the NOTE below would never print.
 manifests="$(manifests_from_sibling)" || true
 if [ -z "$caps" ]; then
     echo "plugin-inventory: 无法从 $CAPS_SRC 解析 CAPS(单一事实源缺失)" >&2
@@ -207,11 +218,12 @@ fi
 
 release=""
 if [ -f "$PLUGINS_RELEASE_YML" ]; then
-    # `|| true`:release_caps 解析失败会返回 1,而 set -e 会在赋值处直接退出 ——
-    # 那样下面的诊断行永远打不出来,fail-closed 就只剩一个裸 rc=1。
+    # `|| true`: release_caps returns 1 on parse failure and set -e would exit at the
+    # assignment -- the diagnostic below would never print and fail-closed would be a bare rc=1.
     release="$(release_caps "$PLUGINS_RELEASE_YML")" || true
-    # 文件在、却解析不出名单 = 该来源已不可用(格式漂移)。此时**不得**当作「跳过」:
-    # 静默跳过会让第四份核对凭空消失而门禁仍报 OK —— fail-closed,直接拒。
+    # File exists but yields no list = that source is unusable (format drift). This must
+    # **not** count as skipped: a silent skip makes source 4 vanish while the gate still says
+    # OK -- fail closed and reject.
     [ -n "$release" ] || {
         echo "plugin-inventory: release 工作流存在但解析不出 cap 集合(格式漂移?): $PLUGINS_RELEASE_YML" >&2
         exit 1
@@ -221,7 +233,8 @@ else
 fi
 
 if inventory_check "$caps" "$units" "$manifests" "$release"; then
-    # 报"几份"如实数:③④ 不可用时只比 2 份,不能仍写"四份一致"。
+    # Report the truthful source count: if sources 3/4 are unavailable only 2 were compared,
+    # never still claim "all four agree".
     n_src=2
     [ -n "$manifests" ] && n_src=$((n_src + 1))
     [ -n "$release" ] && n_src=$((n_src + 1))

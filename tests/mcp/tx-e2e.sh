@@ -1,34 +1,34 @@
 #!/usr/bin/env bash
 # =============================================================================
-# tx-e2e.sh —— 外部 AI agent 受控变更通道的**真机**端到端验收
+# tx-e2e.sh -- real-machine end-to-end acceptance for the external AI agent controlled-change channel
 # =============================================================================
 #
-# 验的是三档判定的真实行为(不是模拟):
-#   第一档 auto   —— AI 自己就执行,单元真的起来;
-#   第二档 confirm —— 没条子被拒并给出所需范围;补一张条子后放行;条子绑人;
-#   第三档 human  —— AI 出待办、**没有**批准记录就不执行;人批准后按同一 argv
-#                    执行一次,再用就作废。
+# Verifies the real behavior of the three-tier decision (not simulation):
+#   tier 1 auto    -- AI executes itself and the unit really starts;
+#   tier 2 confirm -- without a grant rejected with the required scope; after adding a grant allowed; grant bound to a person;
+#   tier 3 human   -- AI creates a pending request, **no** approval record means no execution; after human approval runs once
+#                     with the same argv, then a second use is invalid.
 #
-# 为什么是「真机」:这套通道的判定依赖 `systemctl --user`(要求调用者在活着的
-# 用户会话里)与真实的 /run 目录权限。真机才有这些;宿主上的假 systemctl 验不了。
+# Why "real machine": these decisions depend on `systemctl --user` (requires the caller to be in a live
+# user session) and real /run dir permissions. Only a real machine has those; a fake systemctl on the host cannot verify them.
 #
-# 第二个用户是**真用户**(家目录 + login shell + linger 起的 user manager):
-# 待办按 uid 分目录、批准按请求者核对、用量账本按人分文件 —— 这三件事只有在
-# 「两个用户各自有自己的 user 域」时才算真验过。上一轮用 nologin + `sudo -u`
-# 的临时用户只验了绑定判定,验不到「各自一条 user bus」。
+# The second user is a **real user** (home dir + login shell + linger-started user manager):
+# pending split into per-uid dirs, approval checked by requester, usage ledger in per-person files -- these three are only
+# truly verified when "two users each have their own user domain". Last round's nologin + `sudo -u`
+# temporary user only verified binding, not "each with its own user bus".
 #
-# 用法(在目标机上,普通用户身份,sudo 免密):
-#   tx-e2e.sh --bin-dir <含 daedalus-tx 与 daedalus-tx-mcp 的目录> \
-#             [--policy <policy.toml 路径>] [--evidence <输出 md 路径>]
+# Usage (on target machine, as a normal user, passwordless sudo):
+#   tx-e2e.sh --bin-dir <dir containing daedalus-tx and daedalus-tx-mcp> \
+#             [--policy <policy.toml path>] [--evidence <output md path>]
 #
-# 环境变量:
-#   E2E_UNIT_PREFIX=daedalus-tx-e2e     测试单元名前缀(默认)
+# Env vars:
+#   E2E_UNIT_PREFIX=daedalus-tx-e2e     test unit name prefix (default)
 #   E2E_AUTONOMY_PATH=/etc/daedalus/agent-autonomy.toml
 #   E2E_GRANTS_DIR=/run/daedalus/grants
-#   E2E_PENDING_DIR=/run/daedalus/pending   (根目录;每个用户是其中的 <uid> 子目录)
+#   E2E_PENDING_DIR=/run/daedalus/pending   (root dir; per user is a <uid> subdir inside)
 #   E2E_APPROVALS_DIR=/run/daedalus/approvals
-#   E2E_CONSUMED_DIR=/run/daedalus/consumed (根目录;每个用户是其中的 <uid> 子目录)
-#   E2E_SECOND_USER=daedalus-e2e-other     第二个用户(不存在则本次创建,用完删掉)
+#   E2E_CONSUMED_DIR=/run/daedalus/consumed (root dir; per user is a <uid> subdir inside)
+#   E2E_SECOND_USER=daedalus-e2e-other     second user (created this run if missing, deleted after use)
 # =============================================================================
 set -uo pipefail
 
@@ -44,8 +44,8 @@ GRANTS_DIR="${E2E_GRANTS_DIR:-/run/daedalus/grants}"
 PENDING_DIR="${E2E_PENDING_DIR:-/run/daedalus/pending}"
 APPROVALS_DIR="${E2E_APPROVALS_DIR:-/run/daedalus/approvals}"
 CONSUMED_DIR="${E2E_CONSUMED_DIR:-/run/daedalus/consumed}"
-# 第二个用户用来验「绑定到别人的条子用不了」「待办按人分目录」「批准按请求者核对」
-# 「每人一本账」。默认本次创建,用完连同家目录一起删掉。
+# The second user verifies "a grant bound to someone else is unusable", "pending split into per-user dirs", "approval checked by requester"
+# and "one ledger per person". Created this run by default and deleted with home dir after use.
 SECOND_USER="${E2E_SECOND_USER:-daedalus-e2e-other}"
 SECOND_CREATED=0
 SECOND_UID=""
@@ -83,7 +83,7 @@ declare -a FAILURES=()
 . "$(dirname "${BASH_SOURCE[0]}")/tx-e2e-boot.sh"
 . "$(dirname "${BASH_SOURCE[0]}")/tx-e2e-scenarios.sh"
 
-# ---------------------------------------------------------------- 清理
+# ---------------------------------------------------------------- cleanup
 step "清理"
 systemctl --user disable --now "$UNIT_AUTO" "$UNIT_CONFIRM" "$UNIT_HUMAN" >/dev/null 2>&1
 rm -f "$UNIT_DIR/$UNIT_AUTO" "$UNIT_DIR/$UNIT_CONFIRM" "$UNIT_DIR/$UNIT_HUMAN"

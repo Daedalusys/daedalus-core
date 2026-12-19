@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# release_asset_name 的表驱动自检。
+# Table-driven selftest for release_asset_name.
 #
-# 为什么单独成文件:资产命名与 2GiB 上限守卫是发布腿的第一道闸。它错了只会在
-# 一次完整出货 run 上暴露 —— 那时已经烧掉几十分钟的镜像构建与两条 KVM 门禁,
-# 而"Release 里有资产"还会是个假象(上传被静默跳过成功)。被测函数无副作用,
-# 故用表驱动把每个分支钉死,与 workflow-hygiene.sh 的 st() 同型。
+# Why a separate file: asset naming and the 2GiB limit guard are the release leg's first gate. If broken it only shows up
+# on a full shipping run -- by then tens of minutes of image build and two KVM gates are already spent,
+# and "the Release has assets" is an illusion (the upload was silently skipped as successful). The function under test has no side effects,
+# so table-driven cases pin every branch, in the same style as st() in workflow-hygiene.sh.
 #
-# 用法: bash tests/ci/release-asset-name-test.sh
+# Usage: bash tests/ci/release-asset-name-test.sh
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,15 +14,15 @@ SCRIPT="$HERE/../../scripts/release-asset-name.sh"
 
 PASS_N=0
 FAIL_N=0
-st() { # st <期望> <实际> <说明>
+st() { # st <expected> <actual> <label>
     if [ "$1" = "$2" ]; then printf '  PASS  %s\n' "$3"; PASS_N=$((PASS_N + 1))
     else printf '  FAIL  %s (期望 %q,实际 %q)\n' "$3" "$1" "$2"; FAIL_N=$((FAIL_N + 1)); fi
 }
 
-# 被测命令的薄壳:用 `bash` 调用,故脚本不需要可执行位就能被本测试覆盖。
+# Thin wrapper for the command under test: invoked via `bash`, so the script needs no executable bit.
 release_asset_name() { bash "$SCRIPT" "$@"; }
 
-# run <命令…> —— 执行并捕获 stdout 到 $out、退出码到 $rc。
+# run <command...> -- execute and capture stdout into $out and exit code into $rc.
 out=""
 rc=0
 run() { out="$("$@" 2>/dev/null)"; rc=$?; }
@@ -39,51 +39,51 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 : >"$TMP/disk.qcow2"
 : >"$TMP/bootc-almalinux-10-generic-iso-x86_64.iso"
-# 稀疏文件:stat 报 2.2GB、du 报 0,免得真写 2.2GB 磁盘把开发机填满。
+# Sparse file: stat reports 2.2GB while du reports 0, avoiding writing a real 2.2GB and filling the dev disk.
 truncate -s 2200000000 "$TMP/big.qcow2"
-# 恰好等于 2GiB(2147483648)不算"超过",守卫的边界值由本用例钉住。
+# Exactly 2GiB (2147483648) does not count as "above"; this case pins the guard's boundary.
 truncate -s 2147483648 "$TMP/exact.qcow2"
 
 SHA40=0123456789abcdef0123456789abcdef01234567
 
-# --- 情形 1:RELEASE_TAG 非空 → 用 tag ---
+# --- case 1: RELEASE_TAG non-empty -> use tag ---
 RELEASE_TAG=v0.4.0 GITHUB_SHA="$SHA40" run release_asset_name qcow2 "$TMP/disk.qcow2"
 st "qcow2-v0.4.0.qcow2" "$out" "tag 非空 → 用 tag 作版本"
 
-# --- 情形 2:RELEASE_TAG 为空 → 用 commit 短 sha(12 位) ---
+# --- case 2: RELEASE_TAG empty -> use short commit sha (12 chars) ---
 RELEASE_TAG= GITHUB_SHA="$SHA40" run release_asset_name qcow2 "$TMP/disk.qcow2"
 st "qcow2-0123456789ab.qcow2" "$out" "tag 为空 → 用短 sha 前 12 位"
 
-# --- 情形 3:ISO 的 ext 由路径后缀判定,与 kind 无关 ---
+# --- case 3: ISO ext is decided by path suffix, independent of kind ---
 RELEASE_TAG=v0.4.0 GITHUB_SHA="$SHA40" \
     run release_asset_name iso "$TMP/bootc-almalinux-10-generic-iso-x86_64.iso"
 st "iso-v0.4.0.iso" "$out" "iso 的 ext 由后缀判定"
 
-# --- 情形 3b:ISO 晋级到 Release 时用 `iso-verify` 这个 kind(#191) ---
-# 资产名必须让人一眼看出「这是 CI 验证夹具、不是安装器」;kind 里的连字符
-# 原样进入名字,版本与扩展名规则与其它 kind 一致。
+# --- case 3b: ISO promotion to Release uses the `iso-verify` kind (#191) ---
+# The asset name must show at a glance "this is a CI verification fixture, not an installer"; hyphens in kind
+# enter the name verbatim, and version/extension rules match other kinds.
 RELEASE_TAG=v0.4.0 GITHUB_SHA="$SHA40" \
     run release_asset_name iso-verify "$TMP/bootc-almalinux-10-generic-iso-x86_64.iso"
 st "iso-verify-v0.4.0.iso" "$out" "iso-verify kind → 资产名带 iso-verify 前缀"
 
-# --- 情形 4:超过 2GiB → 退出码 2 且不打印文件名 ---
+# --- case 4: above 2GiB -> exit code 2 and no filename printed ---
 RELEASE_TAG=v0.4.0 GITHUB_SHA="$SHA40" run release_asset_name qcow2 "$TMP/big.qcow2"
 st 2 "$rc" "超 2GiB → 退出码 2"
 st "" "$out" "超 2GiB → 不打印文件名(不得静默放行)"
 
-# --- 情形 5:恰好 2GiB → 拒绝(GitHub 的措辞是"must be under 2 GiB",
-#     即上界不含 2147483648;守卫守的是"上传前拦住",宁可严一字节) ---
+# --- case 5: exactly 2GiB -> reject (GitHub's wording is "must be under 2 GiB",
+#     i.e. the upper bound excludes 2147483648; the guard blocks before upload and prefers one byte stricter) ---
 RELEASE_TAG=v0.4.0 GITHUB_SHA="$SHA40" run release_asset_name qcow2 "$TMP/exact.qcow2"
 st 2 "$rc" "恰好 2GiB → 退出码 2(under 2GiB 不含边界)"
 st "" "$out" "恰好 2GiB → 不打印文件名"
 
-# --- 情形 6:参数缺失 → 退出码 1 ---
+# --- case 6: missing arguments -> exit code 1 ---
 run release_asset_name
 st 1 "$rc" "两参数都缺 → 退出码 1"
 run release_asset_name qcow2
 st 1 "$rc" "缺 path → 退出码 1"
 
-# --- 情形 7:两个版本来源都缺 → 退出码 1,不得产出无版本的资产名 ---
+# --- case 7: both version sources missing -> exit code 1, never emit an unversioned asset name ---
 out="$(env -u RELEASE_TAG -u GITHUB_SHA bash "$SCRIPT" qcow2 "$TMP/disk.qcow2" 2>/dev/null)"
 st 1 "$?" "RELEASE_TAG 与 GITHUB_SHA 均缺 → 退出码 1"
 

@@ -1,12 +1,12 @@
-// Package integration_test 的 fleet scale 腿(issue #156):把 spec G1 的
-// 「P0.5 控制面 scale 验证 200 台」从文档承诺变成可复跑的证据。
+// Package integration_test fleet scale leg (issue #156): turns spec G1's
+// "P0.5 control-plane scale verification of 200 nodes" from a doc promise into repeatable evidence.
 //
-// 造法:进程内起 200 个 loopback 监听 + 真双向 TLS 的 gRPC 桩,共用一张服务器
-// 证书(不逐台签证书 —— 这里量的是控制面规模行为,不是每台机的身份);节点行
-// 直接 reg.Put 种进注册表(不走 RegisterNode,那条要活 agent)。
+// Construction: start 200 in-process loopback listeners + real mutual-TLS gRPC stubs sharing one server
+// cert (no per-machine certs -- this measures control-plane scale behavior, not per-machine identity); node rows are
+// seeded directly with reg.Put instead of RegisterNode (which needs a live agent).
 //
-// 生产代码一行不改:调度器 fleet.NewScheduler(reg, pol).Run 已经是全部需要的
-// 接口,本文件只观测它的行为。
+// Zero production code changes: fleet.NewScheduler(reg, pol).Run is already the whole required
+// interface; this file only observes its behavior.
 package integration_test
 
 import (
@@ -37,11 +37,11 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/policy"
 )
 
-// TestFleetScale_200Nodes_AllSucceed 是 #156 的主干:200 台假被控机、1 条低危
-// package.set、count size=50 → 4 批 → 全部落地。
+// TestFleetScale_200Nodes_AllSucceed is the #156 trunk: 200 fake agents, 1 low-risk
+// package.set, count size=50 -> 4 batches -> all land.
 //
-// 断言分三层:结果正确(200 条、每条带 tx_id、status=complete)、
-// 真的发了(每台恰好 1 次 ApplyIntent)、数字可量化(耗时与 JSON 字节数打出来)。
+// Assertions in three layers: correct results (200 entries, each with tx_id, status=complete),
+// actually sent (each machine exactly 1 ApplyIntent), and quantifiable numbers (elapsed time and JSON bytes logged).
 func TestFleetScale_200Nodes_AllSucceed(t *testing.T) {
 	n := scaleN(t)
 	pki := newScalePKI(t)
@@ -76,8 +76,8 @@ func TestFleetScale_200Nodes_AllSucceed(t *testing.T) {
 	if len(run.Batches) != wantBatches {
 		t.Fatalf("batches = %d, want %d", len(run.Batches), wantBatches)
 	}
-	// count 策略的"顺序"含义是**保持机器顺序**(与 importance 的分组重排不同):
-	// 第 0 批必须就是机器表的前 50 台(不足 50 台时就是全部),按原序。
+	// The "order" meaning of count strategy is **preserve machine order** (unlike importance's regrouped ordering):
+	// batch 0 must be the first 50 machines of the table (all of them when fewer than 50), in original order.
 	wantFirst := 50
 	if n < wantFirst {
 		wantFirst = n
@@ -103,11 +103,11 @@ func TestFleetScale_200Nodes_AllSucceed(t *testing.T) {
 		n, elapsed.Round(time.Millisecond), len(js), len(run.Batches), len(run.Results))
 }
 
-// TestFleetScale_ImportanceOrdering 钉批序:importance 策略下 supported 的机器
-// 必须排在 experimental 前面 —— 控制面把"有把握的先做",失败面小的那批先落地。
+// TestFleetScale_ImportanceOrdering pins batch order: under importance strategy, supported machines
+// must come before experimental -- the control plane does "what it is confident about first", landing the smaller-failure batch first.
 //
-// 机器表故意把 experimental 放在**前半段**,这样"batch[0] 全 supported"不能靠
-// 源顺序侥幸成立:只有真按 support_level 分组重排才会通过。
+// The machine table deliberately puts experimental in the **first half**, so "batch[0] all supported" cannot hold
+// by luck of source order: only real regrouping by support_level passes.
 func TestFleetScale_ImportanceOrdering(t *testing.T) {
 	n := scaleN(t)
 	if n < 4 {
@@ -143,7 +143,7 @@ func TestFleetScale_ImportanceOrdering(t *testing.T) {
 		t.Fatalf("batches = %d, want 2(supported 一批 + experimental 一批)", len(run.Batches))
 	}
 
-	// 按 Plan 的机器表算每台的 support_level,再逐批核对成员。
+	// Compute each machine's support_level from the Plan table, then check batch membership.
 	levels := make(map[string]objectmodel.SupportLevel, n)
 	for _, m := range plan.Machines {
 		levels[m.MachineID] = m.SupportLevel
@@ -162,7 +162,7 @@ func TestFleetScale_ImportanceOrdering(t *testing.T) {
 		t.Fatalf("两批合计 %d 台, want %d(每台必须恰好出现一次)", got, n)
 	}
 
-	// 两批都真的下发过:批序不是"只跑了一档"的假象。
+	// Both batches were really dispatched: batch order is not an illusion of running only one tier.
 	for i, ag := range agents {
 		if got := ag.calls.Load(); got != 1 {
 			t.Fatalf("第 %d 台收到 %d 次 ApplyIntent, want 1", i, got)
@@ -172,13 +172,13 @@ func TestFleetScale_ImportanceOrdering(t *testing.T) {
 		n, len(run.Batches[0].NodeIDs), len(run.Batches[1].NodeIDs))
 }
 
-// TestFleetScale_UnreachableNodeDirtiesAndStops 钉"停手":第 60 台不可达
-// (count size=50 → 它在第 2 批)。
+// TestFleetScale_UnreachableNodeDirtiesAndStops pins "stop": machine 60 is unreachable
+// (count size=50 -> it is in batch 2).
 //
-//   - 前两批照跑(它之前每台各 1 次);
-//   - 那一批整批 dirty,状态 dirty,StoppedAt 指向下一批;
-//   - **它之后的机器一台都没跑**:同一批的后续机器与后续批的调用计数全为 0
-//     —— 这才是"停手"的判据,只断言 StoppedAt 非空证明不了任何事。
+//   - the first two batches run (each machine before it gets 1 call);
+//   - that batch turns entirely dirty, status dirty, StoppedAt points at the next batch;
+//   - **no machine after it runs**: call counts stay 0 for the rest of that batch and later batches
+//     -- this is the "stop" criterion; asserting StoppedAt non-nil proves nothing.
 func TestFleetScale_UnreachableNodeDirtiesAndStops(t *testing.T) {
 	n := scaleN(t)
 	pki := newScalePKI(t)
@@ -191,7 +191,7 @@ func TestFleetScale_UnreachableNodeDirtiesAndStops(t *testing.T) {
 	if deadIdx+1 >= n {
 		t.Skipf("需要死节点之后还有机器,当前 DAEDALUS_SCALE_N=%d", n)
 	}
-	// 先起完所有 agent 再取死端口:端口的分配/释放在这之后没有新的监听了。
+	// Start all agents first, then take the dead port: no new listener allocations/releases happen after this.
 	addrs[deadIdx] = deadAddr(t)
 	registerScaleNodes(t, reg, addrs)
 
@@ -210,19 +210,19 @@ func TestFleetScale_UnreachableNodeDirtiesAndStops(t *testing.T) {
 		t.Fatal("StoppedAt 为空:整批 dirty 时必须指向没跑的那一批")
 	}
 
-	// 死节点之前:每台恰好 1 次(低危重试的是死节点自己,不许连坐)。
+	// Before the dead node: exactly 1 call each (low-risk retry targets the dead node itself, never its neighbors).
 	for i := 0; i < deadIdx; i++ {
 		if got := agents[i].calls.Load(); got != 1 {
 			t.Fatalf("第 %d 台收到 %d 次 ApplyIntent, want 1", i, got)
 		}
 	}
-	// 死节点之后(同批剩余 + 后续批):一次都没跑。
+	// After the dead node (rest of batch + later batches): not called once.
 	for i := deadIdx + 1; i < n; i++ {
 		if got := agents[i].calls.Load(); got != 0 {
 			t.Fatalf("第 %d 台在脏批之后仍收到 %d 次 ApplyIntent, want 0(停手不彻底)", i, got)
 		}
 	}
-	// 结果里只该有死节点及其之前的记录。
+	// Results should only contain the dead node and everything before it.
 	if got, want := len(run.Results), deadIdx+1; got != want {
 		t.Fatalf("results = %d, want %d(只跑到死节点为止)", got, want)
 	}
@@ -241,11 +241,11 @@ func TestFleetScale_UnreachableNodeDirtiesAndStops(t *testing.T) {
 		n, deadIdx, elapsed.Round(time.Millisecond), len(run.Results), run.StoppedAt.Index)
 }
 
-// TestFleetScale_TransientRetryOnlyFailedMachine 是 spec G9「低危操作的瞬时失败
-// 才允许自动重试」的字面判据:第 137 台前两次回 Unavailable,第三次成功。
+// TestFleetScale_TransientRetryOnlyFailedMachine is the literal criterion for spec G9 "only transient
+// failures of low-risk operations may auto-retry": machine 137 returns Unavailable twice, succeeds the third time.
 //
-// 判据必须是**计数**:它收到 3 次 ApplyIntent,其余 199 台各 1 次。只看最终
-// status=complete 会同时掩盖"全部重试了一遍"和"重试了别的机器"两种缺陷。
+// The criterion must be **counts**: it receives 3 ApplyIntent calls, the other 199 get 1 each. Checking only final
+// status=complete would hide both "everything retried" and "the wrong machine retried" defects.
 func TestFleetScale_TransientRetryOnlyFailedMachine(t *testing.T) {
 	n := scaleN(t)
 	pki := newScalePKI(t)
@@ -258,7 +258,7 @@ func TestFleetScale_TransientRetryOnlyFailedMachine(t *testing.T) {
 	if n < 2 {
 		t.Skipf("需要至少 2 台机器,当前 DAEDALUS_SCALE_N=%d", n)
 	}
-	// 前两次瞬时失败,第三次成功:重试预算(policy transient_retry_max=3)足够。
+	// First two calls fail transiently, third succeeds: retry budget (policy transient_retry_max=3) is enough.
 	agents[retryIdx].failFirstN.Store(2)
 	registerScaleNodes(t, reg, addrs)
 
@@ -276,7 +276,7 @@ func TestFleetScale_TransientRetryOnlyFailedMachine(t *testing.T) {
 	if got := len(run.Results); got != n {
 		t.Fatalf("results = %d, want %d", got, n)
 	}
-	// 核心断言:只有那台被重试,且恰好重试 2 次(共 3 次)。
+	// Core assertion: only that machine retried, and exactly 2 retries (3 calls total).
 	if got := agents[retryIdx].calls.Load(); got != 3 {
 		t.Fatalf("第 %d 台收到 %d 次 ApplyIntent, want 3(1 次首发 + 2 次重试)", retryIdx, got)
 	}
@@ -303,11 +303,11 @@ func TestFleetScale_TransientRetryOnlyFailedMachine(t *testing.T) {
 		n, retryIdx, agents[retryIdx].calls.Load(), elapsed.Round(time.Millisecond))
 }
 
-// TestFleetScale_HighRiskZeroRPC 钉 review focus #2:高危 intent 落在**没有回滚点**
-// 的 atomic 节点上,控制面在发 RPC **之前**就拒。
+// TestFleetScale_HighRiskZeroRPC pins review focus #2: a high-risk intent on an atomic node
+// **without a rollback point** is rejected by the control plane **before** sending any RPC.
 //
-// 判据必须数到 ApplyIntent 次数为 0 —— 文案点名"无回滚点"只证明控制面写了句话,
-// 证明不了它没把 RPC 发出去;而 agent 侧自己拒也是另一种可能(两条不同的路)。
+// The criterion must count ApplyIntent calls as 0 -- a message naming "no rollback point" only proves
+// the control plane wrote a sentence, not that it withheld the RPC; the agent rejecting it itself is another possibility (two different paths).
 func TestFleetScale_HighRiskZeroRPC(t *testing.T) {
 	n := scaleN(t)
 	pki := newScalePKI(t)
@@ -342,7 +342,7 @@ func TestFleetScale_HighRiskZeroRPC(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 
-	// 核心断言:零 RPC。
+	// Core assertion: zero RPCs.
 	if got := agents[atomicIdx].calls.Load(); got != 0 {
 		t.Fatalf("无回滚点的 atomic 节点收到 %d 次 ApplyIntent, want 0(高危必须在下发前拒)", got)
 	}
@@ -378,12 +378,12 @@ func TestFleetScale_HighRiskZeroRPC(t *testing.T) {
 		n, atomicIdx, elapsed.Round(time.Millisecond), res.Message)
 }
 
-// TestFleetScale_MarkSeenDoesNotRewriteRegistry 钉住本次改动的**结构性**判据:
-// 200 台一次 Plan 里 markSeen 被调 400 次(每台下发前后各一次),身份表
-// nodes.jsonl 的内容 sha256 与 mtime 都不许变 —— last_seen 走 append-only 的
-// seen.log,整表重写次数从 ~400 降到 0。
+// TestFleetScale_MarkSeenDoesNotRewriteRegistry pins the **structural** criterion of this change:
+// in one 200-machine Plan markSeen is called 400 times (once before and after each dispatch), and neither the
+// content sha256 nor the mtime of the identity table nodes.jsonl may change -- last_seen goes to append-only
+// seen.log, and whole-table rewrite count drops from ~400 to 0.
 //
-// 断言分三层:身份表不被触碰、观测侧车按次增长、以及"行为没变"(200 条成功结果)。
+// Assertions in three layers: identity table untouched, observation sidecar grows per call, and "behavior unchanged" (200 success results).
 func TestFleetScale_MarkSeenDoesNotRewriteRegistry(t *testing.T) {
 	n := scaleN(t)
 	pki := newScalePKI(t)
@@ -404,7 +404,7 @@ func TestFleetScale_MarkSeenDoesNotRewriteRegistry(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 
-	// a) 身份表一个字节都没动,也没有被重写过(mtime 是"重写"的判据)。
+	// a) The identity table changed not one byte and was not rewritten (mtime is the rewrite criterion).
 	after := scaleFileSnapshot(t, identity)
 	if before.sum != after.sum {
 		t.Fatalf("nodes.jsonl 被重写:内容 sha256 %x → %x", before.sum, after.sum)
@@ -413,12 +413,12 @@ func TestFleetScale_MarkSeenDoesNotRewriteRegistry(t *testing.T) {
 		t.Fatalf("nodes.jsonl 被重写:mtime %s → %s", before.mod, after.mod)
 	}
 
-	// b) 观测侧车按次增长:每次 dispatch 前后各一条,至少 n 条。
+	// b) Observation sidecar grows per call: one entry before and after each dispatch, at least n entries.
 	if got := scaleLineCount(t, seenLog); got < n {
 		t.Fatalf("seen.log 行数 = %d, want >= %d(每台下发前后各记一次)", got, n)
 	}
 
-	// c) 行为没变:200 条 N1、状态 complete、每台各 1 次 ApplyIntent。
+	// c) Behavior unchanged: 200 N1 entries, status complete, each machine 1 ApplyIntent.
 	if run.Status != objectmodel.PlanStatusComplete {
 		t.Fatalf("status = %v, want complete", run.Status)
 	}
@@ -440,10 +440,10 @@ func TestFleetScale_MarkSeenDoesNotRewriteRegistry(t *testing.T) {
 		n, before.sum, before.mod, scaleLineCount(t, seenLog))
 }
 
-// ---------------- 助手 ----------------
+// ---------------- helpers ----------------
 
-// scaleN 是本次 scale 测量的节点数:默认 200(spec G1 的数),
-// DAEDALUS_SCALE_N 可覆盖(给慢机器一条退路);-short 下整层跳过。
+// scaleN is the node count for these scale measurements: default 200 (the spec G1 number),
+// DAEDALUS_SCALE_N can override (escape hatch for slow machines); skipped entirely under -short.
 func scaleN(t *testing.T) int {
 	t.Helper()
 	if testing.Short() {
@@ -460,9 +460,9 @@ func scaleN(t *testing.T) int {
 	return n
 }
 
-// scalePKI 是本层 scale 测量用的凭证:一张共享服务器证书(200 台共用)、
-// 一张客户端证书、一个 CA。逐台签 200 张证书对本测量没有意义 —— 这里量的是
-// 控制面规模行为,不是每台机的身份。
+// scalePKI is the credential set for this layer's scale measurement: one shared server cert (shared by 200 nodes),
+// one client cert, one CA. Signing 200 per-machine certs is meaningless for this measurement -- what is measured is
+// control-plane scale behavior, not per-machine identity.
 type scalePKI struct {
 	caCert         *x509.Certificate
 	serverCert     tls.Certificate
@@ -471,8 +471,8 @@ type scalePKI struct {
 	caPath         string
 }
 
-// newScalePKI 签一次 CA + 两张证书,并把控制面凭证环境变量指向它们。
-// fleet 根目录也在这里定一次(t.Setenv 只能在测试内用)。
+// newScalePKI signs one CA + two certs and points the control-plane credential env vars at them.
+// The fleet root dir is also set once here (t.Setenv only works inside a test).
 func newScalePKI(t *testing.T) *scalePKI {
 	t.Helper()
 	dir := t.TempDir()
@@ -495,15 +495,15 @@ func newScalePKI(t *testing.T) *scalePKI {
 	}
 }
 
-// scaleAgent 是被控端桩:只实现 Register 与 ApplyIntent。计数用 sync/atomic
-// (既有 fakeAgent.applied 是裸切片,调度器一旦并发就会 race —— 本层不能照抄)。
+// scaleAgent is an agent stub implementing only Register and ApplyIntent. Counts use sync/atomic
+// (the existing fakeAgent.applied is a bare slice; once the scheduler runs concurrently it would race -- this layer cannot copy it).
 type scaleAgent struct {
 	agentv1.UnimplementedAgentServiceServer
 	calls      atomic.Int64
 	failFirstN atomic.Int32
 }
 
-// Register 回一个 node_id 等于 agent_id 的注册响应(与既有 fakeAgent 同口径)。
+// Register returns a registration response with node_id equal to agent_id (same convention as fakeAgent).
 func (a *scaleAgent) Register(_ context.Context, req *agentv1.RegisterRequest) (*agentv1.RegisterResponse, error) {
 	return &agentv1.RegisterResponse{
 		NodeId:             req.GetAgentId(),
@@ -511,12 +511,12 @@ func (a *scaleAgent) Register(_ context.Context, req *agentv1.RegisterRequest) (
 	}, nil
 }
 
-// Heartbeat 回 Ack=true:调度器下发前会做一次活性预检,健康节点必须答活。
+// Heartbeat returns Ack=true: the scheduler probes liveness before dispatch, so a healthy node must answer.
 func (a *scaleAgent) Heartbeat(_ context.Context, _ *agentv1.HeartbeatRequest) (*agentv1.HeartbeatResponse, error) {
 	return &agentv1.HeartbeatResponse{Ack: true}, nil
 }
 
-// ApplyIntent 记一次调用;前 failFirstN 次回 Unavailable(瞬时失败),之后成功。
+// ApplyIntent counts a call; the first failFirstN calls return Unavailable (transient failure), then succeed.
 func (a *scaleAgent) ApplyIntent(_ context.Context, req *agentv1.ApplyIntentRequest) (*agentv1.ApplyIntentResponse, error) {
 	a.calls.Add(1)
 	for {
@@ -534,7 +534,7 @@ func (a *scaleAgent) ApplyIntent(_ context.Context, req *agentv1.ApplyIntentRequ
 	}, nil
 }
 
-// startScaleAgents 起 n 个 loopback agent 桩,返回桩句柄与监听地址(下标对齐)。
+// startScaleAgents starts n loopback agent stubs and returns stub handles and listen addresses (index-aligned).
 func startScaleAgents(t *testing.T, pki *scalePKI, n int) ([]*scaleAgent, []string) {
 	t.Helper()
 	agents := make([]*scaleAgent, n)
@@ -546,7 +546,7 @@ func startScaleAgents(t *testing.T, pki *scalePKI, n int) ([]*scaleAgent, []stri
 	return agents, addrs
 }
 
-// startScaleAgent 在 loopback 上起一个双向 TLS 的 agent 桩,返回监听地址。
+// startScaleAgent starts a mutual-TLS agent stub on loopback and returns the listen address.
 func startScaleAgent(t *testing.T, pki *scalePKI, ag *scaleAgent) string {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -567,14 +567,14 @@ func startScaleAgent(t *testing.T, pki *scalePKI, ag *scaleAgent) string {
 	return lis.Addr().String()
 }
 
-// machineID 是第 i 台机器的稳定标识(注册表唯一键 + intent_id 的组成段)。
+// machineID is the stable identity of machine i (registry unique key + intent_id component).
 func machineID(i int) string {
 	return fmt.Sprintf("m%03d", i)
 }
 
-// scalePlan 造一份合法的 Plan:1 条 intent、n 台 agent 节点、support_level 全
-// supported。爆炸半径按规则算(count = 机器数、max_risk = intents 的最大风险),
-// 不手写常量 —— 否则 Plan.Validate() 会直接拒。
+// scalePlan builds a legal Plan: 1 intent, n agent nodes, support_level all
+// supported. Blast radius is computed by rule (count = machine count, max_risk = max risk of intents),
+// never hardcoded constants -- otherwise Plan.Validate() rejects it outright.
 func scalePlan(t *testing.T, n int, strategy objectmodel.BatchingStrategy, size int, kind objectmodel.Kind, risk objectmodel.RiskClass) objectmodel.Plan {
 	t.Helper()
 	machines := make([]objectmodel.Machine, n)
@@ -603,8 +603,8 @@ func scalePlan(t *testing.T, n int, strategy objectmodel.BatchingStrategy, size 
 	return plan
 }
 
-// scaleIndex 把用例想要的机器下标夹进 [0, n-1]:默认 200 台时原样返回,
-// DAEDALUS_SCALE_N 调小后不至于越界。
+// scaleIndex clamps the machine index wanted by a case into [0, n-1]: returned as-is for the default 200,
+// so shrinking DAEDALUS_SCALE_N does not go out of bounds.
 func scaleIndex(n, want int) int {
 	if want >= n {
 		return n - 1
@@ -612,8 +612,8 @@ func scaleIndex(n, want int) int {
 	return want
 }
 
-// deadAddr 取一个"确实连不上"的 loopback 地址:绑端口后立刻关掉。
-// (留一个不说话的监听会让 RPC 挂到 60s 超时,那是另一条路径。)
+// deadAddr picks a loopback address that "really cannot connect": bind a port then close it immediately.
+// (Leaving a silent listener would make the RPC hang until the 60s timeout, which is another path.)
 func deadAddr(t *testing.T) string {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -627,7 +627,7 @@ func deadAddr(t *testing.T) string {
 	return addr
 }
 
-// resultFor 找某台机器的结果记录。
+// resultFor finds the result record for a given machine.
 func resultFor(run *fleet.PlanRun, nodeID string) (fleet.StepResult, bool) {
 	for _, r := range run.Results {
 		if r.NodeID == nodeID {
@@ -637,14 +637,14 @@ func resultFor(run *fleet.PlanRun, nodeID string) (fleet.StepResult, bool) {
 	return fleet.StepResult{}, false
 }
 
-// registerScaleNodes 把 n 台假被控机直接种进注册表(不经 RegisterNode ——
-// 那条要活 agent)。mutate 供个别用例改节点形态(如 atomic 节点)。
+// registerScaleNodes seeds n fake agents directly into the registry (without RegisterNode --
+// that needs a live agent). mutate lets individual cases change node shape (e.g. atomic nodes).
 func registerScaleNodes(t *testing.T, reg *fleet.Registry, addrs []string) []fleet.Node {
 	t.Helper()
 	return registerScaleNodesWith(t, reg, addrs, nil)
 }
 
-// registerScaleNodesWith 是 registerScaleNodes 的可变形态:mutate 可逐台改节点行。
+// registerScaleNodesWith is the mutable form of registerScaleNodes: mutate can edit each node row.
 func registerScaleNodesWith(t *testing.T, reg *fleet.Registry, addrs []string, mutate func(i int, n *fleet.Node)) []fleet.Node {
 	t.Helper()
 	nodes := make([]fleet.Node, len(addrs))
@@ -671,14 +671,14 @@ func registerScaleNodesWith(t *testing.T, reg *fleet.Registry, addrs []string, m
 	return nodes
 }
 
-// scaleFileSnapshot 是"内容 sha256 + mtime"快照:文件被重写(哪怕内容相同)
-// 也会让 mtime 变,所以两条都要比。
+// scaleFileSnapshot is a "content sha256 + mtime" snapshot: a rewritten file (even with identical content)
+// changes mtime, so both fields are compared.
 type scaleFileState struct {
 	sum [sha256.Size]byte
 	mod time.Time
 }
 
-// scaleFileSnapshot 取一份文件快照。
+// scaleFileSnapshot takes one file snapshot.
 func scaleFileSnapshot(t *testing.T, path string) scaleFileState {
 	t.Helper()
 	info, err := os.Stat(path)
@@ -692,7 +692,7 @@ func scaleFileSnapshot(t *testing.T, path string) scaleFileState {
 	return scaleFileState{sum: sha256.Sum256(raw), mod: info.ModTime()}
 }
 
-// scaleLineCount 数文件里的非空行;文件不存在视为 0 行。
+// scaleLineCount counts non-empty lines in a file; a missing file counts as 0 lines.
 func scaleLineCount(t *testing.T, path string) int {
 	t.Helper()
 	raw, err := os.ReadFile(path)
