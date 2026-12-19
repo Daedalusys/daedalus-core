@@ -1,30 +1,35 @@
 #!/usr/bin/env bash
 #
-# 目标机侧审计取证的唯一实现:数 agent 本地哈希链(/var/lib/daedalus-agent/
-# audit/chain.jsonl)的行数。
+# The only implementation of target-side audit evidence: count lines in the
+# agent's local hash chain (/var/lib/daedalus-agent/audit/chain.jsonl).
 #
-# 为什么只信这条链:「这条 intent 到没到过这台机」在 agent 侧唯一可信的凭据就是
-# 它 —— 链上没有新行 = RPC 没到(fail-closed 的拒绝也会留一行,故"没有记录"本身
-# 就是证据)。控制面的 status / tx_id 在失败时同样给不出凭据,不能用来代替。
+# Why trust only this chain: the only trustworthy agent-side credential for
+# "did this intent reach this machine" is the chain -- no new line = RPC did not
+# arrive (a fail-closed rejection also leaves a line, so "no record" is itself
+# evidence). The control plane's status / tx_id also give no credential on
+# failure and cannot substitute.
 #
-# 本文件被 tests/fleet/plan-c-e2e.sh 混合腿与 tests/fleet/agent-e2e.sh 高危腿
-# 共用:两边口径必须同一份实现,不许各写一套。
+# Shared by tests/fleet/plan-c-e2e.sh's mixed leg and tests/fleet/agent-e2e.sh's
+# high-risk leg: both must use the same implementation, never one each.
 
-# agent_audit_count <ssh 别名> [ssh 调用及其选项...]:agent 本地哈希链的行数。
+# agent_audit_count <ssh-alias> [ssh call and options...]: line count of the agent's local hash chain.
 #
-# 第二段起是完整的 ssh 调用(如 ssh -n / ssh -o BatchMode=yes),缺省只调 ssh。
-# 各驱动按自己的连接口径传,不在这里猜;用 "$@" 传递,不做字符串再切分(带空格的
-# 命令串在 zsh 下不切词,会变成"command not found")。
+# Everything after the alias is the full ssh invocation (e.g. ssh -n / ssh -o
+# BatchMode=yes); the default calls plain ssh. Each driver passes its own
+# connection style, not guessed here; pass via "$@" without re-splitting a string
+# (a command string with spaces is not word-split in zsh and becomes "command
+# not found").
 #
-# 输出:纯数字行数。ssh 不通时输出为空(调用方必须据"空"记 FAIL,不许当 0)。
+# Output: bare line count. When ssh fails the output is empty (callers must record FAIL on "empty", never treat it as 0).
 agent_audit_count() {
     local alias="$1"; shift
     local -a sshcmd=("$@")
     if [ "${#sshcmd[@]}" -eq 0 ]; then
         sshcmd=(ssh)
     fi
-    # 重定向必须由 root 那侧的 shell 做(`sudo wc -l < file` 会被登录用户的
-    # shell 抢先重定向 → Permission denied),故改用 cat | wc -l。
+    # Redirection must be done by the root-side shell (`sudo wc -l < file` is
+    # redirected first by the login user's shell -> Permission denied), so use
+    # cat | wc -l.
     "${sshcmd[@]}" "$alias" \
         'sudo cat /var/lib/daedalus-agent/audit/chain.jsonl 2>/dev/null | wc -l' |
         tr -dc '0-9'

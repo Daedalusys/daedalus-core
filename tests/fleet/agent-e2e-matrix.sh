@@ -3,7 +3,7 @@
 # Real-machine matrix driver for tests/fleet/agent-e2e.sh: install agents,
 # register hosts, run low-risk and high-risk legs and verify on target. Sourced
 # by the main script; moved verbatim from agent-e2e.sh.
-# -------------------------------------------------------------- 真机矩阵 ----
+# --------------------------------------------------------- real matrix ----
 
 run_matrix() {
     local specs=("$@")
@@ -44,16 +44,18 @@ run_matrix() {
 
     step "逐台安装 daedalus-agent(出货 install.sh)"
     echo "  agent 包:${AGENT_TARBALL_RESOLVED}"
-    # 装成功的下标集合:版本断言只对装成功的台子跑,"装失败"与"版本不对"是两种
-    # 缺陷,不该混成一条。
+    # Indices that installed successfully: the version assertion only runs on
+    # them -- "install failed" and "wrong version" are two distinct defects and
+    # should not collapse into one.
     local -a installed=()
     for ((i = 0; i < n; i++)); do
         installed[i]=0
         if install_agent_on "${keys[i]}" "${sshs[i]}"; then
             installed[i]=1
             ok "${keys[i]}: install.sh 退出 0"
-            # 单台取不到 agent_id 不该把整个矩阵打断(set -e 下命令替换失败会直接
-            # 退出):记成失败继续,让后面的台子照样跑到。
+            # Failing to read agent_id on one host must not abort the whole matrix
+            # (under set -e a failed command substitution exits outright): record a
+            # failure and continue so later hosts still run.
             agent_ids[i]="$(remote_agent_id "${sshs[i]}")" || agent_ids[i]=""
             if [ -z "${agent_ids[i]}" ]; then
                 bad "${keys[i]}: install.sh 成功但取不到 agent_id(检查 /etc/daedalus-agent/config.yaml)"
@@ -63,10 +65,13 @@ run_matrix() {
         fi
     done
 
-    # 版本断言:装完必须能自证"机器上跑的就是这个 tag 的发布产物"。判据是二进制
-    # 自己吐的 version(不采信包名、不采信 install.sh 的回显):裸构建只会自报
-    # `0.1.0-dev`,拼不出 `commit=`,所以这一条同时钉住"版本对"与"是发布产物"。
-    # 单台失败记 bad 而不中断:整轮的价值在于"哪几台不对",不是第一台不对就收工。
+    # Version assertion: after install the host must prove the running binary is
+    # this tag's release artifact. The criterion is the version the binary prints
+    # itself (not the package name, not install.sh's echo): a bare build only
+    # reports `0.1.0-dev` and cannot produce `commit=`, so this pins both "right
+    # version" and "release artifact". A single host failure records bad instead
+    # of aborting: the value of the run is which hosts are wrong, not stopping
+    # at the first.
     step "被控端版本断言(release 模式:须自报 <版本> commit=)"
     if [ -z "${DAEDALUS_AGENT_RELEASE:-}" ]; then
         echo "  跳过:本轮走 DAEDALUS_AGENT_TARBALL 开发态旁路,没有可断言的发布版本"
@@ -96,8 +101,9 @@ run_matrix() {
         if [ -z "$addr" ]; then
             addr="$(remote_first_addr "${sshs[i]}")"
         fi
-        # 显式给的 <可拨地址> 可能自带端口(localhost:9471),那就原样用;只有没带
-        # 端口的裸地址(含 hostname -I 取回的那类)才补默认端口。
+        # An explicitly given <dial-address> may carry a port (localhost:9471), in
+        # which case use it as is; only a bare address without a port (including
+        # one from hostname -I) gets the default port appended.
         if [[ "$addr" != *:* ]]; then
             addr="${addr}:${AGENT_PORT}"
         fi
@@ -122,9 +128,10 @@ run_matrix() {
         'all(.nodes[]; .support_level == "supported" or .support_level == "experimental")' "$json"
     echo "  node list: $json"
 
-    # 节点形态按 node.addr 对齐回主机下标:kind 只用于高危腿选点(见下),快照
-    # 能力只进证据输出 —— 准入判定在控制面(objectmodel.AdmitsHighRisk),驱动
-    # 不复制那张表。
+    # Node kinds align back to host index via node.addr: kind is only used to
+    # pick the high-risk leg target (below), and snapshot capability only goes
+    # into evidence output -- admission is decided in the control plane
+    # (objectmodel.AdmitsHighRisk), the driver does not copy that table.
     local -a caps=() node_kinds=()
     for ((i = 0; i < n; i++)); do
         local row
@@ -136,8 +143,10 @@ run_matrix() {
     done
 
     step "低危腿:package.set ${WANT_PKG}(low)→ 目标机独立核实"
-    # node list 里的节点**全部**进低危腿:低危 intent 不因缺回滚点被拒,回滚点
-    # 按 intent kind 判是 agent 内部的事,不是低危腿的选点条件。
+    # **All** nodes from node list enter the low-risk leg: a low-risk intent is
+    # not rejected for a missing rollback point, and whether a rollback point
+    # exists by intent kind is an agent-internal matter, not a selection rule for
+    # this leg.
     local -a low_pairs=() low_keys=() low_sshs=() low_distros=()
     local low_json
     for ((i = 0; i < n; i++)); do
@@ -152,10 +161,12 @@ run_matrix() {
         low_keys+=("${keys[i]}"); low_sshs+=("${sshs[i]}"); low_distros+=("${distros[i]}")
     done
 
-    # 基线闸门:本轮要证明"装上了",所以执行前必须确证**没装**。上一轮留下的包
-    # 会让"独立核实已装"变成空过 —— 真机上撞过:nginx 是上一轮装的,本轮明明
-    # dirty、tx_id 全空,独立核实照样报 ok。基线不干净的节点不下发,记 FAIL 并
-    # 提示换 --package。
+    # Baseline gate: this run must prove "installed", so before executing it must
+    # confirm **not installed**. A package left by a previous run turns "verified
+    # installed independently" into a vacuous pass -- hit on real machines: nginx
+    # came from the previous run, this run was dirty with all tx_id empty, yet the
+    # independent verification still reported ok. Nodes with an unclean baseline
+    # are not dispatched: record FAIL and suggest changing --package.
     local -a base_pairs=() base_keys=() base_sshs=() base_distros=()
     for ((i = 0; i < ${#low_pairs[@]}; i++)); do
         local pre
@@ -182,13 +193,14 @@ run_matrix() {
         render_low_plan "$WANT_PKG" ${low_pairs[@]+"${low_pairs[@]}"} > "$planfile"
         low_json="$("$HOST_BIN" plan submit "$planfile")"
         assert_jq "低危 Plan status=complete" '.status == "complete"' "$low_json"
-        # "零目标机的 Plan" 也会报 complete,所以只断 status 是空过:必须断言真的
-        # 每台目标机都有一条落地记录,且带非空 tx_id。
+        # A "zero-target Plan" also reports complete, so asserting status alone is
+        # vacuous: must assert every target has a landing record with a non-empty
+        # tx_id.
         assert_jq "低危 Plan 每条目标机都有落地记录" ".results | length == ${#low_pairs[@]}" "$low_json"
         assert_jq "每条落地记录都有非空 tx_id(事务 id,不等于\"有回滚点\")" \
             'all(.results[]; .tx_id != "")' "$low_json"
         echo "  plan submit(package.set ${WANT_PKG}): $low_json"
-        # ★ 不采信上面的 complete:回到每台目标机上,用包管理器独立核实。
+        # ★ Do not trust the complete above: go back to each target and verify independently with the package manager.
         for ((i = 0; i < ${#low_pairs[@]}; i++)); do
             assert_pkg_installed_on_target "${low_keys[i]}" "${low_sshs[i]}" "${low_distros[i]}" "$WANT_PKG"
         done
@@ -196,18 +208,21 @@ run_matrix() {
     fi
 
     step "高危腿:container(既无内建回滚点也无执行器凭据)→ 期望当场 dirty 且一个 RPC 都不发"
-    # 选点口径(不是"回滚点判定表"):从 --hosts 里挑**第一台**已登记、且注册
-    # 形态是 agent 的目标机。本驱动只用 node add 注册 agent 形态(render_plan 的
-    # machines[].kind 恒为 "agent"),而 agent 节点上 container 既无内建回滚点、
-    # 也没有它的执行器凭据 —— 准入由控制面按 objectmodel.AdmitsHighRisk 判。
-    # 只命中 1 台(夹具 batching.size=1),避免"第一台失败掩盖后面"。
+    # Selection rule (not a "rollback point table"): pick the **first**
+    # registered target from --hosts whose registration kind is agent. This
+    # driver only registers agent kind via node add (render_plan's
+    # machines[].kind is always "agent"), and on an agent node container has
+    # neither a built-in rollback point nor an executor credential -- admission is
+    # decided by the control plane via objectmodel.AdmitsHighRisk. Only one target
+    # is hit (fixture batching.size=1), avoiding "first failure masks the rest".
     #
-    # 挑不到就记偏差并停(fail-closed):宁可不打高危,也不猜一台"大概会被拒"的
-    # 机器 —— 猜错的代价是把危险动作真的下发出去(core#141)。
+    # If none is found, record a deviation and stop (fail-closed): better to skip
+    # the high-risk leg than guess a machine that "will probably be rejected" --
+    # a wrong guess really dispatches the dangerous action (core#141).
     local hi_i="" hi_pair=""
     for ((i = 0; i < n; i++)); do
         if [ -z "${node_kinds[i]}" ]; then
-            continue # 不在 node list 里的节点已在低危腿处记为失败
+            continue # nodes absent from node list already failed at the low-risk leg
         fi
         if [ "${node_kinds[i]}" != "agent" ]; then
             echo "  ${keys[i]}: 注册形态是 ${node_kinds[i]}(非 agent),无法确证 container 高危会被拒,跳过"
@@ -225,21 +240,24 @@ run_matrix() {
         bad "没有符合 container 高危夹具口径的节点(需已登记且注册形态为 agent);记为偏差,不下发高危变更"
     else
         local hfile high_json audit_before audit_after
-        # 零 RPC 的硬判据是目标机 agent 审计链**行数不增长**(与 plan-c 混合腿
-        # 同一条取证路径):失败时控制面同样不给 tx_id,所以 tx_id 为空证明不了
-        # "没下发"。
+        # Hard criterion for zero RPC is that the target agent's audit chain
+        # **line count does not grow** (same evidence path as plan-c's mixed leg):
+        # on failure the control plane also gives no tx_id, so an empty tx_id does
+        # not prove "not dispatched".
         audit_before="$(agent_audit_count "${sshs[hi_i]}" "$SSH" -n)" || audit_before=""
         if [ -z "$audit_before" ]; then
-            # 取证通道不通就不提交:没有基线,"零增长"无从证明,空过比记 FAIL 更糟。
+            # Do not submit when the evidence channel is down: without a baseline, "zero growth" cannot be proven, and a vacuous pass is worse than FAIL.
             bad "高危腿:读不到 ${keys[hi_i]} 的 agent 审计链行数(零 RPC 无从证明),本轮不下发"
         else
             hfile="$(mktemp)"
             render_high_plan "$hi_pair" > "$hfile"
             high_json="$("$HOST_BIN" plan submit "$hfile")"
             assert_jq "高危腿:plan 当场 dirty" '.status == "dirty"' "$high_json"
-            # 文案以控制面实际输出为准:它把 kind 原样插进"…无回滚点…"那句里。
-            # 英文 "no rollback point for kind=..." 是 agent 侧**下发之后**的回滚
-            # 失败文案,正是这条腿要杜绝的事,不能拿来当断言。
+            # Wording follows the control plane's actual output: it interpolates
+            # kind into its "no rollback point ..." message. The English "no
+            # rollback point for kind=..." is the agent-side message **after**
+            # dispatch, exactly what this leg exists to prevent, so it must not be
+            # the assertion.
             assert_jq "高危腿:文案点名无回滚点(container)" \
                 'any(.results[]; (.message | contains("无回滚点")) and (.message | contains("container")))' "$high_json"
             audit_after="$(agent_audit_count "${sshs[hi_i]}" "$SSH" -n)" || audit_after=""

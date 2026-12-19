@@ -16,13 +16,14 @@ run_selftest() {
             bad "夹具缺失:$f"
         fi
     done
-    # 结构断言:低危夹具 3 台机 / low;高危夹具含 1 台 experimental 目标机 / high。
+    # Shape assertions: low-risk fixture 3 machines / low; high-risk fixture includes 1 experimental target / high.
     assert_jq "低危夹具:machines 3 台且 max_risk=low" \
         '.blast_radius.max_risk == "low" and (.machines | length) == 3 and (.intents | length) == 1 and .batching.strategy == "count"' \
         "$(cat "$FIXTURES/plan-low-nginx.json")"
-    # Plan 的 intents 是全局的(一套 intents 对所有机器),声明一个"三台都满足"的
-    # 版本是不可能的 —— Ubuntu 24.04 是 1.24.0、Debian 12 是 1.22.1、RHEL 9 是
-    # 1.20.1。低危腿因此不带任何版本诉求(口径 C 之后,声明版本就必须真能对上)。
+    # Plan intents are global (one intent set for all machines), declaring a
+    # version "all three satisfy" is impossible -- Ubuntu 24.04 is 1.24.0, Debian
+    # 12 is 1.22.1, RHEL 9 is 1.20.1. The low-risk leg therefore carries no
+    # version demand (after criterion C a declared version must really match).
     assert_jq "低危夹具不带版本诉求(否则必有一台如实失败)" \
         '(.intents[0] | has("spec") | not) and (.intents[0].expected_diff | contains("1.24.0") | not)' \
         "$(cat "$FIXTURES/plan-low-nginx.json")"
@@ -38,9 +39,11 @@ run_selftest() {
     assert_jq "container 高危夹具:既无内建回滚点也无执行器凭据,是 RF1 的落点" \
         '.intents[0].kind == "container" and .blast_radius.max_risk == "high" and .blast_radius.kind_breakdown.container == 1' \
         "$(cat "$FIXTURES/plan-high-container.json")"
-    # 落点体检腿要的是"控制面判 low、agent 拒绝"这个组合:夹具自身必须声明 low,
-    # 且不带版本诉求(带版本会把失败原因混成口径 C);desired_state=latest 保证
-    # 已装的包也会走到 upgrade(否则 present+已装是 no-op,agent 根本不会体检)。
+    # The landing-check leg wants "control plane judges low, agent rejects": the
+    # fixture itself must declare low and carry no version demand (a version would
+    # mix the failure cause into criterion C); desired_state=latest ensures an
+    # installed package still reaches upgrade (otherwise present+installed is a
+    # no-op and the agent never runs the landing check).
     assert_jq "落点体检夹具:单台、低危、desired_state=latest(已装也会走到 upgrade)" \
         '(.machines | length) == 1 and .intents[0].kind == "package" and .intents[0].spec.desired_state == "latest" and (.intents[0].spec | has("version") | not) and .intents[0].risk_class == "low" and .blast_radius.count == 1 and .blast_radius.max_risk == "low"' \
         "$(cat "$FIXTURES/plan-landing-critical.json")"
@@ -78,8 +81,9 @@ run_selftest() {
         bad "render_plan 口径 C 夹具失败"
     fi
     if render_plan "$FIXTURES/plan-mixed-atomic-agent.json" "$tmp/mixed.json"; then
-        # 顺序是这条腿的前提:先让 agent 那台真落地,再让 atomic 那台停手;
-        # 渲染只改 machine_id,不动先后 —— 顺序被改写则断言失去意义。
+        # Order is the premise of this leg: first the agent host really lands, then
+        # the atomic host stops; rendering only changes machine_id and must not
+        # reorder -- reordering invalidates the assertions.
         assert_jq "混合夹具渲染后仍是 agent 在前、atomic 在后" \
             '.machines[0].machine_id == "n-u24" and .machines[1].machine_id == "n-nosnap" and (.machines|length) == 2' \
             "$(cat "$tmp/mixed.json")"
@@ -119,7 +123,7 @@ run_selftest() {
     stub="$tmp/stub-host"
     cat > "$stub" <<'STUB'
 #!/usr/bin/env bash
-# 桩控制面:只用于校验驱动自身的失败路径,不连任何真机
+# Stub control plane: only used to test the driver's own failure paths, connects to no real host
 sub="$1"; shift
 case "$sub" in
   node)

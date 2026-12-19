@@ -5,7 +5,7 @@
 # main script; moved verbatim from agent-e2e.sh.
 # ---------------------------------------------------------------- selftest ----
 
-# check_probe <描述> <distro> <pkg> <期望 installed|absent> <探测输出>
+# check_probe <desc> <distro> <pkg> <expected installed|absent> <probe-output>
 check_probe() {
     local desc="$1" distro="$2" pkg="$3" want="$4" out="$5" got=absent
     if pkg_installed_from_output "$distro" "$pkg" "$out"; then
@@ -18,7 +18,7 @@ check_probe() {
     fi
 }
 
-# build_host_bin:确保有一份 daedalus-host 可执行(没有就地构建一份临时的)。
+# build_host_bin: ensure a daedalus-host binary exists (build a temporary one if missing).
 build_host_bin() {
     if [ -x "$HOST_BIN" ]; then
         echo "$HOST_BIN"
@@ -61,24 +61,27 @@ run_selftest() {
         rhel "$WANT_PKG" absent "$(printf 'nginx-devel is not a package\n')"
 
     step "高危腿选点口径:夹具 kind 必须是 container(既无内建回滚点也无执行器凭据)"
-    # 选 package 就是 core#141 的复发:agent 有它的执行器,高危 intent 会被真的
-    # 下发(实测跑了 apt/dnf)。判定表的唯一事实源在 SDK 的
-    # objectmodel.AdmitsHighRisk,驱动不自持第二张表 —— 这里只钉夹具的 kind。
+    # Choosing package is a relapse of core#141: the agent has its executor, so
+    # the high-risk intent would really be dispatched (measured: apt/dnf ran).
+    # The single decision source is the SDK's objectmodel.AdmitsHighRisk; the
+    # driver holds no second table -- this only pins the fixture's kind.
     if grep -qE '"kind"[[:space:]]*:[[:space:]]*"container"' "$FIXTURES/plan-high-container.json"; then
         ok "高危夹具 kind=container(无内建回滚点/无执行器凭据)"
     else
         bad "高危夹具不是 container —— 高危腿会真的下发(见 core#141)"
     fi
-    # 哨兵:驱动本身不许再出现真包夹具(内核包在 RHEL 源里真实存在,会被真的
-    # 装上,不是"一定会失败"的安全选择)。模式拆成两段拼起来 —— 整串写在这里
-    # 会让哨兵命中自己这一行,永远红。
+    # Sentinel: the driver itself must never again contain a real-package
+    # fixture (the kernel package really exists in RHEL repos and would really be
+    # installed; it is not a safe "guaranteed failure" choice). The pattern is
+    # split into two pieces -- writing the whole string here would make the
+    # sentinel match its own line and stay red forever.
     local banned_pkg="kernel""-core"
     if grep -qF "$banned_pkg" "$HERE/agent-e2e.sh"; then
         bad "驱动里不得再出现内核包高危夹具(会真装内核包)"
     else
         ok "驱动里没有内核包高危夹具"
     fi
-    # 夹具对而渲染路径改回 package 时,上面两条都拦不住:所以真渲染一遍再验。
+    # The fixture is right but the render path reverts to package: neither check above catches it, so render once for real and verify.
     local hi_rendered
     hi_rendered="$(render_high_plan "selftest-node-a:supported")"
     assert_jq "渲染出的高危 Plan:intent kind=container、单台目标机、高危" \
@@ -116,7 +119,7 @@ run_selftest() {
     else
         bad "生成的低危 Plan 未按预期被拒(rc=$rc, stderr=$err)"
     fi
-    # 反证:把爆炸半径改坏,校验器必须拒 —— 否则上一条只是碰巧没走到校验。
+    # Counter-proof: corrupt the blast radius and the validator must reject -- otherwise the previous check only passed by accident.
     "$JQ" '.blast_radius.count = 99' "$tmp/low.json" > "$tmp/bad.json"
     rc=0
     err="$(DAEDALUS_FLEET_DIR="$tmp/fleet" "$host_bin" plan submit "$tmp/bad.json" 2>&1 >/dev/null)" || rc=$?
@@ -125,9 +128,10 @@ run_selftest() {
     else
         bad "反证失败:坏 Plan 未被校验器拒(rc=$rc, stderr=$err)"
     fi
-    # 高危腿的 Plan 现在整份来自夹具(intent 无 spec、kind_breakdown 是
-    # container,形状与低危那条不同),所以单独过一遍校验器:夹具被改坏时应当
-    # 在这里红,而不是等到真机 submit 才报一句看不懂的错。
+    # The high-risk leg's Plan now comes whole from the fixture (intent without
+    # spec, kind_breakdown container, a different shape from the low-risk one), so
+    # run it through the validator separately: a corrupted fixture should turn
+    # red here, not surface an unintelligible error at real-machine submit.
     render_high_plan "selftest-node-a:supported" > "$tmp/high.json"
     rc=0
     err="$(DAEDALUS_FLEET_DIR="$tmp/fleet" "$host_bin" plan submit "$tmp/high.json" 2>&1 >/dev/null)" || rc=$?

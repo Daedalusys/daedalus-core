@@ -3,28 +3,31 @@
 # Pure judgement primitives for tests/fleet/agent-e2e.sh (plan complete check,
 # package probe command and output parsing, low-risk verdict). Sourced by the
 # main script; moved verbatim from agent-e2e.sh.
-# ------------------------------------------------------------- 判定原语 ----
+# ------------------------------------------------------------ primitives ----
 #
-# 全部是纯函数:不 ssh、不打印、不计数。真机矩阵与 --selftest 走同一份判定
-# 代码 —— 自测过的判定就是真跑时用的判定,不存在两套逻辑漂移。
+# All pure functions: no ssh, no printing, no counting. The real-machine matrix
+# and --selftest use the same judgement code -- what the selftest proved is what
+# runs for real, so the two cannot drift.
 
-# plan_is_complete <plan-status-json>:控制面回报的 Plan 是否收尾为 complete。
+# plan_is_complete <plan-status-json>: whether the control plane reports the Plan as complete.
 plan_is_complete() {
     printf '%s' "$1" | "$JQ" -e '.status == "complete"' >/dev/null 2>&1
 }
 
-# pkg_probe_cmd <distro> <pkg>:目标机上用于**独立**观测包状态的最小命令。
-# 按发行版选宿主原生包管理器(Ubuntu/Debian 走 dpkg,其余走 rpm),且只查不装,
-# 与 agent 侧声称做了什么完全解耦。
+# pkg_probe_cmd <distro> <pkg>: minimal command to observe package state
+# **independently** on the target. Picks the host-native package manager by
+# distro (dpkg for Ubuntu/Debian, rpm otherwise); query only, never install, fully
+# decoupled from what the agent side claims it did.
 #
-# 两处易踩的坑,都在真机上撞过:
-#   - dpkg-query 的字段语法是 `${Status}`,不是 rpm 的 `%{Status}`。写错时未装
-#     的包会报 "no packages found"(看不出问题),装了之后才原样吐出 `%{Status}`
-#     —— 判定因此 fail-closed 地判"没装上",把真装好的机器误报成没装。
-#   - rpm/dpkg 的提示语是 gettext 本地化的,zh_CN 宿主上 "package nginx is not
-#     installed" 会变成"未安装软件包 nginx"。判定虽对两种文本都 fail-closed,
-#     但把输出钉成英文能去掉一整类"换个 locale 就变脸"的不确定性,也让证据文件
-#     里的输出可跨宿主比对。
+# Two traps, both hit on real machines:
+#   - dpkg-query's field syntax is `${Status}`, not rpm's `%{Status}`. With the
+#     wrong form an absent package prints "no packages found" (looks fine), and
+#     only an installed one echoes `%{Status}` -- the judgement then fails closed
+#     to "not installed", misreporting a really-installed host as missing.
+#   - rpm/dpkg messages are gettext-localised: on a zh_CN host "package nginx is
+#     not installed" becomes the Chinese equivalent. The judgement fails closed
+#     for either text, but pinning the output to English removes a whole class of
+#     locale-dependent surprises and lets evidence files be compared across hosts.
 pkg_probe_cmd() {
     local distro="$1" pkg="$2"
     case "$distro" in
@@ -37,10 +40,11 @@ pkg_probe_cmd() {
     esac
 }
 
-# pkg_installed_from_output <distro> <pkg> <probe-output>:把观测输出判成
-# "确证已装"。dpkg 认 "install ok installed" 这一行;rpm 认首行是
-# "<pkg>-<数字>"(rpm -q 命中时的输出形状)。任何缺证(空输出、探测报错、
-# 形状不认识)一律判**没装上** —— 与 fail-closed 同向:证不出来就是没装上。
+# pkg_installed_from_output <distro> <pkg> <probe-output>: judge the probe output
+# as "confirmed installed". dpkg matches the line "install ok installed"; rpm
+# matches a first line of "<pkg>-<digits>" (the shape of rpm -q on a hit). Any
+# missing evidence (empty output, probe error, unknown shape) is **not
+# installed** -- same fail-closed direction: no proof means not installed.
 pkg_installed_from_output() {
     local distro="$1" pkg="$2" out="$3"
     case "$distro" in
@@ -55,16 +59,20 @@ pkg_installed_from_output() {
     [[ "${rest:0:1}" == [0-9] ]]
 }
 
-# low_risk_verdict <plan-json> <distro> <pkg> <probe-output>:低危腿的**合取**
-# 判定 —— 控制面说 complete **且** 目标机上确证已装。目标机那一侧证不出来
-# 时,不论控制面怎么报,判定就是不通过(applyStub 教训的钉子)。
+# low_risk_verdict <plan-json> <distro> <pkg> <probe-output>: the **conjunction**
+# for the low-risk leg -- the control plane says complete **and** the target
+# confirms installed. When the target side cannot prove it, the verdict fails
+# regardless of what the control plane reports (the applyStub lesson, pinned).
 low_risk_verdict() {
     plan_is_complete "$1" || return 1
     pkg_installed_from_output "$2" "$3" "$4"
 }
 
-# 高危腿的选点**不再**由本驱动回答"哪个 kind 在这个节点上没有回滚点":那张
-# 本地表曾经把 package 判成无回滚点(与控制面相反),于是高危 intent 被真的
-# 下发(内核包真被装上过,core#141)。判定唯一事实源在 SDK 的
-# objectmodel.AdmitsHighRisk(控制面 internal/fleet 调它),驱动只负责选一台
-# 按夹具口径能确证"拒在下发之前"的机器 —— 口径见 run_matrix 的高危腿段。
+# Choosing the high-risk leg target is **no longer** answered by this driver
+# ("which kind has no rollback point on this node"): that local table once
+# judged package as having no rollback point (opposite of the control plane), so
+# the high-risk intent was really dispatched (a kernel package was actually
+# installed, core#141). The single decision source is the SDK's
+# objectmodel.AdmitsHighRisk (called by the control plane's internal/fleet); the
+# driver only picks a machine that the fixture can confirm is rejected before
+# dispatch -- see the high-risk section in run_matrix.

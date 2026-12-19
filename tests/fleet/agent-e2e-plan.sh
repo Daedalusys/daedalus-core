@@ -2,14 +2,15 @@
 # shellcheck shell=bash
 # Plan fixture rendering for tests/fleet/agent-e2e.sh. Sourced by the main
 # script; moved verbatim from agent-e2e.sh.
-# ------------------------------------------------------------ Plan 生成 ----
+# ------------------------------------------------------------- Plan render ----
 
-# render_machines <node_id:support_level>...:Plan 的 machines 数组。
+# render_machines <node_id:support_level>...: the Plan's machines array.
 #
-# machine_id 必须等于注册表里的 node_id。agent 侧 Register 返回的 node_id 是
-# "<agent_id>-<随机后缀>",不是 node add 时给的 agent_id,所以静态夹具里的
-# machine_id 在真机上对不上 —— 必须按 node list 的实测值现场生成。注册形态恒为
-# agent:本驱动只用 node add 注册 agent 形态。
+# machine_id must equal the node_id in the registry. The node_id returned by the
+# agent's Register is "<agent_id>-<random suffix>", not the agent_id given at
+# node add, so machine_id in static fixtures never matches a real host -- it must
+# be generated on the spot from the measured node list. Registration kind is
+# always agent: this driver only registers the agent kind via node add.
 render_machines() {
     local machines="[]" m
     for m in "$@"; do
@@ -19,21 +20,24 @@ render_machines() {
     printf '%s' "$machines"
 }
 
-# render_low_plan <pkg> <node_id:support_level>...:低危腿的 Plan。
+# render_low_plan <pkg> <node_id:support_level>...: the low-risk leg's Plan.
 render_low_plan() {
     local pkg="$1"; shift
     render_plan "agent-e2e-low" low "$pkg" "$@"
 }
 
-# render_high_plan <node_id:support_level>...:高危腿的 Plan。
+# render_high_plan <node_id:support_level>...: the high-risk leg's Plan.
 #
-# intents 与 blast_radius 原样取夹具 fixtures/plan-high-container.json,只把
-# machines 换成本轮 node list 的实测值。
+# intents and blast_radius are taken verbatim from the fixture
+# fixtures/plan-high-container.json; only machines are replaced with this run's
+# measured node list.
 #
-# 为什么 kind 是 container:它既没有内建回滚点、agent 侧也没有它的执行器凭据,
-# 所以控制面在**下发之前**就拒,目标机一个 RPC 都收不到。旧实现拼的是
-# package + 内核包(自带执行器,高危会被真的执行),core#141 的真机日志
-# 就是 agent 真去 apt 装内核包。
+# Why kind is container: it has no built-in rollback point and the agent has no
+# executor credential for it, so the control plane rejects **before dispatch**
+# and the target receives not a single RPC. The old implementation built
+# package + a kernel package (which has an executor, so high risk was really
+# executed); core#141's real-machine log shows the agent really running apt on
+# the kernel package.
 render_high_plan() {
     local fixture="$FIXTURES/plan-high-container.json" machines n
     machines="$(render_machines "$@")"

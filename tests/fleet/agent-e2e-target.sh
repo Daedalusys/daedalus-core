@@ -3,39 +3,44 @@
 # Target-machine helpers for tests/fleet/agent-e2e.sh: os-release and agent id
 # probes, tarball resolution, install and independent package verification.
 # Sourced by the main script; moved verbatim from agent-e2e.sh.
-# ------------------------------------------------------------- 目标机侧 ----
+# ------------------------------------------------------------- target side ----
 
-# os_field <os-release 全文> <字段名>:取 /etc/os-release 的某个字段。
+# os_field <full os-release> <field>: read one field of /etc/os-release.
 os_field() {
     printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -1 | tr -d '"'
 }
 
-# remote_os_release <ssh>:读目标机的 /etc/os-release(原文,进证据文件)。
+# remote_os_release <ssh>: read the target's /etc/os-release (verbatim, into the evidence file).
 remote_os_release() {
     "$SSH" -n "$1" 'cat /etc/os-release' 2>/dev/null
 }
 
-# remote_agent_id <ssh>:agent 的身份来自它自己的配置(install.sh 的 postinstall
-# 写 /etc/daedalus-agent/config.yaml);控制面发起 Register 时用同一个值。
+# remote_agent_id <ssh>: the agent identity comes from its own config (install.sh's
+# postinstall writes /etc/daedalus-agent/config.yaml); the control plane sends
+# the same value when it issues Register.
 #
-# 远端命令整体单引号包住、内部只用双引号,避免嵌套引号被本地 shell 先吃掉一层
-# —— 早先那种 `tr -d ' "'` 写法在远端留下一个未闭合的单引号,ssh 直接以 2 退出,
-# 又撞上 set -e 把整个矩阵静默打断。
+# Wrap the whole remote command in single quotes and use only double quotes
+# inside, so the local shell cannot consume one quoting layer -- the earlier
+# `tr -d ' "'` form left an unclosed single quote on the remote side, ssh exited
+# 2, and set -e silently aborted the whole matrix.
 remote_agent_id() {
     "$SSH" -n "$1" 'sudo sed -n "s/^agent_id:[[:space:]]*//p" /etc/daedalus-agent/config.yaml' 2>/dev/null
 }
 
-# remote_first_addr <ssh>:目标机第一个非回环 IPv4(可拨地址缺省时的取值)。
+# remote_first_addr <ssh>: the target's first non-loopback IPv4 (value when no dial address is given).
 remote_first_addr() {
     "$SSH" -n "$1" "hostname -I 2>/dev/null | awk '{print \$1}'" 2>/dev/null
 }
 
-# resolve_agent_tarball:决定本轮从哪儿取 agent 出货包,返回 0 则
-# AGENT_TARBALL_RESOLVED 是一个可读 tarball 的绝对路径。
+# resolve_agent_tarball: decide where this run fetches the agent shipping
+# tarball; on return 0, AGENT_TARBALL_RESOLVED holds the absolute path of a
+# readable tarball.
 #
-# 两种来源**二选一**,都缺或都给都算配置错误(退出 1):猜一个来源比直接报错更
-# 危险 —— 猜成 release 会拉不出东西,猜成本地包会把开发机上的裸构建当成发布版
-# 装上机器,而那正是本改造要退役的做法。
+# The two sources are **mutually exclusive**; missing both or giving both is a
+# config error (exit 1): guessing a source is more dangerous than failing --
+# guessing release pulls nothing, guessing the local package installs a bare
+# build from the dev box as if it were a release, which is exactly the practice
+# this change retires.
 resolve_agent_tarball() {
     local rel="${DAEDALUS_AGENT_RELEASE:-}" tb="${DAEDALUS_AGENT_TARBALL:-}"
     if [ -n "$rel" ] && [ -n "$tb" ]; then
@@ -67,9 +72,10 @@ resolve_agent_tarball() {
     return 1
 }
 
-# install_agent_on <key> <ssh>:把**已解析好的**出货 tarball 送到目标机,解出它
-# 自带的 scripts/ 后跑 install.sh(install.sh 以自身所在目录为 SCRIPT_DIR 找同级
-# 脚本)。取件来源的解析只在 resolve_agent_tarball 做一次,这里不重复下载。
+# install_agent_on <key> <ssh>: ship the **already resolved** tarball to the
+# target, extract its bundled scripts/ and run install.sh (install.sh uses its
+# own directory as SCRIPT_DIR to find sibling scripts). Source resolution happens
+# only once in resolve_agent_tarball; no re-download here.
 install_agent_on() {
     local key="$1" alias="$2" tarball="${AGENT_TARBALL_RESOLVED:-}"
     if [ -z "$tarball" ] || [ ! -r "$tarball" ]; then
@@ -92,8 +98,9 @@ sudo bash "$inst" "$work/$base"
 EOS
 }
 
-# assert_pkg_installed_on_target <key> <ssh> <distro> <pkg>:在目标机上跑最小
-# 探测,按输出判定,并把**命令原文与原始输出**都打出来(证据文件要原文)。
+# assert_pkg_installed_on_target <key> <ssh> <distro> <pkg>: run the minimal
+# probe on the target, judge by output, and print **the exact command and raw
+# output** (the evidence file needs verbatim text).
 assert_pkg_installed_on_target() {
     local key="$1" alias="$2" distro="$3" pkg="$4"
     local cmd out rc=0

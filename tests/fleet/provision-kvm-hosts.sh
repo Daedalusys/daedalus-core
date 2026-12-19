@@ -1,38 +1,38 @@
 #!/usr/bin/env bash
 #
-# provision-kvm-hosts.sh — 在 KVM 宿主上幂等拉起六台异构被控机(vmu/vmd/vmc/vma/vmr/vmr10),
-# 并把**共享 PKI** 与 agent 配置预置进各 guest。
-# 六台 = 三台异构(Ubuntu/Debian/CentOS)+ 一台 AlmaLinux 9(vma)+ 一台 RHEL 9(vmr)
-#        + 一台 RHEL 10(vmr10);
-# vma 是 RHEL 9 行的**临时验证宿主**(内存按 RHEL 9 验收门槛 ≥2 GB 单列),
-# vmr 是真正的 RHEL 9 宿主、vmr10 是真正的 RHEL 10 宿主(镜像需人工预置,见 GUEST_IMAGE_URL)。
+# provision-kvm-hosts.sh -- idempotently bring up six heterogeneous managed hosts on a KVM host
+# (vmu/vmd/vmc/vma/vmr/vmr10) and pre-seed **shared PKI** and agent config into each guest.
+# Six hosts = three heterogeneous (Ubuntu/Debian/CentOS) + one AlmaLinux 9 (vma) + one RHEL 9 (vmr)
+#        + one RHEL 10 (vmr10).
+# vma is a **temporary verification host** for the RHEL 9 row (memory sized to its >=2 GB acceptance bar);
+# vmr is the real RHEL 9 host and vmr10 the real RHEL 10 host (images pre-provisioned by hand, see GUEST_IMAGE_URL).
 #
-# 三条不能破的不变量(改脚本前先读):
-#   - 六台 guest 共用**同一张 CA**:agent 首启会在 ca_path/ca_key_path 自举一张自己的
-#     CA,而控制面对一个 Plan 里的所有节点只持有一份客户端证书 —— 各持一套 CA 时
-#     plan submit 谁都握不上手。故必须在 agent install 之前把同一张 CA 与各自签发
-#     的 server 证书铺进 /etc/daedalus-agent/tls/(agent 只在 CertPath 缺失时才自举,
-#     铺好即不自举)。
-#   - server 证书 SAN 必须含 DNS:localhost:控制面在宿主上拨 127.0.0.1:<agentport>,
-#     TLS 校验取 host 段当 ServerName。
-#   - vmc 故意不装 rsync / btrfs:它要报 SNAPSHOT_CAPABILITY_NONE,充当"无回滚点"腿。
-#     (只针对 vmc;vma/vmr 装 rsync,btrfs/snapper 留给后续单独的靶机。)
+# Three invariants that must not break (read before editing this script):
+#   - all six guests share **one CA**: an agent bootstraps its own CA under ca_path/ca_key_path on
+#     first start, while the control plane holds a single client certificate for every node in a
+#     Plan -- with one CA per host no plan submit completes the handshake. Lay the same CA plus each
+#     host's issued server cert into /etc/daedalus-agent/tls/ before the agent install (the agent
+#     self-bootstraps only while CertPath is missing, so laying it down stops the bootstrap).
+#   - the server cert SAN must contain DNS:localhost: the control plane dials 127.0.0.1:<agentport>
+#     from the host, and TLS verification takes the host part as the ServerName.
+#   - vmc deliberately gets no rsync / btrfs: it must report SNAPSHOT_CAPABILITY_NONE and serve as
+#     the "no rollback point" leg (vmc only; vma/vmr get rsync, btrfs/snapper stay for later hosts).
 #
-# 用法:
-#   tests/fleet/provision-kvm-hosts.sh --up                    (默认)幂等拉起六台 guest
-#   tests/fleet/provision-kvm-hosts.sh --status                打印各 guest 状态
+# Usage:
+#   tests/fleet/provision-kvm-hosts.sh --up                    (default) idempotently bring up six guests
+#   tests/fleet/provision-kvm-hosts.sh --status                print each guest's state
 #   tests/fleet/provision-kvm-hosts.sh --destroy [--purge-images]
-#   tests/fleet/provision-kvm-hosts.sh --selftest              本机干跑(不 ssh/不碰 KVM/不联网)
+#   tests/fleet/provision-kvm-hosts.sh --selftest              local dry run (no ssh / no KVM / no network)
 #
-# 环境变量:
-#   DAEDALUS_KVM_HOST  KVM 宿主 ssh 别名(默认 Masterwet_Server)
-#   DAEDALUS_KVM_DIR   宿主 $HOME 下的工作目录名(默认 daedalus-fleet-kvm)
+# Environment variables:
+#   DAEDALUS_KVM_HOST  ssh alias of the KVM host (default Masterwet_Server)
+#   DAEDALUS_KVM_DIR   working directory name under the host's $HOME (default daedalus-fleet-kvm)
 #
-# 退出码:0 全部成功;非 0 表示某一步失败(逐条打印,见 ERR 线索)。
+# Exit codes: 0 all succeeded; non-zero means some step failed (printed per line, see the ERR clue).
 
 set -euo pipefail
 
-# 真机驱动最怕"静默中断":set -e 下任何意外失败都会让整轮以半截日志收场。
+# A real-machine driver fears "silent abort": under set -e any unexpected failure ends the run with a partial log.
 trap 'echo "provision-kvm-hosts: 意外失败(exit=$?),用 bash -x 重跑定位" >&2' ERR
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -45,26 +45,26 @@ SSH="${DAEDALUS_SSH:-ssh}"
 pass=0
 fail=0
 
-# ================================================================= 共享库 ====
+# ================================================================ shared lib ====
 #
-# 下面这段代码**本地与远端共用同一份**(远端程序由本地拼装上传),因此
-# --selftest 断言的就是真跑时跑的那份逻辑,不存在两套实现漂移。
+# The code below is **one shared copy for local and remote** (the remote program is assembled
+# and uploaded locally), so --selftest asserts the logic that runs for real; no two implementations.
 
 SHARED_LIB=$(cat <<'SHARED_EOF'
-# --- 输出助手(远端程序也用,所以必须住共享库) ----------------------------
+# --- output helpers (the remote program uses them too, so they must live in the shared lib) ------------
 #
-# pass/fail 由本地脚本初始化;远端程序不统计,只打印。
+# pass/fail are initialised by the local script; the remote program does not count, it only prints.
 pass=${pass:-0}
 fail=${fail:-0}
 ok()   { echo "  ok   - $*"; pass=$((pass + 1)); }
 bad()  { echo "  FAIL - $*" >&2; fail=$((fail + 1)); }
 step() { echo; echo "== $*"; }
 
-# --- 六台 guest 的事实表 ---------------------------------------------------
-# 三台异构(Ubuntu / Debian / CentOS)+ 一台 AlmaLinux 9(vma)+ 一台 RHEL 9(vmr)
-# + 一台 RHEL 10(vmr10)。
-# vma 是 RHEL 9 行的临时验证宿主;vmr / vmr10 才是真 RHEL 9 / 10(镜像需人工预置,
-# 见 GUEST_IMAGE_URL)。
+# --- the six guests' fact table ------------------------------------------------------------
+# Three heterogeneous (Ubuntu / Debian / CentOS) + one AlmaLinux 9 (vma) + one RHEL 9 (vmr)
+# + one RHEL 10 (vmr10).
+# vma is the temporary verification host for the RHEL 9 row; vmr / vmr10 are the real RHEL 9 / 10
+# (images must be pre-provisioned by hand, see GUEST_IMAGE_URL).
 
 GUEST_NAMES=(vmu vmd vmc vma vmr vmr10)
 GUEST_FAMILY=(ubuntu debian centos almalinux rhel rhel)
@@ -73,11 +73,11 @@ GUEST_IMAGE=(
   noble-server-cloudimg-amd64.img
   debian-12-genericcloud-amd64.qcow2
   CentOS-Stream-GenericCloud-9-latest.x86_64.qcow2
-  # Alma 目录没有 -latest 别名(已实测),只能钉日期版本号;抬版本时改这里。
+  # The Alma directory has no -latest alias (measured), so pin a dated version; bump it here.
   AlmaLinux-9-GenericCloud-9.8-20261112.x86_64.qcow2
-  # RHEL 9.9 KVM Guest Image:Red Hat 开发者订阅下载,需人工放进 images/。
+  # RHEL 9.9 KVM Guest Image: Red Hat developer subscription download, must be placed into images/ by hand.
   rhel-9.9-x86_64-kvm.qcow2
-  # RHEL 10.3 KVM Guest Image:同上,人工预置;矩阵里 rhel 10 一行长期无宿主证据。
+  # RHEL 10.3 KVM Guest Image: same, pre-provisioned by hand; the rhel 10 row has long lacked host evidence.
   rhel-10.3-x86_64-kvm.qcow2
 )
 GUEST_IMAGE_URL=(
@@ -85,28 +85,28 @@ GUEST_IMAGE_URL=(
   https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2
   https://cloud.centos.org/centos/9-stream/x86_64/images/CentOS-Stream-GenericCloud-9-latest.x86_64.qcow2
   https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-9.8-20261112.x86_64.qcow2
-  # 哨兵:Red Hat 的下载链带 _auth_ 签名且会过期,不能入库;此处不写 URL,
-  # 由 fleet_remote_images 特判为"不下载",缺镜像即失败并提示人工预置。
+  # Sentinel: Red Hat's download links carry expiring _auth_ signatures and cannot be committed; no URL
+  # here, fleet_remote_images special-cases it as "do not download", and a missing image fails loudly.
   PREINSTALLED
   PREINSTALLED
 )
 GUEST_SSH_PORT=(9501 9502 9503 9504 9505 9506)
 GUEST_AGENT_PORT=(9471 9472 9473 9474 9475 9476)
 
-GUEST_USER="daedalus"          # guest 内建账号(cloud-init 创建)
-# 宿主内存有限且已有负载:前三台各 1G 足够跑 apt/dnf 与一个静态 agent;
-# vma / vmr / vmr10 是 RHEL 行,验收门槛要求 ≥2 GB,故各 2048。
+GUEST_USER="daedalus"          # built-in guest account (created by cloud-init)
+# Host memory is limited and already loaded: 1G each for the first three is enough for apt/dnf and one
+# static agent; vma / vmr / vmr10 are the RHEL rows whose acceptance bar requires >=2 GB, so 2048 each.
 GUEST_MEM_MB=(1024 1024 1024 2048 2048 2048)
 GUEST_CPUS=2
 GUEST_DISK_SIZE=12G
-GUEST_AGENT_LISTEN=9443        # guest 内 agent 监听端口
+GUEST_AGENT_LISTEN=9443        # agent listen port inside the guest
 
 FLEET_SSH_BEGIN="# BEGIN daedalus-fleet-kvm (managed by tests/fleet/provision-kvm-hosts.sh)"
 FLEET_SSH_END="# END daedalus-fleet-kvm"
 
-# fleet_guest_rhel_major <下标>:从镜像文件名取 RHEL 主版本(9 / 10)。
-# 未订阅时的装包源要按代际指向同族 AlmaLinux —— 把 RHEL 10 指到 Alma 9 的源
-# 会装出错版本依赖,所以取不到就报错,绝不猜。
+# fleet_guest_rhel_major <index>: RHEL major version (9 / 10) from the image file name.
+# The package source for an unsubscribed host must point at the same-generation AlmaLinux -- pointing
+# RHEL 10 at an Alma 9 source installs wrong-version dependencies, so a failure errors out and never guesses.
 fleet_guest_rhel_major() {
     local i="$1" img major
     img="${GUEST_IMAGE[i]}"
@@ -120,12 +120,12 @@ fleet_guest_rhel_major() {
     printf '%s' "$major"
 }
 
-# fleet_layout_validate:端口/命名/镜像的静态自检。任一冲突即返回 1。
+# fleet_layout_validate: static self-check of ports / names / images. Any conflict returns 1.
 fleet_layout_validate() {
     local rc=0 i j n col cnt
     n=${#GUEST_NAMES[@]}
     [ "$n" -gt 0 ] || { echo "guest 事实表为空" >&2; rc=1; }
-    # 各事实列长度必须与 GUEST_NAMES 一致:少一列会让下标错位(端口串台/镜像错配)。
+    # Every fact column length must equal GUEST_NAMES: a short column shifts indices (ports cross-wired, images mismatched).
     for col in GUEST_FAMILY GUEST_AGENT_ID GUEST_IMAGE GUEST_IMAGE_URL \
                GUEST_SSH_PORT GUEST_AGENT_PORT GUEST_MEM_MB; do
         eval "cnt=\${#$col[@]}"
@@ -137,7 +137,7 @@ fleet_layout_validate() {
         [ -n "${GUEST_AGENT_ID[i]}" ]  || { echo "${GUEST_NAMES[i]} 缺 agent_id" >&2; rc=1; }
         [ -n "${GUEST_IMAGE[i]}" ]     || { echo "${GUEST_NAMES[i]} 缺基础镜像名" >&2; rc=1; }
         [ -n "${GUEST_IMAGE_URL[i]}" ] || { echo "${GUEST_NAMES[i]} 缺基础镜像 URL" >&2; rc=1; }
-        # 内存必须逐台给(数组),且是正数
+        # memory must be given per host (array) and be positive
         case "${GUEST_MEM_MB[i]}" in
             ''|*[!0-9]*) echo "${GUEST_NAMES[i]} 内存非数字:${GUEST_MEM_MB[i]}" >&2; rc=1 ;;
             *) [ "${GUEST_MEM_MB[i]}" -gt 0 ] || {
@@ -150,11 +150,11 @@ fleet_layout_validate() {
                         echo "${GUEST_NAMES[i]} 端口越界:$p" >&2; rc=1; } ;;
             esac
         done
-        # 同一台机器的 ssh 转发口与 agent 转发口不能相同
+        # a host's ssh forward port and agent forward port must differ
         [ "${GUEST_SSH_PORT[i]}" != "${GUEST_AGENT_PORT[i]}" ] || {
             echo "${GUEST_NAMES[i]} 的 ssh 与 agent 端口相同:${GUEST_SSH_PORT[i]}" >&2; rc=1; }
     done
-    # 名字 / agent_id / 端口两两不重复
+    # names / agent_id / ports pairwise distinct
     for ((i = 0; i < n; i++)); do
         for ((j = i + 1; j < n; j++)); do
             [ "${GUEST_NAMES[i]}" != "${GUEST_NAMES[j]}" ] || { echo "名字重复:${GUEST_NAMES[i]}" >&2; rc=1; }
@@ -168,7 +168,7 @@ fleet_layout_validate() {
     return $rc
 }
 
-# fleet_render_user_data <下标> <ssh 公钥>:cloud-init user-data。
+# fleet_render_user_data <index> <ssh public key>: cloud-init user-data.
 fleet_render_user_data() {
     local i="$1" pubkey="$2" name groups pkgs
     name="${GUEST_NAMES[i]}"
@@ -177,13 +177,13 @@ fleet_render_user_data() {
             groups="wheel"
             case "${GUEST_FAMILY[i]}" in
                 centos|almalinux)
-                    # CentOS / AlmaLinux 精简云镜像不一定带 sudo;而我们铺文件/装包全靠 sudo,
-                    # 所以让 cloud-init 在开机阶段把 sudo 装上(先有 sudo,后有文件)。
+                    # Minimal CentOS / AlmaLinux cloud images may not ship sudo, and all our file
+                    # placement and package installs rely on sudo, so let cloud-init install sudo at boot.
                     pkgs="packages: [sudo]"
                     ;;
                 rhel)
-                    # RHEL 云镜像自带 sudo;且未订阅时 dnf 装包必失败,
-                    # 所以只给 wheel 组、不写 packages(免得开机卡在装 sudo)。
+                    # RHEL cloud images ship sudo, and dnf installs fail without a subscription,
+                    # so only add the wheel group and write no packages (avoids booting stuck on installing sudo).
                     pkgs=""
                     ;;
             esac
@@ -220,7 +220,7 @@ runcmd:
 EOF
 }
 
-# fleet_render_meta_data <下标>:cloud-init meta-data。
+# fleet_render_meta_data <index>: cloud-init meta-data.
 fleet_render_meta_data() {
     local i="$1" name
     name="${GUEST_NAMES[i]}"
@@ -230,30 +230,30 @@ local-hostname: $name
 EOF
 }
 
-# fleet_render_agent_config <下标>:铺进 guest 的 /etc/daedalus-agent/config.yaml。
+# fleet_render_agent_config <index>: the /etc/daedalus-agent/config.yaml laid into the guest.
 fleet_render_agent_config() {
     local i="$1" aid
     aid="${GUEST_AGENT_ID[i]}"
     cat <<EOF
-# 由 tests/fleet/provision-kvm-hosts.sh 预置;不要手改。
-# 四个 TLS 路径必须都非空,否则 agent 会把 mTLS 降级成"关闭"(见 agent main.go)。
+# Pre-seeded by tests/fleet/provision-kvm-hosts.sh; do not edit by hand.
+# All four TLS paths must be non-empty, otherwise the agent degrades mTLS to "off" (see agent main.go).
 agent_id: $aid
-# 控制面跑在 KVM 宿主上;slirp 用户态网络里宿主的地址是 10.0.2.2。
+# The control plane runs on the KVM host; in slirp user-mode networking the host address is 10.0.2.2.
 control_plane_addr: https://10.0.2.2:7443
 cert_path: /etc/daedalus-agent/tls/agent.pem
 key_path: /etc/daedalus-agent/tls/agent.key
 ca_path: /etc/daedalus-agent/tls/ca.pem
-# 共享 CA 的私钥只留在宿主上,不铺进 guest:预置的 server 证书有效期 10 年,
-# 不会触发 agent 的轮换路径(轮换需要 ca.key)。
+# The shared CA private key stays on the host and is never laid into the guest: the pre-seeded server
+# certs are valid for 10 years and so never trigger the agent's rotation path (rotation needs ca.key).
 ca_key_path: /etc/daedalus-agent/tls/ca.key
 data_dir: /var/lib/daedalus-agent
 audit_dir: /var/log/daedalus-agent
 EOF
 }
 
-# fleet_render_ssh_config_block <宿主 HOME> <私钥绝对路径>:写进宿主 ~/.ssh/config
-# 的标记块。放在文件**最前**:ssh 对每个参数取"最先命中的值",若用户自己的
-# `Host *` 块在前面,我们的 User/IdentityFile 会被吃掉。
+# fleet_render_ssh_config_block <host HOME> <absolute key path>: the marker block written into the host's
+# ~/.ssh/config. Put it **first**: ssh takes the first matching value per parameter, so a user's own
+# `Host *` block ahead of it would swallow our User/IdentityFile.
 fleet_render_ssh_config_block() {
     local home="$1" key="$2" i n
     n=${#GUEST_NAMES[@]}
@@ -274,8 +274,8 @@ EOF
     printf '%s\n' "$FLEET_SSH_END"
 }
 
-# fleet_upsert_ssh_config <目标文件> <标记块文件>:幂等地把标记块写进目标文件
-# (已有则整块替换,内容原样保留)。块内容原样保留在文件**最前**。
+# fleet_upsert_ssh_config <target file> <marker block file>: idempotently write the marker block into
+# the target file (replace the whole block if present, keep the content verbatim). The block stays first.
 fleet_upsert_ssh_config() {
     local target="$1" blockfile="$2" tmp body
     tmp="$(mktemp)"
@@ -302,7 +302,7 @@ fleet_upsert_ssh_config() {
     rm -f "$body"
 }
 
-# fleet_remove_ssh_config_block <目标文件>:去掉标记块(销毁时用)。
+# fleet_remove_ssh_config_block <target file>: remove the marker block (used on destroy).
 fleet_remove_ssh_config_block() {
     local target="$1" tmp body
     [ -f "$target" ] || return 0
@@ -319,10 +319,10 @@ fleet_remove_ssh_config_block() {
     rm -f "$body"
 }
 
-# fleet_remote_pkg_retry <guest> <标签> <远端命令>:包管理器会被云镜像自带的
-# apt-daily / unattended-upgrades / dnf-makecache 抢锁,`cloud-init status --wait`
-# 不等这些定时任务。这里等锁 + 重试,把"刚开机就撞锁"变成正常路径而不是失败。
-# 放在共享层是为了 selftest 能直接验证"失败不会被吞成成功"。
+# fleet_remote_pkg_retry <guest> <label> <remote command>: the package manager gets its lock grabbed by
+# the cloud image's apt-daily / unattended-upgrades / dnf-makecache, and `cloud-init status --wait` does
+# not wait for those timers; waiting and retrying here turns "locked right after boot" into a normal
+# path instead of a failure. It lives in the shared layer so the selftest can verify "failure is not swallowed as success".
 fleet_remote_pkg_retry() {
     local name="$1" label="$2" cmd="$3" attempt=1 max=8 out=""
     while :; do
@@ -341,12 +341,12 @@ fleet_remote_pkg_retry() {
 }
 
 fleet_remote_guest_prep_needed() {
-    # 只在本台 guest "还没 prep 过"或"目标状态被破坏"时返回 0。
+    # Returns 0 only when this guest was "never prepped" or "the target state is broken".
     #
-    # 不能只看现状:Ubuntu 云镜像自带 rsync,只看现状会永远跳过 `apt-get update`,
-    # 而云镜像的包索引是出厂快照,后面 agent-e2e 装包会撞"没有候选版本"。
-    # 标记只在 prep 真正成功后写(见调用点),所以不会把失败吞成"已 prep";
-    # 标记落在 vms/<guest>/ 里,guest 重建时目录一起重建,标记自然消失。
+    # State alone is not enough: Ubuntu cloud images ship rsync, so a state-only check would always
+    # skip `apt-get update`, and the image index is a factory snapshot (later installs hit "no
+    # candidate version"). The marker is written only after prep really succeeded, so a failure is
+    # not swallowed as "prepped"; it lives in vms/<guest>/, rebuilt with the guest, so it disappears.
     local i="$1" name marker
     name="${GUEST_NAMES[i]}"
     marker="${FLEET_WORK:-$HOME/$FLEET_DIR_NAME}/vms/$name/.prepped"
@@ -357,7 +357,7 @@ fleet_remote_guest_prep_needed() {
             return 0
             ;;
         almalinux|rhel)
-            # vma / vmr 要 rsync(= rsync 回滚点);btrfs/snapper 故意留给后续单独的靶机。
+            # vma / vmr need rsync (= rsync rollback point); btrfs/snapper are left for later standalone hosts.
             fleet_remote_ssh "$name" 'command -v rsync >/dev/null 2>&1' && return 1
             return 0
             ;;
@@ -370,10 +370,10 @@ fleet_remote_guest_prep_needed() {
     return 0
 }
 
-# fleet_render_qemu_args <下标> <guest 目录>:qemu 命令行。
-# 编码约定:**一行一个 argv 元素**(不是一行一个"选项+值")—— "-name" 与 "vmu"
-# 必须分两行,否则 qemu 会把 "-name vmu" 当成一个未知选项而拒绝启动。
-# 用户态网络 + hostfwd:宿主 127.0.0.1:<sshport>→guest:22、<agentport>→guest:9443。
+# fleet_render_qemu_args <index> <guest dir>: the qemu command line.
+# Encoding convention: **one argv element per line** (not one "option+value" per line) -- "-name" and
+# "vmu" must be on two lines, otherwise qemu treats "-name vmu" as an unknown option and refuses to
+# start. User-mode network + hostfwd: host 127.0.0.1:<sshport> -> guest:22, <agentport> -> guest:9443.
 fleet_render_qemu_args() {
     local i="$1" d="$2" name sp ap mem
     name="${GUEST_NAMES[i]}"; sp="${GUEST_SSH_PORT[i]}"; ap="${GUEST_AGENT_PORT[i]}"
@@ -409,8 +409,8 @@ $d/qemu.pid
 EOF
 }
 
-# fleet_render_ssh_config_file <宿主 HOME> <私钥绝对路径>:脚本内部用的 ssh_config
-# (与 ~/.ssh/config 里的标记块同源,但与用户自己的配置隔离)。
+# fleet_render_ssh_config_file <host HOME> <absolute key path>: the ssh_config used inside the script
+# (same source as the marker block in ~/.ssh/config, but isolated from the user's own config).
 fleet_render_ssh_config_file() {
     local home="$1" key="$2" i n
     n=${#GUEST_NAMES[@]}
@@ -433,9 +433,9 @@ SHARED_EOF
 
 eval "$SHARED_LIB"
 
-# ================================================================= 远端库 ====
+# ================================================================ remote lib ====
 #
-# 远端程序在 KVM 宿主上跑(所有资源都在那一侧),由本脚本拼装上传。
+# The remote program runs on the KVM host (all resources live there), assembled and uploaded by this script.
 
 REMOTE_LIB=$(cat <<'REMOTE_EOF'
 FLEET_WORK="${HOME}/${FLEET_DIR_NAME}"
@@ -468,8 +468,8 @@ fleet_remote_images() {
             echo "  ok   - $name 基础镜像已有($img,$sz)"
             continue
         fi
-        # 哨兵:PREINSTALLED 表示"仓库里不放 URL"(签约链会过期),此镜像只能人工预置。
-        # 缺文件时直接失败,不要静默跳过 —— 否则 qemu-img create 会拿空 backing 起不来。
+        # Sentinel: PREINSTALLED means "no URL in the repo" (signed links expire); this image can only be
+        # pre-provisioned by hand. A missing file must fail loudly -- else qemu-img create starts on an empty backing.
         if [ "$url" = "PREINSTALLED" ]; then
             echo "  FAIL - $name 基础镜像缺失:$img" >&2
             echo "         rhel 镜像需人工预置到 images/(Red Hat 开发者订阅的 KVM Guest Image)" >&2
@@ -576,7 +576,7 @@ fleet_remote_pid_alive() {
         ''|*[!0-9]*) return 1 ;;
     esac
     kill -0 "$pid" 2>/dev/null || return 1
-    # 防误杀:pid 复用后可能不是 qemu 了
+    # Guard against a wrong kill: after pid reuse it may no longer be qemu
     grep -qa "qemu-system" "/proc/$pid/cmdline" 2>/dev/null || return 1
     return 0
 }
@@ -587,9 +587,9 @@ fleet_remote_wait_ssh() {
         if out="$(fleet_remote_ssh "$name" true 2>&1)"; then
             return 0
         fi
-        # 重建 guest 会换 ssh 主机密钥,而 known_hosts 里留着上一台的旧键。
-        # accept-new 只接受"没见过"的主机,对"换过钥匙"的主机仍然硬拒 ——
-        # 这里把旧键摘掉重试一次,免得销毁重建后被自己的历史卡住。
+        # Rebuilding a guest changes its ssh host key while known_hosts still holds the old one.
+        # accept-new only accepts "never seen" hosts and still hard-refuses a host whose key changed --
+        # drop the old key and retry once, so a destroy+rebuild is not blocked by our own history.
         if printf '%s' "$out" | grep -q "REMOTE HOST IDENTIFICATION HAS CHANGED"; then
             ssh-keygen -q -R "[127.0.0.1]:$port" -f "$FLEET_WORK/known_hosts" >/dev/null 2>&1 || true
             echo "  ..   - $name:known_hosts 里的旧主机密钥已摘除(guest 被重建过)"
@@ -603,7 +603,7 @@ fleet_remote_wait_ssh() {
 }
 
 fleet_remote_put() {
-    # <guest> <本地源文件> <远端目标> <权限>:幂等铺文件(内容相同就跳过)。
+    # <guest> <local source file> <remote target> <mode>: idempotently place a file (skip when identical).
     local name="$1" src="$2" dst="$3" mode="$4" lsum rsum
     lsum="$(sha256sum "$src" | cut -d' ' -f1)"
     rsum="$(fleet_remote_ssh "$name" "sudo sha256sum '$dst' 2>/dev/null" 2>/dev/null | cut -d' ' -f1 || true)"
@@ -614,8 +614,8 @@ fleet_remote_put() {
     if ! fleet_remote_ssh "$name" \
         "sudo mkdir -p \$(dirname '$dst') && sudo tee '$dst' >/dev/null && sudo chmod $mode '$dst'" \
         < "$src"; then
-        # 显式判失败:本函数在条件列表里被调用时 set -e 是关的,漏判就会
-        # 把"没铺上"报成"已铺设"。
+        # Judge failure explicitly: this function is called in a conditional list where set -e is off,
+        # so a missed check would report "not placed" as "placed".
         echo "  FAIL - $name:$dst 铺设失败" >&2
         return 1
     fi
@@ -623,7 +623,7 @@ fleet_remote_put() {
 }
 
 fleet_remote_guest_config() {
-    # 把共享 CA + 各自 server 证书 + config.yaml 铺进 guest(必须在 agent install 之前)。
+    # Lay the shared CA + each host's server cert + config.yaml into the guest (must happen before the agent install).
     local i="$1" name d p
     name="${GUEST_NAMES[i]}"; d="$FLEET_WORK/vms/$name"; p="$FLEET_WORK/pki"
     fleet_render_agent_config "$i" > "$d/config.yaml"
@@ -633,11 +633,11 @@ fleet_remote_guest_config() {
     fleet_remote_put "$name" "$d/config.yaml" /etc/daedalus-agent/config.yaml 600 || return 1
 }
 
-# fleet_remote_pkg_retry 在共享层(见上)。
+# fleet_remote_pkg_retry lives in the shared layer (see above).
 
 fleet_remote_guest_packages() {
-    # 刷包索引;Ubuntu/Debian 装 rsync(= rsync 回滚点),CentOS 保持没有 rsync/btrfs;
-    # AlmaLinux(vma)与 RHEL 9(vmr)也走 dnf,但装 rsync(有回滚点),不套 CentOS 那套。
+    # Refresh the package index; Ubuntu/Debian install rsync (= rsync rollback point), CentOS keeps no
+    # rsync/btrfs; AlmaLinux (vma) and RHEL 9 (vmr) also use dnf but install rsync (has a rollback point), not the CentOS treatment.
     local i="$1" name
     name="${GUEST_NAMES[i]}"
     case "${GUEST_FAMILY[i]}" in
@@ -649,11 +649,11 @@ fleet_remote_guest_packages() {
             ;;
         almalinux)
             fleet_remote_pkg_retry "$name" "dnf makecache" 'sudo LC_ALL=C dnf -y makecache' || return 1
-            # dnf 装 rsync(= rsync 回滚点)。btrfs/snapper 故意不碰:
-            # 它们留给后续单独的靶机(agent#8),vma 只当 RHEL 9 行的临时验证宿主。
+            # dnf installs rsync (= rsync rollback point). btrfs/snapper are deliberately left alone:
+            # they stay for later standalone hosts (agent#8); vma is only a temporary RHEL 9 verification host.
             fleet_remote_pkg_retry "$name" "dnf install rsync" \
                 'sudo LC_ALL=C dnf -y install rsync' || return 1
-            # 断言结果而不是假定命令成功:rsync 必须在位(有回滚点)。
+            # Assert the result instead of assuming the command succeeded: rsync must be in place (has a rollback point).
             local rsync_path
             rsync_path="$(fleet_remote_ssh "$name" 'command -v rsync 2>/dev/null || true' 2>/dev/null || true)"
             if [ -z "$rsync_path" ]; then
@@ -663,12 +663,12 @@ fleet_remote_guest_packages() {
             echo "  ok   - $name:dnf makecache + rsync 已装(有回滚点)"
             ;;
         rhel)
-            # RHEL 9 / 10 有两种可达状态:
-            # ① 已注册订阅(SCA)→ 官方仓库可用,直接 dnf;
-            # ② 未注册 → 官方仓库不可用(dnf 报 no enabled repos),临时把源指向
-            #    与镜像**同代**的 AlmaLinux(同族 ABI 同源);这是测试手段,
-            #    证据里必须注明"官方仓库未验"。
-            # 判定放在 guest 里做:subscription-manager identity 成功即视为已注册。
+            # RHEL 9 / 10 have two reachable states:
+            # 1) subscribed (SCA) -> official repos work, use dnf directly;
+            # 2) unsubscribed -> official repos do not work (dnf reports no enabled repos), so point
+            #    the sources temporarily at the **same generation** AlmaLinux (same-family ABI);
+            #    this is a test means, and the evidence must note "official repos not verified".
+            # The decision is made inside the guest: a successful subscription-manager identity means registered.
             local registered=no
             if fleet_remote_ssh "$name" 'sudo subscription-manager identity >/dev/null 2>&1' >/dev/null 2>&1; then
                 registered=yes
@@ -685,8 +685,8 @@ fleet_remote_guest_packages() {
                     return 1
                 }
                 repo_file="$(cat <<REPO
-# 仅用于测试:RHEL ${major} 未订阅,装包源临时指向 AlmaLinux ${major}(同族 ABI 同源);
-# 证据里必须注明"官方仓库未验"。
+# Test only: RHEL ${major} is unsubscribed, so the package source temporarily points at AlmaLinux ${major} (same-family ABI);
+# the evidence must note "official repos not verified".
 [daedalus-alma${major}-baseos]
 name=AlmaLinux ${major} BaseOS (test only)
 baseurl=https://repo.almalinux.org/almalinux/${major}/BaseOS/\$basearch/os/
@@ -705,7 +705,7 @@ REPO
                 fleet_remote_pkg_retry "$name" "写入 Alma ${major} 测试仓库" \
                     "printf '%s\n' '$repo_file' | sudo tee /etc/yum.repos.d/daedalus-test-alma.repo >/dev/null" \
                     || return 1
-                # --disablerepo='*' 把订阅缺失时的空仓库集合彻底关掉,只留测试源。
+                # --disablerepo='*' shuts off the empty repo set left by the missing subscription, leaving only the test source.
                 fleet_remote_pkg_retry "$name" "dnf makecache(Alma ${major} 测试源)" \
                     "sudo LC_ALL=C dnf -y --disablerepo='*' --enablerepo='daedalus-alma${major}-*' makecache" \
                     || return 1
@@ -713,7 +713,7 @@ REPO
                     "sudo LC_ALL=C dnf -y --disablerepo='*' --enablerepo='daedalus-alma${major}-*' install rsync" \
                     || return 1
             fi
-            # 断言结果而不是假定命令成功:rsync 必须在位(有回滚点)。
+            # Assert the result instead of assuming the command succeeded: rsync must be in place (has a rollback point).
             local rsync_path
             rsync_path="$(fleet_remote_ssh "$name" 'command -v rsync 2>/dev/null || true' 2>/dev/null || true)"
             if [ -z "$rsync_path" ]; then
@@ -728,13 +728,13 @@ REPO
             ;;
         centos)
             fleet_remote_pkg_retry "$name" "dnf makecache" 'sudo LC_ALL=C dnf -y makecache' || return 1
-            # RPM 的 stdout 很吵(「No packages marked for removal.」之类),这里整段静音;
-            # 失败与否由上面的 makecache 与最后的 rpm -q 复核决定。
+            # RPM's stdout is noisy ("No packages marked for removal." and the like), so mute it here;
+            # success is decided by the makecache above and the final rpm -q re-check.
             fleet_remote_ssh "$name" \
                 'for p in rsync btrfs-progs; do if rpm -q "$p" >/dev/null 2>&1; then sudo LC_ALL=C dnf -y remove "$p" >/dev/null 2>&1; fi; done; true' \
                 >/dev/null 2>&1 || true
-            # 断言结果而不是假定命令成功:CentOS 要的就是"没有 rsync / btrfs"
-            # (agent 才会探到 SNAPSHOT_CAPABILITY_NONE)。
+            # Assert the result instead of assuming the command succeeded: CentOS wants exactly
+            # "no rsync / btrfs" (so the agent finds SNAPSHOT_CAPABILITY_NONE).
             local still
             still="$(fleet_remote_ssh "$name" \
                 'for p in rsync btrfs-progs; do rpm -q "$p" >/dev/null 2>&1 && echo "$p"; done; true' 2>/dev/null || true)"
@@ -778,8 +778,8 @@ fleet_remote_guest_up() {
         echo "  ok   - $name:NoCloud seed 已造:$d/seed.iso"
         local -a qargs=()
         while IFS= read -r line; do qargs+=("$line"); done < <(fleet_render_qemu_args "$i" "$d")
-        # 渲染约定是一行一个 argv 元素;一旦有人把"选项+值"写在一行,
-        # qemu 会报 "invalid option",所以起之前先在本地把这类错误挡住。
+        # The rendering convention is one argv element per line; if someone puts "option+value" on one
+        # line qemu reports "invalid option", so block that class of error locally before starting.
         local bad_arg
         bad_arg="$(printf '%s\n' "${qargs[@]}" | grep -n '[[:space:]]' | head -1 || true)"
         if [ -n "$bad_arg" ]; then
@@ -800,19 +800,19 @@ fleet_remote_guest_up() {
     fi
     echo "  ok   - $name:ssh 已通"
 
-    # cloud-init 跑完再动包管理器(否则撞 apt/dnf 锁)。
+    # Only touch the package manager after cloud-init finishes (otherwise it hits the apt/dnf lock).
     fleet_remote_ssh "$name" 'sudo cloud-init status --wait >/dev/null 2>&1 || true' >/dev/null 2>&1 || true
 
-    # 配置每次都对账(sha256 相同即跳过,便宜且能收敛);prep(刷包索引 + 装/卸
-    # rsync/btrfs)只在"本台还没 prep 过"或"目标状态被破坏"时做(慢)。
+    # Configuration is reconciled every time (identical sha256 skips); prep (refresh package index +
+    # install/remove rsync/btrfs) only runs when "never prepped" or "target state broken" (slow).
     #
-    # 注意:本函数是在 `fleet_remote_guest_up "$i" || return 1` 这种条件列表里被
-    # 调用的,POSIX 会把 set -e 在整个函数体内关掉 —— 所以这里每个可能失败的命令
-    # 都必须显式 `|| return 1`,否则失败会被吞掉、`.prepped` 还会被误写。
+    # Note: this function is called in a conditional list such as `fleet_remote_guest_up "$i" || return 1`,
+    # where POSIX turns set -e off for the whole function body -- so every command that can fail must
+    # carry an explicit `|| return 1`, or the failure is swallowed and `.prepped` gets written wrongly.
     fleet_remote_guest_config "$i" || return 1
     if fleet_remote_guest_prep_needed "$i"; then
         fleet_remote_guest_packages "$i" || return 1
-        # 标记只在 prep 真的成功后写 —— 失败时下一轮还会重试,不会被"已 prep"掩盖。
+        # The marker is written only after prep really succeeded -- a failure retries on the next round instead of being masked by "already prepped".
         : > "$d/.prepped" || return 1
         echo "  ok   - $name:prep 完成(标记 $d/.prepped)"
     else
@@ -820,9 +820,9 @@ fleet_remote_guest_up() {
     fi
 }
 
-# fleet_remote_verify:收敛校验 —— 全部读 guest 里的事实,不看脚本自报。
-# agent_id 必须逐台不同、rsync 有无必须符合"给回滚点/不给回滚点"的分工、
-# TLS 材料必须齐(agent 首启才不会自举 CA 把预置材料顶掉)。
+# fleet_remote_verify: convergence check -- read the facts inside the guests, never the script's own claims.
+# agent_id must differ per host, rsync presence must match the "gives a rollback point / gives none" split,
+# TLS material must be complete (so the agent's first start does not bootstrap a CA over the pre-seeded one).
 fleet_remote_verify() {
     local i name not_ok=0 aid rs tls
     step "收敛校验(读 guest 内的事实)"
@@ -909,7 +909,7 @@ fleet_remote_up() {
 }
 
 fleet_remote_status() {
-    # 局部变量别叫 bad —— 共享库里 bad() 是个函数,同名局部变量会把它遮掉。
+    # Do not name a local variable bad -- bad() is a function in the shared lib and a same-named local would shadow it.
     local i name d pid alive sp ap ssh_state fwd_state listener not_ok=0
     step "宿主:$HOSTNAME($(id -un))"
     step "六台被控机(三台异构 + AlmaLinux 9 + RHEL 9 + RHEL 10)"
@@ -923,8 +923,8 @@ fleet_remote_status() {
         ssh_state="down"
         if fleet_remote_ssh "$name" true >/dev/null 2>&1; then ssh_state="ok"; fi
         [ "$ssh_state" = "ok" ] || not_ok=1
-        # 只探测 qemu 的 hostfwd 监听:slirp 会先接受 TCP 连接,所以 open ≠ guest 内
-        # 一定有进程在听;guest 侧监听状态另由下面 ss 一段确认。
+        # Only qemu's hostfwd listener is probed: slirp accepts the TCP connection first, so open != a
+        # process listening inside the guest; the guest-side listener is confirmed by the ss check below.
         fwd_state="closed"
         if (exec 3<>"/dev/tcp/127.0.0.1/$ap") 2>/dev/null; then fwd_state="open"; fi
         listener="n/a"
@@ -958,8 +958,8 @@ fleet_remote_status() {
 fleet_remote_destroy() {
     local purge="${1:-0}" i name d pid
     step "停机与清理"
-    # 已注册 Red Hat 订阅的 RHEL guest:销毁会连 overlay 一起删,席位仍被占着。
-    # 这里只在销毁前提醒,不替人做 unregister(那是账号级动作,得人来定)。
+    # RHEL guest with a registered Red Hat subscription: destroying it deletes the overlay too and the
+    # entitlement slot stays taken. Warn before destroy only; do not unregister for the user (account-level).
     for i in "${!GUEST_NAMES[@]}"; do
         [ "${GUEST_FAMILY[i]}" = rhel ] || continue
         name="${GUEST_NAMES[i]}"
@@ -1014,7 +1014,7 @@ fleet_remote_main "$@"
 REMOTE_EOF
 )
 
-# ================================================================== 本地层 ====
+# ================================================================= local layer ====
 
 build_remote_program() {
     {
@@ -1050,12 +1050,12 @@ run_remote() {
         "bash $(remote_program_path) $mode $*"
 }
 
-# 把远端程序摊到临时目录再执行,用于在本地干跑远端逻辑(自检用)。
+# Dump the remote program into a temp dir and run it, to dry-run the remote logic locally (selftest).
 dump_remote_program() {
     build_remote_program
 }
 
-# ====================================================== selftest(干跑断言) ===
+# ===================================================== selftest (dry-run assertions) ===
 
 fleet_parse_args() {
     MODE=""
@@ -1149,7 +1149,7 @@ run_selftest() {
     else
         bad "端口自检没过"
     fi
-    # 内存列长度与名字列不一致时必须被拒(否则下标错位,静默用错内存)。
+    # A memory column length differing from the name column must be rejected (else indices shift and the wrong memory is used silently).
     if ( GUEST_MEM_MB=("${GUEST_MEM_MB[@]}" 2048); fleet_layout_validate ) >/dev/null 2>&1; then
         bad "内存列多出一项居然没被拒 —— 各列长度校验形同虚设"
     else
@@ -1216,7 +1216,7 @@ run_selftest() {
     else
         bad "内存分配被改动(期望 1024/1024/1024/2048/2048/2048)"
     fi
-    # 装包源按代际定:RHEL 10 未订阅时必须指向 Alma 10 的源,不能沿用 Alma 9。
+    # The package source follows the generation: unsubscribed RHEL 10 must point at the Alma 10 source, never the Alma 9 one.
     if [ "$(fleet_guest_rhel_major 4)" = "9" ] && [ "$(fleet_guest_rhel_major 5)" = "10" ]; then
         ok "RHEL 主版本从镜像名取对(vmr→9,vmr10→10)"
     else
@@ -1232,12 +1232,12 @@ run_selftest() {
     done
 
     step "镜像层:PREINSTALLED 哨兵不下载、缺文件即失败"
-    # fleet_remote_images 只住在远端库里(本地只 eval 共享库),这里按**同一份文本**
-    # 取出被测函数来跑 —— 与上传到宿主的那份逐字一致,不会出现两套实现漂移。
+    # fleet_remote_images lives only in the remote library (locally only the shared library is eval'd),
+    # so extract the function under test from the **same text** -- byte-identical to the uploaded copy, no drift.
     eval "$(printf '%s\n' "$REMOTE_LIB" | sed -n '/^fleet_remote_images()/,/^}$/p')"
     local imgwork="$tmp/imgwork"
     mkdir -p "$imgwork/images"
-    # 除最后一台外全部伪装成"镜像已就位"(-s 通过 + qemu-img info 打桩),把断言集中到 vmr10 那一项。
+    # Fake "image already in place" for all but the last host (-s passes + qemu-img info stubbed), concentrating the assertion on vmr10.
     for j in 0 1 2 3 4; do printf 'x' > "$imgwork/images/${GUEST_IMAGE[j]}"; done
     saved_fleet_work="${FLEET_WORK:-}"
     saved_qemu_img_fn="$(declare -f qemu-img || true)"
@@ -1367,7 +1367,7 @@ run_selftest() {
         *"-daemonize"*) ok "qemu 以 daemon 方式起(有 pidfile)" ;;
         *) bad "qemu 没以 daemon 方式起" ;;
     esac
-    # 回归钉子:"-name vmu" 曾整行当一个 argv,qemu 直接 `invalid option` 拒启。
+    # Regression pin: "-name vmu" once went as one argv and qemu refused to start with `invalid option`.
     if printf '%s\n' "$out" | grep -q '[[:space:]]'; then
         bad "qemu 参数里有空格 —— 一行必须只放一个 argv 元素"
     else
@@ -1383,7 +1383,7 @@ run_selftest() {
     else
         bad "qemu 选项数异常(实际 $(printf '%s\n' "$out" | grep -c '^-'))"
     fi
-    # vma(RHEL 9 行临时验证宿主):内存与端口必须逐台渲染对。
+    # vma (temporary RHEL 9 row verification host): memory and ports must render per host.
     out="$(fleet_render_qemu_args 3 "/tmp/vma")"
     case "$out" in
         *"hostfwd=tcp:127.0.0.1:9504-:22"*) ok "vma 的 ssh 端口转发已渲染(9504)" ;;
@@ -1398,7 +1398,7 @@ run_selftest() {
     else
         bad "vma 的 -m 不是 2048(实际 $(printf '%s\n' "$out" | grep -A1 -x -- '-m' | tail -1))"
     fi
-    # vmr(RHEL 9):内存 2048 与两个转发口必须逐台渲染对。
+    # vmr (RHEL 9): memory 2048 and both forward ports must render per host.
     out="$(fleet_render_qemu_args 4 "/tmp/vmr")"
     case "$out" in
         *"hostfwd=tcp:127.0.0.1:9505-:22"*) ok "vmr 的 ssh 端口转发已渲染(9505)" ;;
@@ -1413,7 +1413,7 @@ run_selftest() {
     else
         bad "vmr 的 -m 不是 2048(实际 $(printf '%s\n' "$out" | grep -A1 -x -- '-m' | tail -1))"
     fi
-    # vmr10(RHEL 10):内存 2048 与两个转发口必须逐台渲染对。
+    # vmr10 (RHEL 10): memory 2048 and both forward ports must render per host.
     out="$(fleet_render_qemu_args 5 "/tmp/vmr10")"
     case "$out" in
         *"hostfwd=tcp:127.0.0.1:9506-:22"*) ok "vmr10 的 ssh 端口转发已渲染(9506)" ;;
@@ -1428,7 +1428,7 @@ run_selftest() {
     else
         bad "vmr10 的 -m 不是 2048(实际 $(printf '%s\n' "$out" | grep -A1 -x -- '-m' | tail -1))"
     fi
-    # 前三台的内存不许被顺带改掉;vma/vmr/vmr10 各 2048。
+    # The first three hosts' memory must not be changed along the way; vma/vmr/vmr10 each 2048.
     if [ "$(fleet_render_qemu_args 0 "/tmp/vmu" | grep -A1 -x -- '-m' | tail -1)" = "1024" ] &&
         [ "$(fleet_render_qemu_args 1 "/tmp/vmd" | grep -A1 -x -- '-m' | tail -1)" = "1024" ] &&
         [ "$(fleet_render_qemu_args 2 "/tmp/vmc" | grep -A1 -x -- '-m' | tail -1)" = "1024" ] &&
@@ -1441,18 +1441,18 @@ run_selftest() {
     fi
 
     step "包管理器撞锁的重试语义(失败不能被吞成成功)"
-    # 先确认被测函数真的在(否则"命令找不到"会被当成"判定为假",测试假通过)。
+    # First confirm the function under test really exists (otherwise "command not found" is taken as "judged false" and the test passes falsely).
     if command -v fleet_remote_pkg_retry >/dev/null 2>&1 \
         && command -v fleet_remote_guest_prep_needed >/dev/null 2>&1; then
         ok "被测函数(重试 / prep 门槛)确实已定义"
     else
         bad "被测函数缺失 —— 下面的断言会假通过"
     fi
-    # 桩:前两次 ssh 失败(模拟 apt-daily 抢锁),第三次成功。
+    # Stub: the first two ssh calls fail (simulating apt-daily grabbing the lock), the third succeeds.
     saved_ssh_fn="$(declare -f fleet_remote_ssh || true)"
     saved_sleep_fn="$(declare -f sleep || true)"
-    # 计数器必须落在文件里:fleet_remote_pkg_retry 用命令替换跑 ssh,那是个子
-    # shell,普通变量加不回来。
+    # The counter must live in a file: fleet_remote_pkg_retry runs ssh in a command substitution, which
+    # is a subshell, so an ordinary variable cannot be incremented back.
     pkg_count_file="$tmp/pkg_calls"
     : > "$pkg_count_file"
     fleet_remote_ssh() {
@@ -1481,13 +1481,13 @@ run_selftest() {
         ok "始终失败时最终判失败(不会被静默放过;重试 $(wc -l < "$pkg_count_file") 次)"
     fi
 
-    # prep 门槛:标记(本台是否 prep 过)+ 现状(目标状态是否被破坏)。
+    # Prep gate: the marker (was this host prepped) plus the current state (is the target state broken).
     saved_fleet_work="${FLEET_WORK:-}"
     FLEET_WORK="$tmp/fleet"
     mkdir -p "$FLEET_WORK/vms/vmu" "$FLEET_WORK/vms/vmc"
 
-    # 全新 guest(Ubuntu 云镜像自带 rsync)也必须做一次 prep:否则 apt 索引
-    # 是出厂快照,后面装包会撞"没有候选版本"。这是真机上踩到的缺口。
+    # A brand-new guest (Ubuntu cloud images ship rsync) must still be prepped once: otherwise the apt
+    # index stays a factory snapshot and later installs hit "no candidate version". Hit on a real host.
     fleet_remote_ssh() { return 0; }
     if fleet_remote_guest_prep_needed 0; then
         ok "全新 guest 即使自带 rsync 也要 prep 一次(刷新旧索引)"
@@ -1567,7 +1567,7 @@ run_selftest() {
             > "$stubdir/$t"
         chmod +x "$stubdir/$t"
     done
-    # 用 DAEDALUS_SELFTEST_PROBE 打断递归:内层只跑断言,不再套一层桩测试。
+    # Break the recursion with DAEDALUS_SELFTEST_PROBE: the inner run only asserts and does not nest another stub test.
     if [ "${DAEDALUS_SELFTEST_PROBE:-0}" = "1" ]; then
         ok "内层探测运行(跳过硬跑边界自检,避免递归)"
     elif PATH="$stubdir:$PATH" DAEDALUS_SELFTEST_PROBE=1 \
@@ -1584,7 +1584,7 @@ run_selftest() {
     rm -rf "$tmp" "$block"
 }
 
-# ================================================================== 入口 ====
+# =================================================================== entry ====
 
 MODE=""
 PURGE=0
