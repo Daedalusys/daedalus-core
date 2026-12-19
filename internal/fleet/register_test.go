@@ -1,7 +1,8 @@
 package fleet
 
-// 本文件用 bufconn 起一个内存 agent 桩,验证 RegisterNode 的装配与 support_level
-// 判定(分级诚实度:操作者未给发行版 → experimental,绝不打 supported)。
+// This file starts an in-memory agent stub on bufconn to verify RegisterNode's
+// assembly and support_level decision (grading honesty: operator gave no distro →
+// experimental, never supported).
 
 import (
 	"context"
@@ -17,7 +18,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// registerStub 是只实现 Register 的 agent 桩。
+// registerStub is an agent stub implementing only Register.
 type registerStub struct {
 	agentv1.UnimplementedAgentServiceServer
 	nodeID   string
@@ -31,9 +32,10 @@ func (s registerStub) Register(_ context.Context, req *agentv1.RegisterRequest) 
 	return &agentv1.RegisterResponse{NodeId: s.nodeID, SnapshotCapability: s.snapshot}, nil
 }
 
-// TestRegisterNode_AssemblesNodeAndSupportLevel 证明 RegisterNode 把控制面权威
-// 字段(node_id / snapshot capability)与操作者给出的 OS 事实组装成一行节点,
-// 并按 support_level 矩阵定级;未给发行版时记 experimental。
+// TestRegisterNode_AssemblesNodeAndSupportLevel proves RegisterNode assembles
+// control-plane-authoritative fields (node_id / snapshot capability) with
+// operator-supplied OS facts into one node row and grades by the support_level
+// matrix; missing distro records experimental.
 func TestRegisterNode_AssemblesNodeAndSupportLevel(t *testing.T) {
 	cases := []struct {
 		name         string
@@ -98,7 +100,7 @@ func TestRegisterNode_AssemblesNodeAndSupportLevel(t *testing.T) {
 	}
 }
 
-// TestRegisterNode_RejectsBadKind 证明节点形态非法时不下发任何 RPC。
+// TestRegisterNode_RejectsBadKind proves an invalid node kind sends no RPC at all.
 func TestRegisterNode_RejectsBadKind(t *testing.T) {
 	if _, err := RegisterNode(context.Background(), DialConfig{}, RegisterOptions{
 		AgentID: "a1",
@@ -113,14 +115,15 @@ func TestRegisterNode_RejectsBadKind(t *testing.T) {
 	}
 }
 
-// TestRegisterNode_NormalizesUnspecifiedSnapshotCapability 钉住 proto 的显式约定:
-// Register 响应没带 snapshot 能力(UNSPECIFIED)时按 NONE 落库——留成 UNSPECIFIED
-// 会让调度器的 RF1 前置拒绝失效("没探测到"被当成"有回滚点")。
+// TestRegisterNode_NormalizesUnspecifiedSnapshotCapability pins the explicit
+// proto rule: an absent snapshot capability in RegisterResponse (UNSPECIFIED) is
+// stored as NONE — leaving UNSPECIFIED would break the scheduler's RF1
+// pre-dispatch refusal ("not probed" treated as "has a rollback point").
 func TestRegisterNode_NormalizesUnspecifiedSnapshotCapability(t *testing.T) {
 	pki := newTestPKI(t)
 	lis := bufconn.Listen(1024 * 1024)
 	defer lis.Close()
-	// 零值 = UNSPECIFIED:agent 没有填这个字段。
+	// Zero value = UNSPECIFIED: the agent did not set this field.
 	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsServerConfig(pki, certPoolForTest(t, pki.caPath)))))
 	agentv1.RegisterAgentServiceServer(srv, registerStub{nodeID: "n1"})
 	go func() { _ = srv.Serve(lis) }()

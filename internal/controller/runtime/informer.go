@@ -8,14 +8,15 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// EventType 标记事件类型(本期只产出 Updated)。
+// EventType marks the event type (only Updated is emitted).
 type EventType string
 
 const (
 	EventUpdated EventType = "Updated"
 )
 
-// Event 是 informer 推上来的最小事件载荷:哪个资源发生了什么、source_tx 是谁。
+// Event is the minimal payload pushed by the informer: which resource changed
+// and its source_tx.
 type Event struct {
 	Kind     objectmodel.Kind
 	Name     string
@@ -23,21 +24,21 @@ type Event struct {
 	SourceTx string
 }
 
-// Informer 接口:Run 产出事件 channel,Stop 终止轮询。
+// Informer interface: Run produces the event channel and Stop terminates polling.
 type Informer interface {
 	Run(ctx context.Context, interval time.Duration) (<-chan Event, error)
 	Stop()
 }
 
-// pollingInformer 是轮询式 informer:每次 tick 扫 desiredview,对比上次 seen
-// source_tx,产生 Updated event。
+// pollingInformer polls desiredview on each tick and emits an Updated event
+// whose source_tx differs from the last seen value.
 type pollingInformer struct {
 	view *desiredview.View
 	seen map[objectmodel.Kind]map[string]string
 	stop chan struct{}
 }
 
-// NewPollingInformer 构造轮询式 informer(view 不可变)。
+// NewPollingInformer constructs a polling informer (the view is immutable).
 func NewPollingInformer(view *desiredview.View) Informer {
 	return &pollingInformer{
 		view: view,
@@ -46,7 +47,8 @@ func NewPollingInformer(view *desiredview.View) Informer {
 	}
 }
 
-// Run 起后台 goroutine 周期性 emit;通道缓冲 64,drop on full(留 backoff 接口)。
+// Run starts a background goroutine that emits periodically; the channel is
+// buffered at 64 and drops on full (leaving a seam for backoff).
 func (p *pollingInformer) Run(ctx context.Context, interval time.Duration) (<-chan Event, error) {
 	ch := make(chan Event, 64)
 	go func() {
@@ -71,7 +73,7 @@ func (p *pollingInformer) Run(ctx context.Context, interval time.Duration) (<-ch
 					select {
 					case ch <- Event{Kind: e.Kind, Name: e.Name, Type: EventUpdated, SourceTx: e.SourceTx}:
 					default:
-						// drop;非阻塞;backoff 留接口
+						// non-blocking drop; backoff is left as a seam
 					}
 				}
 			}
@@ -80,7 +82,7 @@ func (p *pollingInformer) Run(ctx context.Context, interval time.Duration) (<-ch
 	return ch, nil
 }
 
-// Stop 终止轮询(关闭 stop channel)。
+// Stop terminates polling by closing the stop channel.
 func (p *pollingInformer) Stop() {
 	close(p.stop)
 }

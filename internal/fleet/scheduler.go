@@ -1,9 +1,10 @@
-// internal/fleet/scheduler.go:跨机 Plan 的调度。
+// scheduler.go dispatches cross-machine Plans.
 //
-// 逐批 → 逐机 → 逐 intent 下发,按 risk_class × N1/N2/N3 分桶:低危的瞬时失败
-// 重试到 policy 的上限,高危的**任何**失败立即暂停整批;任一持久失败即整批 dirty
-// 并停住不再前进。目标节点没有回滚点(snapshot capability NONE)时,高危 intent
-// 在下发**之前**就被拒。
+// Dispatch is batch → machine → intent, bucketed by risk_class × N1/N2/N3:
+// low-risk transient failures retry up to the policy limit; ANY high-risk
+// failure pauses the whole batch immediately; any persistent failure marks the
+// batch dirty and stops further progress. When a target node has no rollback
+// point (snapshot capability NONE), high-risk intents are refused BEFORE dispatch.
 package fleet
 
 import (
@@ -21,24 +22,26 @@ import (
 )
 
 const (
-	// EnvClientCert / EnvClientKey / EnvCA 是控制面 mTLS 客户端凭证的路径来源
-	// (私钥只从路径读,绝不写进 registry)。
+	// EnvClientCert / EnvClientKey / EnvCA are the path sources for control-plane
+	// mTLS client credentials (the private key is only read from a path and is
+	// never written into the registry).
 	EnvClientCert = "DAEDALUS_FLEET_CLIENT_CERT"
 	EnvClientKey  = "DAEDALUS_FLEET_CLIENT_KEY"
 	EnvCA         = "DAEDALUS_FLEET_CA"
 
-	// defaultCallTimeout 是单次 RPC 的兜底超时。
+	// defaultCallTimeout is the fallback timeout for a single RPC.
 	defaultCallTimeout = 60 * time.Second
-	// snapshotCapNone 是 proto 的"无回滚点"枚举名(节点行里以字符串存放)。
+	// snapshotCapNone is the proto enum name for "no rollback point" (stored as a string in node rows).
 	snapshotCapNone = "SNAPSHOT_CAPABILITY_NONE"
-	// snapshotCapUnspecified 是 proto3 零值。proto 明确要求接收方按 NONE 处理
-	// ("不应该被发出;收到时按 UNSPECIFIED 视为 none")。
+	// snapshotCapUnspecified is the proto3 zero value. The proto explicitly
+	// requires receivers to treat UNSPECIFIED as none.
 	snapshotCapUnspecified = "SNAPSHOT_CAPABILITY_UNSPECIFIED"
 )
 
-// nodeHasRollbackPoint 报告节点是否**确证**有回滚点。只有明确的枚举值才算;空值 /
-// UNSPECIFIED / NONE 一律视为没有 —— "不知道有没有回滚点"必须按"没有"处理,
-// 否则 RF1 的前置拒绝会被"信息缺失"绕过(fail-closed 的反面)。
+// nodeHasRollbackPoint reports whether the node is CONFIRMED to have a rollback
+// point. Only an explicit enum counts; empty / UNSPECIFIED / NONE are none —
+// "unknown" must be treated as none, or the RF1 pre-dispatch refusal could be
+// bypassed by missing information (the opposite of fail-closed).
 func nodeHasRollbackPoint(n Node) bool {
 	switch n.SnapshotCap {
 	case "", snapshotCapNone, snapshotCapUnspecified:
@@ -47,20 +50,23 @@ func nodeHasRollbackPoint(n Node) bool {
 	return true
 }
 
-// intentHasRollbackPoint 报告这条 intent 在这个节点上有没有**可承诺的**还原手段。
+// intentHasRollbackPoint reports whether this intent has a committable restore
+// path on this node.
 //
-// agent 节点按 kind 判,且与 agent 自己的准入同一张表(objectmodel.AdmitsHighRisk):
-//   - file:agent 内建单文件/目录 copy,与宿主无关;
-//   - package / service:执行器在 apply **之后**填进事务的回滚凭据
-//     (dnf history undo / apt before-state / 单元快照),与宿主快照能力无关;
-//   - 其余 kind:两样都没有,高危不下发。
+// Agent nodes decide by kind using the same table as the agent's own admission
+// (objectmodel.AdmitsHighRisk): file has a built-in single-file/directory copy
+// independent of the host; package / service get rollback credentials the
+// executor writes into the transaction AFTER apply (dnf history undo / apt
+// before-state / unit snapshots), independent of host snapshot capability; other
+// kinds have neither, so high-risk is not dispatched.
 //
-// 宿主快照能力(SnapshotCapability)不参与 agent 的准入:它回答的是"怎么还原
-// 文件/卷",不是"能不能撤一次装包"。把它算进来会让 btrfs/LVM 节点被误放行
-// (卷快照撤不了包管理器事务),同时把凭据机制完好的节点误拒 —— 真机验收里
-// 就是这个表现(package 高危在 agent 节点恒拒,而 agent 收得下)。
+// Host snapshot capability (SnapshotCapability) does not participate in agent
+// admission: it answers "how to restore files/volumes", not "can we undo a
+// package install". Counting it would wrongly admit btrfs/LVM nodes and wrongly
+// reject nodes with an intact credential mechanism — observed on a real machine
+// (high-risk package always refused on agent nodes though the agent can accept it).
 //
-// atomic 节点沿用原判定(按宿主快照能力),它的回滚由 daedalus-tx 一侧承担。
+// Atomic nodes keep the host-snapshot decision; daedalus-tx handles their rollback.
 func intentHasRollbackPoint(n Node, kind objectmodel.Kind) bool {
 	if n.Kind == objectmodel.MachineKindAgent {
 		return objectmodel.AdmitsHighRisk(kind)
@@ -68,8 +74,9 @@ func intentHasRollbackPoint(n Node, kind objectmodel.Kind) bool {
 	return nodeHasRollbackPoint(n)
 }
 
-// normalizeSnapshotCap 把 proto 枚举归一成控制面使用的字符串:UNSPECIFIED 按
-// NONE 落库(proto 的显式要求),避免"没探测到"被当成"有回滚点"。
+// normalizeSnapshotCap normalizes the proto enum into the control-plane string:
+// UNSPECIFIED is stored as NONE (an explicit proto requirement), so "not
+// probed" is never mistaken for "has a rollback point".
 func normalizeSnapshotCap(cap agentv1.SnapshotCapability) string {
 	if cap == agentv1.SnapshotCapability_SNAPSHOT_CAPABILITY_UNSPECIFIED {
 		return snapshotCapNone
@@ -77,19 +84,20 @@ func normalizeSnapshotCap(cap agentv1.SnapshotCapability) string {
 	return cap.String()
 }
 
-// Outcome 是单次 intent 落地的结局分桶:N1 成功 / N2 瞬时失败 / N3 持久失败。
+// Outcome is the outcome bucket for one intent: N1 success / N2 transient failure / N3 persistent failure.
 type Outcome int
 
 const (
 	OutcomeN1 Outcome = iota
 	OutcomeN2
 	OutcomeN3
-	// OutcomeReRegister 是哨兵:agent 回了 FailedPrecondition(node_id 轮换)。
-	// 既不是瞬时错误(不能盲目重试),也不是持久失败(不该直接判 dirty)。
+	// OutcomeReRegister is a sentinel: the agent returned FailedPrecondition
+	// (node_id rotation). It is neither transient (no blind retry) nor persistent
+	// (should not immediately mark dirty).
 	OutcomeReRegister Outcome = 3
 )
 
-// String 返回分桶的稳定词表(stdout JSON 契约用)。
+// String returns the stable bucket vocabulary (for the stdout JSON contract).
 func (o Outcome) String() string {
 	switch o {
 	case OutcomeN1:
@@ -104,8 +112,9 @@ func (o Outcome) String() string {
 	return "unknown"
 }
 
-// ClassifyApply 把一次 ApplyIntent 的回报映射进三桶。纯函数:不碰网络、不写日志。
-// 结果缺失(既无响应也无错误)绝不重试,一律 N3。
+// ClassifyApply maps an ApplyIntent result into the three buckets. Pure
+// function: no network, no logging. A missing result (neither response nor
+// error) is never retried and always becomes N3.
 func ClassifyApply(resp *agentv1.ApplyIntentResponse, err error) Outcome {
 	if err != nil {
 		switch status.Code(err) {
@@ -126,13 +135,14 @@ func ClassifyApply(resp *agentv1.ApplyIntentResponse, err error) Outcome {
 	case agentv1.ApplyIntentResult_APPLY_INTENT_RESULT_TRANSIENT_FAILURE:
 		return OutcomeN2
 	default:
-		// 拒因(无回滚点 / 策略拒)、持久失败与 UNSPECIFIED 同归 N3。
+		// Refusals (no rollback point / policy denial), persistent failures, and UNSPECIFIED all map to N3.
 		return OutcomeN3
 	}
 }
 
-// StepResult 是一条 (intent, node) 的落地记录。NodeKind / IntentKind 随记录落盘:
-// 恢复线索由控制面按「节点形态 + intent 种类」重算,读侧不能只凭 tx_id 猜。
+// StepResult is the landing record for one (intent, node). NodeKind / IntentKind
+// are persisted with the record: the control plane recomputes recovery clues
+// from node shape + intent kind, and the read side must not guess from tx_id alone.
 type StepResult struct {
 	NodeID     string
 	IntentID   string
@@ -144,7 +154,7 @@ type StepResult struct {
 	Message    string
 }
 
-// PlanRun 是一次 Plan 执行的完整记录。
+// PlanRun is the complete record of one Plan execution.
 type PlanRun struct {
 	Plan      objectmodel.Plan
 	Batches   []Batch
@@ -153,7 +163,7 @@ type PlanRun struct {
 	StoppedAt *Batch
 }
 
-// DispatchTarget 是一次下发的全部上下文。
+// DispatchTarget is the full context of one dispatch.
 type DispatchTarget struct {
 	Plan    objectmodel.Plan
 	Machine objectmodel.Machine
@@ -162,36 +172,40 @@ type DispatchTarget struct {
 	Index   int
 }
 
-// Scheduler 驱动一次 Plan。Dispatch / Register / Now 是注入缝:生产用真实
-// mTLS 客户端与系统时钟,测试塞 fake 以便断言"发了几次"甚至"一次都没发"。
+// Scheduler drives one Plan. Dispatch / Register / Now are injection seams:
+// production uses the real mTLS client and system clock; tests inject fakes to
+// assert "how many dispatches" or even "none".
 type Scheduler struct {
 	Registry    *Registry
 	RetryMax    int
 	CallTimeout time.Duration
 	Now         func() time.Time
 	Dispatch    func(ctx context.Context, t DispatchTarget) (StepResult, error)
-	// Register 取回轮换后的权威节点行并刷新 registry;为 nil 时视为
-	// "无 re-register 通道",轮换直接判持久失败。
+	// Register fetches the authoritative node row after rotation and refreshes the
+	// registry; nil means "no re-register channel", so rotation is a persistent failure.
 	Register func(ctx context.Context, t DispatchTarget) (Node, error)
 
-	// HeartbeatTimeout 是**活性预检**的时限,取自 policy.toml 的
-	// [fleet].heartbeat_timeout_seconds。它只作用于一次 Heartbeat 往返,
-	// 绝不套到工作 RPC 上:装一个内核包合法地能跑几分钟,拿心跳口径判
-	// ApplyIntent 会把真实装包全判死(工作 RPC 的兜底仍是 CallTimeout)。
+	// HeartbeatTimeout is the liveness pre-check timeout, taken from
+	// policy.toml [fleet].heartbeat_timeout_seconds. It applies only to one
+	// Heartbeat round trip and never to work RPCs: installing a kernel package can
+	// legitimately take minutes, so using the heartbeat budget for ApplyIntent
+	// would kill real installs (the work RPC fallback remains CallTimeout).
 	HeartbeatTimeout time.Duration
-	// Probe 是下发前的一次活性预检(生产为 dialHeartbeat)。nil 表示
-	// "无预检通道,跳过预检" —— 直接构造 &Scheduler{...} 的调用方(既有
-	// 测试)据此保持旧行为,不必改一行断言。
+	// Probe is a liveness pre-check before dispatch (production: dialHeartbeat).
+	// nil means "no probe channel, skip the pre-check" — callers constructing
+	// &Scheduler{...} directly (existing tests) keep old behavior without changing
+	// assertions.
 	Probe func(ctx context.Context, t DispatchTarget) error
 
-	// Policy 是风险判定表的来源(判定结果与 intent 声明取更严的一侧)。
+	// Policy is the risk decision table source (the stricter of the decision and the intent declaration wins).
 	Policy *policy.Policy
-	// dial 是生产下发的凭证配置基座;Addr 每次按目标节点覆盖。
+	// dial is the base credential config for production dispatch; Addr is overridden per target node.
 	dial DialConfig
 }
 
-// NewScheduler 装配生产调度器:重试上限与风险判定表来自 pol,凭证路径来自环境
-// (DAEDALUS_FLEET_CLIENT_CERT / _KEY / DAEDALUS_FLEET_CA)。
+// NewScheduler assembles the production scheduler: the retry limit and risk
+// decision table come from pol, credential paths from the environment
+// (DAEDALUS_FLEET_CLIENT_CERT / _KEY / DAEDALUS_FLEET_CA).
 func NewScheduler(r *Registry, pol *policy.Policy) *Scheduler {
 	s := &Scheduler{
 		Registry:         r,
@@ -208,9 +222,10 @@ func NewScheduler(r *Registry, pol *policy.Policy) *Scheduler {
 	return s
 }
 
-// heartbeatTimeoutFromPolicy 取 [fleet].heartbeat_timeout_seconds 作为活性预检
-// 的时限。策略校验已强制该键为正;回落 defaultCallTimeout 只防直接构造
-// &Scheduler{...} 时的空值 / nil 策略,不改变生产口径。
+// heartbeatTimeoutFromPolicy takes [fleet].heartbeat_timeout_seconds as the
+// liveness pre-check timeout. Policy validation forces the key positive; the
+// defaultCallTimeout fallback only guards a directly constructed &Scheduler{...}
+// (zero value / nil policy), not production semantics.
 func heartbeatTimeoutFromPolicy(pol *policy.Policy) time.Duration {
 	if pol == nil || pol.Fleet.HeartbeatTimeoutSeconds <= 0 {
 		return defaultCallTimeout
@@ -218,7 +233,8 @@ func heartbeatTimeoutFromPolicy(pol *policy.Policy) time.Duration {
 	return time.Duration(pol.Fleet.HeartbeatTimeoutSeconds) * time.Second
 }
 
-// DialConfigFromEnv 从环境变量装配基础 DialConfig(Addr 由调用方按节点覆盖)。
+// DialConfigFromEnv assembles a base DialConfig from environment variables
+// (the caller overrides Addr per node).
 func DialConfigFromEnv() DialConfig {
 	return DialConfig{
 		CertPath:    os.Getenv(EnvClientCert),
@@ -228,15 +244,17 @@ func DialConfigFromEnv() DialConfig {
 	}
 }
 
-// Run 执行一次 Plan。参数与前置条件(Plan 校验、节点已注册、爆炸半径守恒)
-// 任一不满足都直接返回 error——此时还没有任何机器被改过,不产生 dirty 态。
+// Run executes one Plan. Any parameter/precondition failure (Plan validation,
+// nodes registered, blast-radius conservation) returns an error directly — no
+// machine has been touched yet and no dirty state exists.
 func (s *Scheduler) Run(ctx context.Context, plan objectmodel.Plan) (*PlanRun, error) {
 	if err := plan.Validate(); err != nil {
 		return nil, fmt.Errorf("fleet: Plan 未通过校验,整批不启动: %w", err)
 	}
 
-	// 整批只读一次注册表:一次 List(整表读 + 折叠观测侧车),而不是每台机
-	// 各读一次 —— 200 台的批里那是 200 次整表读。
+	// Read the registry once for the whole batch: a single List (whole-table read +
+	// fold observation sidecar), instead of one read per machine — in a 200-machine
+	// batch that would be 200 full table reads.
 	machines := make(map[string]objectmodel.Machine, len(plan.Machines))
 	nodes := make(map[string]Node, len(plan.Machines))
 	all, err := s.Registry.List()
@@ -256,7 +274,8 @@ func (s *Scheduler) Run(ctx context.Context, plan objectmodel.Plan) (*PlanRun, e
 		nodes[m.MachineID] = n
 	}
 
-	// 爆炸半径守恒:重算值必须与人审时的声明一致,否则说明机器集被改过。
+	// Blast-radius conservation: the recomputed value must match the human-reviewed
+	// declaration, otherwise the machine set was altered.
 	computed := ComputeBlastRadius(plan.Intents, plan.Machines)
 	if computed.Count != plan.BlastRadius.Count {
 		return nil, fmt.Errorf("fleet: blast_radius.count 与目标机数不一致(got %d, want %d),拒绝整批", plan.BlastRadius.Count, computed.Count)
@@ -306,10 +325,11 @@ func (s *Scheduler) Run(ctx context.Context, plan objectmodel.Plan) (*PlanRun, e
 	return run, nil
 }
 
-// refusalMessage 说明"为什么这条高危 intent 不发"。文案只讲节点**实有的**事实 ——
-// 旧实现固定打印常量 snapshotCapNone 再拼自报值,同一句里出现
-// "capability=NONE/\"RSYNC_TARGET\"" 这种自相矛盾:读者会以为节点没有回滚点,
-// 而拒绝的真实原因是该 kind 没有还原手段(真机验收撞过,daedalus-core#131)。
+// refusalMessage explains why this high-risk intent is not dispatched, stating
+// only facts the node actually has — the old output always prefixed the constant
+// snapshotCapNone to the self-reported value ("capability=NONE/\"RSYNC_TARGET\""
+// in one sentence), making readers think there was no rollback point when the
+// real reason is that this kind has no restore path (daedalus-core#131).
 func refusalMessage(n Node, kind objectmodel.Kind) string {
 	if n.Kind == objectmodel.MachineKindAgent {
 		return fmt.Sprintf("节点 %s 无回滚点(agent 节点:%s 类变更既无内建回滚点、执行器也不产回滚凭据;自报 snapshot capability=%q):high-risk intent 拒绝下发——无回滚点 ≠ 可继续",
@@ -319,13 +339,14 @@ func refusalMessage(n Node, kind objectmodel.Kind) string {
 		n.NodeID, n.SnapshotCap)
 }
 
-// runOne 下发一条 intent,并按分桶决定重试/暂停;总是返回一条 StepResult。
-// all 是 Run 在整批开始前读到的身份表快照(可观测侧车尚未折叠):热路径的
-// last_seen 刷新用它,不再每次重放整张身份表。
+// runOne dispatches one intent and decides retry/pause by bucket; it always
+// returns a StepResult. all is the pre-batch identity-table snapshot Run read
+// (observation sidecar not yet folded): hot-path last_seen refreshes use it
+// instead of replaying the whole identity table each time.
 func (s *Scheduler) runOne(ctx context.Context, t DispatchTarget, all []Node) StepResult {
 	risk := s.effectiveRisk(t.Intent)
 
-	// 高危 intent 打到没有(或未确证有)回滚点的节点:连 RPC 都不发。
+	// High-risk intent targeting a node with no (or unconfirmed) rollback point: not even an RPC is sent.
 	if risk == objectmodel.RiskClassHigh && !intentHasRollbackPoint(t.Node, t.Intent.Kind) {
 		return s.fill(t, StepResult{
 			Outcome: OutcomeN3,
@@ -334,11 +355,13 @@ func (s *Scheduler) runOne(ctx context.Context, t DispatchTarget, all []Node) St
 		})
 	}
 
-	// 活性预检:死节点 / 挂死节点在任何工作 RPC 之前就按心跳口径判持久失败,
-	// 不再靠工作 RPC 的兜底时限去等。位置必须在上面的拒绝判定**之后** ——
-	// 无回滚点的高危 intent 现在连 RPC 都不发,若预检排在前面,一台死节点会先
-	// 被探测一个心跳时限,再被判"无回滚点",错误原因被掩盖。
-	// Probe==nil 表示无预检通道(直接构造 &Scheduler{...} 的调用方),跳过。
+	// Liveness pre-check: dead / hung nodes are classified persistent failure by the
+	// heartbeat budget before any work RPC, instead of waiting on the work RPC
+	// fallback timeout. This must stay AFTER the refusal check above — high-risk
+	// intents without a rollback point send no RPC at all, so if the probe ran
+	// first a dead node would spend a heartbeat timeout being probed and then be
+	// judged "no rollback point", masking the real error reason.
+	// Probe==nil means no probe channel (callers constructing &Scheduler{...} directly); skip.
 	if s.Probe != nil {
 		if err := s.Probe(ctx, t); err != nil {
 			return s.fill(t, StepResult{
@@ -350,7 +373,7 @@ func (s *Scheduler) runOne(ctx context.Context, t DispatchTarget, all []Node) St
 		}
 	}
 
-	// 只有低危允许自动重试(高危任何失败立即暂停)。
+	// Only low-risk intents auto-retry (any high-risk failure pauses immediately).
 	retriesLeft := 0
 	if risk == objectmodel.RiskClassLow {
 		retriesLeft = s.RetryMax
@@ -375,7 +398,7 @@ func (s *Scheduler) runOne(ctx context.Context, t DispatchTarget, all []Node) St
 				res.Message = "fleet: re-register 后 node_id 仍不匹配,判持久失败"
 				return res
 			}
-			// 只重试一次,且不占用 RetryMax 的重试预算。
+			// Retry once only, and do not consume the RetryMax retry budget.
 			reRegistered = true
 			fresh, rerr := s.reRegister(ctx, t)
 			if rerr != nil {
@@ -384,15 +407,16 @@ func (s *Scheduler) runOne(ctx context.Context, t DispatchTarget, all []Node) St
 				return res
 			}
 			t.Node = fresh
-			// 轮换后的新 id 还没进批首快照:补一份进去,压实才不会把它刚落下的
-			// 观测挤掉(观测值本身会丢,身份不受影响)。
+			// The rotated new id is not yet in the batch-start snapshot: append it so
+			// compaction does not drop the observation just written for it (the
+			// observation value itself may be lost; identity is unaffected).
 			all = append(append([]Node(nil), all...), fresh)
 		case OutcomeN2:
 			if retriesLeft > 0 {
 				retriesLeft--
 				continue
 			}
-			// 重试用尽(或高危根本不许重试)→ 升格为持久失败。
+			// Retries exhausted (or high-risk not allowed to retry) → promote to persistent failure.
 			res.Outcome = OutcomeN3
 			return res
 		default:
@@ -401,7 +425,8 @@ func (s *Scheduler) runOne(ctx context.Context, t DispatchTarget, all []Node) St
 	}
 }
 
-// reRegister 处理 node_id 轮换:取回权威节点行,摘掉旧行再写新行。
+// reRegister handles node_id rotation: fetch the authoritative node row, remove
+// the old row, and write the new one.
 func (s *Scheduler) reRegister(ctx context.Context, t DispatchTarget) (Node, error) {
 	if s.Register == nil {
 		return Node{}, fmt.Errorf("fleet: 未装配 re-register 通道")
@@ -424,8 +449,9 @@ func (s *Scheduler) reRegister(ctx context.Context, t DispatchTarget) (Node, err
 	return fresh, nil
 }
 
-// effectiveRisk 是 intent 的**生效**风险:策略判定表与 intent 声明取更严的一侧
-// ——人审可把 low 显式标 high,反向不成立(判定表说 high 就不能被声明降成 low)。
+// effectiveRisk is the intent's effective risk: the stricter of the policy
+// table and the intent declaration — human review may mark low explicitly high,
+// but a table high cannot be downgraded by declaration.
 func (s *Scheduler) effectiveRisk(in objectmodel.Intent) objectmodel.RiskClass {
 	if in.RiskClass == objectmodel.RiskClassHigh {
 		return objectmodel.RiskClassHigh
@@ -436,8 +462,8 @@ func (s *Scheduler) effectiveRisk(in objectmodel.Intent) objectmodel.RiskClass {
 	return objectmodel.RiskClassLow
 }
 
-// adapterKind 把资源 kind 映射到 daedalus-tx 的适配器名,供风险判定表匹配;
-// 其余 kind 原样返回,由 ClassifyIntent 的 fail-closed 兜底判 high。
+// adapterKind maps a resource kind to its daedalus-tx adapter name for risk-table
+// matching; other kinds pass through and fail closed to high in ClassifyIntent.
 func adapterKind(k objectmodel.Kind) string {
 	switch k {
 	case objectmodel.KindPackage, objectmodel.KindService, objectmodel.KindFile:
@@ -446,9 +472,10 @@ func adapterKind(k objectmodel.Kind) string {
 	return string(k)
 }
 
-// fill 补齐 StepResult 的标识字段:NodeID 取当下节点(可能已被 re-register 换成
-// 新 id),IntentID 恒为 <plan_id>/<machine_id>/<intent 下标>。NodeKind 取注册表里
-// 的节点形态(目标机声明不可信),IntentKind 用 wire 裸值(与 agent 侧分派同源)。
+// fill populates StepResult identity fields: NodeID is the current node (possibly
+// rotated by re-register), IntentID is always <plan_id>/<machine_id>/<intent
+// index>. NodeKind comes from the registry's node shape (target declaration is
+// untrusted) and IntentKind is the raw wire value (same as agent-side dispatch).
 func (s *Scheduler) fill(t DispatchTarget, res StepResult) StepResult {
 	res.NodeID = t.Node.NodeID
 	res.IntentID = intentID(t)
@@ -457,16 +484,17 @@ func (s *Scheduler) fill(t DispatchTarget, res StepResult) StepResult {
 	return res
 }
 
-// intentID 是 intent 的稳定标识:agent 侧照原样回写审计,故必须可复现。
+// intentID is the stable intent identifier: the agent writes it back into audit
+// verbatim, so it must be reproducible.
 func intentID(t DispatchTarget) string {
 	return fmt.Sprintf("%s/%s/%d", t.Plan.ID, t.Machine.MachineID, t.Index)
 }
 
-// markSeenKnown 刷新节点的 last_seen。观测是尽力而为的:刷新失败不阻断下发。
-//
-// 调用方(Run)已在校验阶段读过整张身份表并确认过目标机已注册,所以这里走
-// "已注册"变体:只追加观测,不重放整张表(否则一次 Plan 有 2n 次整表读,
-// 合计二次 —— issue #184)。
+// markSeenKnown refreshes the node's last_seen. Observation is best-effort:
+// refresh failure does not block dispatch. The caller (Run) already read the
+// whole identity table during validation and confirmed the target is registered,
+// so this appends the observation only without replaying the whole table
+// (otherwise one Plan does 2n full table reads, quadratic — issue #184).
 func (s *Scheduler) markSeenKnown(nodeID string, all []Node) error {
 	now := s.Now
 	if now == nil {
@@ -475,7 +503,7 @@ func (s *Scheduler) markSeenKnown(nodeID string, all []Node) error {
 	return s.Registry.markSeenKnown(nodeID, now().Unix(), all)
 }
 
-// callContext 给一次 RPC 套上超时。
+// callContext bounds one RPC with a timeout.
 func (s *Scheduler) callContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	timeout := s.CallTimeout
 	if timeout <= 0 {
@@ -484,8 +512,8 @@ func (s *Scheduler) callContext(ctx context.Context) (context.Context, context.C
 	return context.WithTimeout(ctx, timeout)
 }
 
-// dialDispatch 是生产下发实现:Dial 到目标节点 → ApplyIntent → 归一到三桶。
-// 一次 RPC 只带一条 intent(agent 侧事务通道是单进口的)。
+// dialDispatch is the production dispatch: Dial → ApplyIntent → bucket. One RPC
+// carries one intent only (the agent transaction channel has a single entry).
 func (s *Scheduler) dialDispatch(ctx context.Context, t DispatchTarget) (StepResult, error) {
 	cfg := s.dial
 	cfg.Addr = t.Node.Addr
@@ -521,8 +549,9 @@ func (s *Scheduler) dialDispatch(ctx context.Context, t DispatchTarget) (StepRes
 	return res, nil
 }
 
-// dialRegister 是生产 re-register 实现:重新握手取回权威节点行,保留本地已知的
-// 自报字段(agent_id / 地址 / 发行版…),只接受控制面权威的 node_id 与 snapshot 能力。
+// dialRegister is the production re-register: re-handshake for the authoritative
+// node row, keeping local self-reported fields (agent_id / address / distro…) and
+// accepting only control-plane-authoritative node_id and snapshot capability.
 func (s *Scheduler) dialRegister(ctx context.Context, t DispatchTarget) (Node, error) {
 	cfg := s.dial
 	cfg.Addr = t.Node.Addr
@@ -551,13 +580,13 @@ func (s *Scheduler) dialRegister(ctx context.Context, t DispatchTarget) (Node, e
 
 	fresh := t.Node
 	fresh.NodeID = resp.GetNodeId()
-	// 能力以**本次**响应为准(不给旧值留乐观残留):响应没带 → UNSPECIFIED → 按 NONE 落库。
+	// Capability comes from THIS response only (no optimistic stale value): absent → UNSPECIFIED → stored as NONE.
 	fresh.SnapshotCap = normalizeSnapshotCap(resp.GetSnapshotCapability())
 	return fresh, nil
 }
 
-// riskClassToProto 把风险词表映射到 proto 枚举(表外值折向 UNSPECIFIED,
-// 由 agent 侧按 policy 默认值处置)。
+// riskClassToProto maps the risk vocabulary to the proto enum (off-table values
+// fall to UNSPECIFIED, handled by the agent side using policy defaults).
 func riskClassToProto(r objectmodel.RiskClass) agentv1.RiskClass {
 	switch r {
 	case objectmodel.RiskClassLow:

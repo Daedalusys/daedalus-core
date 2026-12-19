@@ -1,8 +1,10 @@
-// internal/fleet/client.go:控制面到 agent 的 mTLS gRPC 客户端。
+// client.go is the control-plane-to-agent mTLS gRPC client.
 //
-// 硬线:CA、客户端证书、私钥三者缺一即拒——不允许 InsecureSkipVerify,
-// 也不允许无 CA 的明文降级;ServerName 未显式给出时取 Addr 的 host 段。
-// 传输契约见 fleet 控制面设计稿 §4.4。
+// Hard line: a missing CA, client certificate, or private key rejects the
+// connection — InsecureSkipVerify is never allowed, and neither is a plaintext
+// downgrade without a CA; when ServerName is not explicit, the host segment of
+// Addr is used. See the fleet control-plane design §4.4 for the transport
+// contract.
 package fleet
 
 import (
@@ -19,12 +21,13 @@ import (
 	"google.golang.org/grpc/credentials"
 )
 
-// dialContext 是 grpc 建连的注入缝:生产走 grpc.DialContext,测试把它换成
-// bufconn 的内存拨号器,避免占用真实端口。
+// dialContext is the gRPC dial injection seam: production uses
+// grpc.DialContext and tests swap in a bufconn in-memory dialer to avoid
+// binding real ports.
 var dialContext = grpc.DialContext
 
-// DialConfig 是 Dial 的全部输入。Addr 为 agent 的 host:port 形态
-// (测试可用 passthrough:///bufnet 之类的自定义 target)。
+// DialConfig holds all inputs to Dial. Addr is the agent's host:port form
+// (tests may use a custom target such as passthrough:///bufnet).
 type DialConfig struct {
 	Addr        string
 	CertPath    string
@@ -34,8 +37,9 @@ type DialConfig struct {
 	CallTimeout time.Duration
 }
 
-// Dial 建立一条到 agent 的 mTLS 连接,返回客户端与关闭函数。
-// 任一凭证缺失都在建连前拒绝,不产出半成品连接。
+// Dial opens an mTLS connection to the agent and returns the client and a
+// close function. Any missing credential is rejected before dialing, so no
+// half-built connection is ever returned.
 func Dial(ctx context.Context, cfg DialConfig) (agentv1.AgentServiceClient, func() error, error) {
 	tlsCfg, err := tlsConfigFor(cfg)
 	if err != nil {
@@ -48,8 +52,9 @@ func Dial(ctx context.Context, cfg DialConfig) (agentv1.AgentServiceClient, func
 	return agentv1.NewAgentServiceClient(conn), conn.Close, nil
 }
 
-// tlsConfigFor 组装严格的双向 TLS 配置:先做三项非空校验(任何一项为空即
-// 拒,不做文件 I/O),再加载证书与 CA,最后补 ServerName 缺省值。
+// tlsConfigFor assembles a strict mutual-TLS config: first check the three
+// paths are non-empty (any empty one rejects before file I/O), then load the
+// certificate and CA, and finally fill the ServerName default.
 func tlsConfigFor(cfg DialConfig) (*tls.Config, error) {
 	if cfg.CAPath == "" {
 		return nil, fmt.Errorf("fleet: CAPath 为空:拒绝无 CA 连接(fail-closed)")
@@ -88,6 +93,6 @@ func tlsConfigFor(cfg DialConfig) (*tls.Config, error) {
 		Certificates: []tls.Certificate{cert},
 		ServerName:   serverName,
 		MinVersion:   tls.VersionTLS12,
-		// InsecureSkipVerify 保持零值 false:跳过服务端证书校验是硬线禁止项。
+		// InsecureSkipVerify stays at its zero value false: skipping server certificate verification is forbidden.
 	}, nil
 }

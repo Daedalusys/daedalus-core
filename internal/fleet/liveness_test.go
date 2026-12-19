@@ -1,9 +1,12 @@
 package fleet
 
-// 本文件钉住心跳预检的三条判据:只有 Ack=true 才算活;Ack=false 是 agent 自认
-// 不该接活(按失败处理,不能只看 err==nil);时限取自心跳口径而非工作 RPC 的
-// 60s 兜底 —— 后者会把卡死的节点晾到分钟级。
-// bufconn + 自签 CA 的装配手法复用 client_test.go,不在这里重造 PKI 助手。
+// This file pins the heartbeat pre-check's three decision rules: alive only when
+// Ack=true; Ack=false means the agent says it should not take work (treated as
+// failure; not merely err==nil); and the timeout comes from the heartbeat budget
+// rather than the work RPC's 60s fallback — which would leave a hung node hanging
+// for minutes.
+// The bufconn + self-signed CA setup reuses client_test.go instead of recreating
+// PKI helpers here.
 
 import (
 	"context"
@@ -17,12 +20,13 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 )
 
-// ackStub 是按需回 ack 的 agent 桩,并记下收到的 node_id(证明预检报的是目标节点)。
+// ackStub is an agent stub returning ack on demand and recording the received
+// node_id (proves the pre-check reports the target node).
 type ackStub struct {
 	agentv1.UnimplementedAgentServiceServer
 	ack       bool
 	seenNode  string
-	respondTo chan struct{} // 非 nil 时:收到请求先阻塞到该通道关闭,模拟"连得上但不回"
+	respondTo chan struct{} // when non-nil: block until closed before replying, simulating "reachable but silent"
 }
 
 func (s *ackStub) Heartbeat(_ context.Context, req *agentv1.HeartbeatRequest) (*agentv1.HeartbeatResponse, error) {
@@ -33,8 +37,9 @@ func (s *ackStub) Heartbeat(_ context.Context, req *agentv1.HeartbeatRequest) (*
 	return &agentv1.HeartbeatResponse{Ack: s.ack, NextHeartbeatSeconds: 30}, nil
 }
 
-// bufconnScheduler 起一个跑在 bufconn 上的双向 TLS 桩,返回指向它的调度器。
-// 装配手法与 client_test.go 的 TestDial_SucceedsOverBufconnWithMutualTLS 同源。
+// bufconnScheduler starts a mutual-TLS stub on bufconn and returns a scheduler
+// pointing at it. Same setup as client_test.go's
+// TestDial_SucceedsOverBufconnWithMutualTLS.
 func bufconnScheduler(t *testing.T, stub agentv1.AgentServiceServer, timeout time.Duration) *Scheduler {
 	t.Helper()
 	pki := newTestPKI(t)
@@ -58,14 +63,14 @@ func bufconnScheduler(t *testing.T, stub agentv1.AgentServiceServer, timeout tim
 	}
 }
 
-// heartbeatTarget 造一条指向 bufconn 的 dispatch 目标。
+// heartbeatTarget builds a dispatch target pointing at bufconn.
 func heartbeatTarget(nodeID string) DispatchTarget {
 	n := testNode(nodeID)
 	n.Addr = "passthrough:///bufnet"
 	return DispatchTarget{Node: n}
 }
 
-// TestDialHeartbeat_AckTrueReturnsNil 是正向控制组:Ack=true 的节点预检必须通过。
+// TestDialHeartbeat_AckTrueReturnsNil is the positive control: a node with Ack=true passes the pre-check.
 func TestDialHeartbeat_AckTrueReturnsNil(t *testing.T) {
 	stub := &ackStub{ack: true}
 	s := bufconnScheduler(t, stub, 5*time.Second)
@@ -78,8 +83,9 @@ func TestDialHeartbeat_AckTrueReturnsNil(t *testing.T) {
 	}
 }
 
-// TestDialHeartbeat_AckFalseIsFailure 钉住 Review Focus:agent 回 Ack=false 说明它
-// 自认不该接活(例如正在退出)。只判 err==nil 会把这种节点当活的放行。
+// TestDialHeartbeat_AckFalseIsFailure pins the rule: Ack=false means the agent
+// says it should not take work (e.g. shutting down). Checking only err==nil
+// would let such a node pass as alive.
 func TestDialHeartbeat_AckFalseIsFailure(t *testing.T) {
 	stub := &ackStub{ack: false}
 	s := bufconnScheduler(t, stub, 5*time.Second)
@@ -96,9 +102,10 @@ func TestDialHeartbeat_AckFalseIsFailure(t *testing.T) {
 	}
 }
 
-// TestDialHeartbeat_UsesHeartbeatTimeoutNotCallTimeout 钉住"心跳口径"真的生效:
-// 一台连得上但不回的节点(进程卡死 / 磁盘 hang 的常态),预检必须在心跳时限内
-// 放弃,而不是晾到工作 RPC 的 60s 兜底。
+// TestDialHeartbeat_UsesHeartbeatTimeoutNotCallTimeout pins that the heartbeat
+// budget really applies: a node reachable but silent (stuck process / hung disk)
+// must be abandoned within the heartbeat timeout, not left to the work RPC's 60s
+// fallback.
 func TestDialHeartbeat_UsesHeartbeatTimeoutNotCallTimeout(t *testing.T) {
 	stub := &ackStub{ack: true, respondTo: make(chan struct{})}
 	s := bufconnScheduler(t, stub, 150*time.Millisecond)

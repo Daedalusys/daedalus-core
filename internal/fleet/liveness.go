@@ -1,12 +1,15 @@
-// internal/fleet/liveness.go:下发工作之前的**活性预检**。
+// liveness.go is the liveness pre-check before dispatching work.
 //
-// 心跳口径(策略 [fleet].heartbeat_timeout_seconds)只回答"这台机还活着吗":
-// 它的时限只作用于一次 Heartbeat 往返,**绝不**套到 ApplyIntent 上 —— 装一个
-// 内核包合法地能跑几分钟,拿心跳口径判工作 RPC 会把真实装包全判死
-// (工作 RPC 的兜底仍是 defaultCallTimeout)。
+// The heartbeat budget (policy [fleet].heartbeat_timeout_seconds) answers only
+// "is this machine still alive": its timeout applies to a single Heartbeat
+// round trip and must NEVER be applied to ApplyIntent — installing a kernel
+// package can legitimately take minutes, so using the heartbeat budget for work
+// RPCs would kill real installs (the work RPC fallback remains
+// defaultCallTimeout).
 //
-// 预检针对的是"连得上但不回"这一类故障(进程卡死 / GC 停顿 / 磁盘 hang /
-// 网络黑洞);连接被拒本来就立刻返回,不必靠心跳抓。
+// The pre-check targets "reachable but not responding" failures (stuck process,
+// GC pause, hung disk, network black hole); a refused connection already returns
+// immediately and does not need a heartbeat to catch.
 package fleet
 
 import (
@@ -17,8 +20,9 @@ import (
 	agentv1 "github.com/Daedalusys/daedalus-sdk/proto/agent/v1"
 )
 
-// heartbeatTimeout 返回本次预检的时限。策略校验已强制该键为正,这里的回落只防
-// 直接构造 &Scheduler{...} 时的零值(WithTimeout(0) 会让预检瞬间过期)。
+// heartbeatTimeout returns this pre-check's timeout. Policy validation forces
+// the key positive; the fallback here only guards a zero value from directly
+// constructing &Scheduler{...} (WithTimeout(0) would expire the probe instantly).
 func (s *Scheduler) heartbeatTimeout() time.Duration {
 	if s.HeartbeatTimeout > 0 {
 		return s.HeartbeatTimeout
@@ -26,13 +30,18 @@ func (s *Scheduler) heartbeatTimeout() time.Duration {
 	return defaultCallTimeout
 }
 
-// dialHeartbeat 是生产预检实现:在心跳时限内建连并调一次 Heartbeat。
+// dialHeartbeat is the production pre-check: dial and call Heartbeat once
+// within the heartbeat timeout.
 //
-// 判据:rpc 成功**且** Ack=true 才算活。Ack=false 是 agent 自己说"我现在不该
-// 接活"(例如正在退出),按失败处理 —— 只看 err==nil 会把这种节点当成活的。
+// Decision rule: the node is alive only if the RPC succeeds AND Ack=true.
+// Ack=false means the agent itself says "I should not take work now" (e.g.
+// shutting down) and counts as failure — checking only err==nil would treat
+// such a node as alive.
 //
-// 预检结果只对本次调用有效:不写 registry 的 last_seen —— 那是 markSeen 的
-// 职责,让一次探测改写观测事实会把"agent 自己报活"与"控制面探测成功"混同。
+// The pre-check result is valid for this call only and does not write the
+// registry's last_seen — that is markSeen's job; letting a probe rewrite
+// observed facts would conflate "agent reported alive" with "control-plane
+// probe succeeded".
 func (s *Scheduler) dialHeartbeat(ctx context.Context, t DispatchTarget) error {
 	timeout := s.heartbeatTimeout()
 

@@ -1,10 +1,13 @@
 package fleet
 
-// 本文件量 issue #184 的口径:注册表的纯读成本。MarkSeen 每次为"未注册校验"
-// 重放整张身份表(400 台 = 400 次 decode),而 Run 在整批开始前已经读过一次并对
-// 每台机器做过未注册校验;markSeenKnown 走"调用方已校验"的契约,热路径不读表。
+// This file measures issue #184's metric: the registry's pure-read cost. MarkSeen
+// replays the whole identity table for its "unregistered check" (400 machines =
+// 400 decodes), while Run already read it once before the batch and verified each
+// machine; markSeenKnown uses the "caller verified" contract and does not read
+// the table on the hot path.
 //
-// 三个基准用同一套 400 台 fixture,便于改前/改后逐项对比(口径见报告)。
+// All three benchmarks share the same 400-machine fixture so before/after can be
+// compared item by item (metric in the report).
 
 import (
 	"context"
@@ -17,15 +20,15 @@ import (
 	agentv1 "github.com/Daedalusys/daedalus-sdk/proto/agent/v1"
 )
 
-// benchNodeCount 是规模基准的节点数:issue #184 的二次曲线在 400 台已经很陡。
+// benchNodeCount is the scale benchmark's node count: issue #184's quadratic curve is already steep at 400.
 const benchNodeCount = 400
 
-// benchNodeID 是规模基准里的稳定节点标识。
+// benchNodeID is a stable node id for scale benchmarks.
 func benchNodeID(i int) string {
 	return fmt.Sprintf("m%03d", i)
 }
 
-// newBenchRegistry 建一个含 n 台已注册节点的注册表,返回 id 表(下标对齐)。
+// newBenchRegistry builds a registry with n registered nodes and returns the id list (index-aligned).
 func newBenchRegistry(b *testing.B, n int) (*Registry, []string) {
 	b.Helper()
 	b.Setenv(FleetDirEnv, b.TempDir())
@@ -43,8 +46,8 @@ func newBenchRegistry(b *testing.B, n int) (*Registry, []string) {
 	return r, ids
 }
 
-// BenchmarkRegistry_MarkSeen_400 量 MarkSeen(带未注册校验)的单次成本:
-// 每次都要重放 400 行身份表。
+// BenchmarkRegistry_MarkSeen_400 measures MarkSeen's per-call cost (with the
+// unregistered check): each call replays 400 identity rows.
 func BenchmarkRegistry_MarkSeen_400(b *testing.B) {
 	r, ids := newBenchRegistry(b, benchNodeCount)
 	b.ResetTimer()
@@ -55,8 +58,9 @@ func BenchmarkRegistry_MarkSeen_400(b *testing.B) {
 	}
 }
 
-// BenchmarkRegistry_MarkSeenKnown_400 是同一夹具上的热路径口径:调用方已持有
-// 身份表快照并校验过注册,markSeenKnown 只追加 + 一次 stat。
+// BenchmarkRegistry_MarkSeenKnown_400 is the hot-path metric on the same fixture:
+// the caller already holds the identity snapshot and verified registration, so
+// markSeenKnown just appends + one stat.
 func BenchmarkRegistry_MarkSeenKnown_400(b *testing.B) {
 	r, ids := newBenchRegistry(b, benchNodeCount)
 	all, err := r.List()
@@ -71,7 +75,7 @@ func BenchmarkRegistry_MarkSeenKnown_400(b *testing.B) {
 	}
 }
 
-// benchPlan 造一份与 planOf 同形状的合法 Plan(planOf 收 *testing.T,基准用不了)。
+// benchPlan builds a valid Plan shaped like planOf's (planOf takes *testing.T, unusable in benchmarks).
 func benchPlan(b *testing.B, n int) objectmodel.Plan {
 	b.Helper()
 	machines := make([]objectmodel.Machine, n)
@@ -95,11 +99,12 @@ func benchPlan(b *testing.B, n int) objectmodel.Plan {
 	return p
 }
 
-// benchDispatch 是基准用的最小下发实现:不发 RPC,也不做任何记账。
+// benchDispatch is the minimal dispatch implementation for benchmarks: no RPC and no bookkeeping.
 //
-// 不用 scheduler_test.go 的 fakeDispatcher:它每次 dispatch 都要扫一遍历史调用
-// 来数"第几次",在 400 台 × 多轮迭代下这部分记账本身是 O(n²),会把被测的
-// 注册表成本淹掉。基准只关心 Run 的注册表侧开销。
+// It avoids scheduler_test.go's fakeDispatcher: that scans call history on every
+// dispatch to count "which call", which is itself O(n²) at 400 machines × many
+// iterations and would drown the registry cost under test. Benchmarks care only
+// about Run's registry-side overhead.
 func benchDispatch(context.Context, DispatchTarget) (StepResult, error) {
 	return StepResult{
 		Outcome: OutcomeN1,
@@ -108,8 +113,9 @@ func benchDispatch(context.Context, DispatchTarget) (StepResult, error) {
 	}, nil
 }
 
-// BenchmarkScheduler_Run_400Nodes 是端到端口径:400 台 × 1 条低危 intent,
-// 一次 Run 里 800 次 markSeen(不含网络与假 dispatch 的记账成本)。
+// BenchmarkScheduler_Run_400Nodes is the end-to-end metric: 400 machines × 1
+// low-risk intent, 800 markSeen calls per Run (excluding network and fake
+// dispatch bookkeeping).
 func BenchmarkScheduler_Run_400Nodes(b *testing.B) {
 	r, _ := newBenchRegistry(b, benchNodeCount)
 	plan := benchPlan(b, benchNodeCount)

@@ -1,8 +1,11 @@
-// Package controller 的契约类型(v2 controller runtime 的线上契约,改动即破坏)。
+// Contract types for package controller (wire contract of the v2 controller
+// runtime; changing them is breaking).
 //
-// 本文件只含纯类型(信封为 SDK 别名)与 JSON tag,零函数体/方法/构造器/Validate
-// ——校验归 v2 runtime,预留包 v1 不接线。序列化形态由 types_test.go 的金样往返
-// 测试逐字节锁定(键序 = 字段声明序),任何漂移必须先改测试再改类型。
+// This file holds pure types (the envelope aliases the SDK) and JSON tags only:
+// no function bodies, methods, constructors or Validate — validation belongs to
+// the v2 runtime and the v1 reservation package stays unwired. The serialized
+// shape is pinned byte-for-byte by the golden round-trip tests (key order =
+// field declaration order); any drift must update the test before the type.
 package controller
 
 import (
@@ -12,9 +15,11 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// Object 是 v2 controller runtime 调和循环消费的顶层契约对象。
-// 形状的唯一事实源在 SDK objectmodel(插件仓要 import,本包是 internal 不可达),
-// 此处别名保持 v1 线上契约与金样字节形态不变。
+// Object is the top-level contract object consumed by the v2 controller
+// runtime reconciliation loop. The single source of truth for its shape is the
+// SDK objectmodel (the plugins repo needs to import it and cannot reach this
+// internal package); aliasing it here keeps the v1 wire contract and golden
+// byte shape unchanged.
 type (
 	Object         = objectmodel.Object
 	Metadata       = objectmodel.Metadata
@@ -24,48 +29,58 @@ type (
 	Finalizer      = objectmodel.Finalizer
 )
 
-// Result 是动词处理器的返回契约(requeue_after_ns 为非负纳秒数,零值抑制)。
+// Result is the verb handler's return contract (requeue_after_ns is a
+// non-negative nanosecond count; zero omits it).
 type Result struct {
 	Requeue      bool          `json:"requeue"`
 	RequeueAfter time.Duration `json:"requeue_after_ns,omitempty"`
 }
 
-// Op 是标准动词文法的线协议 token(小写;VISION.md §6 与本常量表逐字对应,
-// 冲突时以本文件为准并修文——单向规范性,防第二事实源)。
+// Op is a wire-protocol token of the standard verb grammar (lowercase;
+// VISION.md §6 corresponds verbatim to this constant table, and this file wins
+// on conflict, with the doc updated to match — one-way normative to avoid a
+// second source of truth).
 //
-// 注意区分:begin/propose 不进动词表——事务生命周期原语(begin→propose→apply→
-// rollback)不是资源操作,由 daedalus-tx 子命令承载;本表只收资源操作动词。
+// Note the distinction: begin/propose are not verbs — transaction lifecycle
+// primitives (begin→propose→apply→rollback) are not resource operations and
+// are carried by daedalus-tx subcommands; this table holds resource-operation
+// verbs only.
 type Op string
 
 const (
-	OpQuery    Op = "query"    // 观测面·读单实例(对应 service.query 等工具)
-	OpList     Op = "list"     // 观测面·读集合(对应 service.list)
-	OpSet      Op = "set"      // 声明面·写:驱动向 desired_state(v1 真实现仅 service 经 daedalus-tx)
-	OpDelete   Op = "delete"   // 声明面·写:语义 = desired_state 达 DesiredStateAbsent;v1 无任何 delete 适配器实现
-	OpApply    Op = "apply"    // 执行面·事务提交(已实现:daedalus-tx apply 子命令,逐字一致)
-	OpRollback Op = "rollback" // 执行面·事务回滚(已实现:daedalus-tx rollback,逐字一致)
-	OpStatus   Op = "status"   // 执行面·事务状态(已实现:daedalus-tx status,逐字一致)
+	OpQuery    Op = "query"    // observe: read a single instance (matches service.query and peers)
+	OpList     Op = "list"     // observe: read a collection (matches service.list)
+	OpSet      Op = "set"      // declare: drive toward desired_state (v1 implements only service via daedalus-tx)
+	OpDelete   Op = "delete"   // declare: semantics = desired_state reaches DesiredStateAbsent; v1 implements no delete adapter
+	OpApply    Op = "apply"    // execute: commit transaction (implemented: daedalus-tx apply subcommand, verbatim)
+	OpRollback Op = "rollback" // execute: roll back transaction (implemented: daedalus-tx rollback, verbatim)
+	OpStatus   Op = "status"   // execute: transaction status (implemented: daedalus-tx status, verbatim)
 )
 
-// DesiredStateAbsent 是 delete 动词在 desired_state 词汇中的哨兵值;
-// 各 kind 的删除语义词汇归 provider 领域,本层只钉 token。
+// DesiredStateAbsent is the sentinel value of the delete verb in the
+// desired_state vocabulary; each kind's delete semantics belong to its provider,
+// and this layer pins the token only.
 const DesiredStateAbsent = "absent"
 
-// ReconcileFunc 是 v2 controller runtime 的调和回调:Watch 推来事件或
-// 兜底触发时调用一次。v1 本包零调用点——本类型是 VISION.md §5 parity 表
-// "契约缝·零运行时" 行所指的缝,不提供任何默认实现。
+// ReconcileFunc is the v2 controller runtime reconcile callback: invoked once
+// when a Watch event arrives or a fallback trigger fires. This package has no
+// callers in v1 — the type is the seam named by the "contract seam, zero
+// runtime" row of the VISION.md §5 parity table and provides no default
+// implementation.
 type ReconcileFunc func(ctx context.Context, obj Object) (Result, error)
 
-// AdmissionOp 是写动词的准入操作 token(取值即 OpSet/OpDelete 两枚的字符串)。
+// AdmissionOp is the admission operation token of write verbs (its values are
+// the strings of OpSet and OpDelete).
 type AdmissionOp string
 
-// Decision 是准入决定。
+// Decision is an admission decision.
 type Decision struct {
 	Allowed bool   `json:"allowed"`
 	Reason  string `json:"reason,omitempty"`
 }
 
-// AdmissionFunc 是 v2 动态准入链的缝。框架注释锁定:v1 静态准入 = policy.toml
-// 单实现(fail-closed);本类型是 v2 动态链的插入点,不是对现状的第二事实源
-// 宣称——policy.toml 的强制值今天、明天都由 SDK policy 包独家承载。
+// AdmissionFunc is the seam for the v2 dynamic admission chain. The framework
+// pins v1 static admission to a single policy.toml implementation (fail-closed);
+// this type is an insertion point for the v2 chain, not a second source of
+// truth for the enforce values, which the SDK policy package owns exclusively.
 type AdmissionFunc func(op AdmissionOp, obj Object) Decision

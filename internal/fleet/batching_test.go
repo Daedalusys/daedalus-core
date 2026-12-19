@@ -1,6 +1,7 @@
 package fleet
 
-// 本文件钉住批切分:count / importance 两条已实现策略与 custom 的显式未实现。
+// This file pins batch splitting: the two implemented strategies count / importance
+// and custom's explicit unimplemented error.
 
 import (
 	"strings"
@@ -9,7 +10,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// testMachines 造 n 台形态/分级一致的机器,id 形如 m0..m{n-1}。
+// testMachines builds n machines with identical kind/level, ids m0..m{n-1}.
 func testMachines(n int) []objectmodel.Machine {
 	out := make([]objectmodel.Machine, 0, n)
 	for i := 0; i < n; i++ {
@@ -22,7 +23,7 @@ func testMachines(n int) []objectmodel.Machine {
 	return out
 }
 
-// TestSplitBatches_Count 证明 count 策略按 Size 切块,末块可不满。
+// TestSplitBatches_Count proves the count strategy chunks by Size with a possibly partial last batch.
 func TestSplitBatches_Count(t *testing.T) {
 	batches, err := SplitBatches(testMachines(3), objectmodel.Batching{Strategy: objectmodel.BatchingCount, Size: 2})
 	if err != nil {
@@ -39,7 +40,7 @@ func TestSplitBatches_Count(t *testing.T) {
 	}
 }
 
-// TestSplitBatches_CountRequiresPositiveSize 证明 count 策略下 Size 必须为正。
+// TestSplitBatches_CountRequiresPositiveSize proves Size must be positive under the count strategy.
 func TestSplitBatches_CountRequiresPositiveSize(t *testing.T) {
 	for _, size := range []int{0, -1} {
 		if _, err := SplitBatches(testMachines(2), objectmodel.Batching{Strategy: objectmodel.BatchingCount, Size: size}); err == nil {
@@ -48,8 +49,8 @@ func TestSplitBatches_CountRequiresPositiveSize(t *testing.T) {
 	}
 }
 
-// TestSplitBatches_ImportanceSplitsSupportedFirst 证明 importance 把 supported
-// 放前、experimental 放后(分级诚实度的落地)。
+// TestSplitBatches_ImportanceSplitsSupportedFirst proves importance puts
+// supported first and experimental second (grading honesty in action).
 func TestSplitBatches_ImportanceSplitsSupportedFirst(t *testing.T) {
 	machines := []objectmodel.Machine{
 		{MachineID: "exp-1", Kind: objectmodel.MachineKindAgent, SupportLevel: objectmodel.SupportLevelExperimental},
@@ -72,7 +73,7 @@ func TestSplitBatches_ImportanceSplitsSupportedFirst(t *testing.T) {
 	}
 }
 
-// TestSplitBatches_ImportanceSkipsEmptyBatch 证明某档为空时不产生空批。
+// TestSplitBatches_ImportanceSkipsEmptyBatch proves an empty group emits no empty batch.
 func TestSplitBatches_ImportanceSkipsEmptyBatch(t *testing.T) {
 	batches, err := SplitBatches(testMachines(2), objectmodel.Batching{Strategy: objectmodel.BatchingImportance})
 	if err != nil {
@@ -86,8 +87,8 @@ func TestSplitBatches_ImportanceSkipsEmptyBatch(t *testing.T) {
 	}
 }
 
-// TestSplitBatches_CustomIsUnimplemented 证明 custom 策略在 P0.5 显式未实现
-// (而非静默退化成某一种)。
+// TestSplitBatches_CustomIsUnimplemented proves the custom strategy is
+// explicitly unimplemented (rather than silently falling back to another).
 func TestSplitBatches_CustomIsUnimplemented(t *testing.T) {
 	_, err := SplitBatches(testMachines(2), objectmodel.Batching{Strategy: objectmodel.BatchingCustom})
 	if err == nil {
@@ -98,14 +99,14 @@ func TestSplitBatches_CustomIsUnimplemented(t *testing.T) {
 	}
 }
 
-// TestSplitBatches_UnknownStrategyIsRejected 证明表外策略被拒(fail-closed)。
+// TestSplitBatches_UnknownStrategyIsRejected proves off-table strategies are rejected (fail-closed).
 func TestSplitBatches_UnknownStrategyIsRejected(t *testing.T) {
 	if _, err := SplitBatches(testMachines(2), objectmodel.Batching{Strategy: objectmodel.BatchingStrategy("bogus")}); err == nil {
 		t.Fatal("表外策略必须被拒")
 	}
 }
 
-// TestComputeBlastRadius_CountAndBreakdown 证明爆炸半径的台数与按 kind 的分解。
+// TestComputeBlastRadius_CountAndBreakdown proves the blast radius count and per-kind breakdown.
 func TestComputeBlastRadius_CountAndBreakdown(t *testing.T) {
 	intents := []objectmodel.Intent{
 		{Kind: objectmodel.KindPackage, Target: "nginx", RiskClass: objectmodel.RiskClassLow},
@@ -121,7 +122,7 @@ func TestComputeBlastRadius_CountAndBreakdown(t *testing.T) {
 	}
 }
 
-// TestComputeBlastRadius_MaxRiskHighWhenAnyHigh 证明任一 intent 高危则整体高危。
+// TestComputeBlastRadius_MaxRiskHighWhenAnyHigh proves any high-risk intent makes the overall risk high.
 func TestComputeBlastRadius_MaxRiskHighWhenAnyHigh(t *testing.T) {
 	intents := []objectmodel.Intent{
 		{Kind: objectmodel.KindPackage, Target: "nginx", RiskClass: objectmodel.RiskClassLow},

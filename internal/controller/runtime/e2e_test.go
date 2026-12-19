@@ -20,8 +20,9 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/state"
 )
 
-// TestE2E_NginxActive 端到端测试:view 注入 + state 空 → managed/reconcile 模式
-// 下 controller 经 daedalus-tx(stub) 触发一次 begin 调用。
+// TestE2E_NginxActive is an end-to-end test: injected view + empty state → in
+// managed/reconcile mode the controller triggers one begin call via daedalus-tx
+// (stub).
 func TestE2E_NginxActive(t *testing.T) {
 	tmp := t.TempDir()
 	auditPath := filepath.Join(tmp, "audit.jsonl")

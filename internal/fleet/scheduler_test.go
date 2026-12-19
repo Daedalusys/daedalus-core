@@ -1,9 +1,11 @@
 package fleet
 
-// 本文件钉住失败分桶与暂停语义:ApplyIntentResult / gRPC code → N1(成功)/
-// N2(瞬时)/ N3(持久)的纯映射,re-register 单次重试,以及低位重试上限与
-// 高危"任何失败立即暂停"的分岔。
-// Dispatch 是注入缝:测试塞 fake,从而断言"根本没发 RPC"与"发了几次"。
+// This file pins failure bucketing and pause semantics: the pure mapping of
+// ApplyIntentResult / gRPC code → N1 (success) / N2 (transient) / N3
+// (persistent), the single re-register retry, and the branch between low-risk
+// retry limit and high-risk "any failure pauses immediately".
+// Dispatch is the injection seam: tests inject fakes to assert "no RPC at all"
+// and "how many were sent".
 
 import (
 	"context"
@@ -24,12 +26,12 @@ import (
 const (
 	snapBtrfs = "SNAPSHOT_CAPABILITY_BTRFS_SUBVOLUME"
 	snapNone  = "SNAPSHOT_CAPABILITY_NONE"
-	// snapUnspecifiedForTest 是 proto3 零值(agent 没探测到 / 没填)的枚举名。
+	// snapUnspecifiedForTest is the proto3 zero-value enum name (agent did not probe / did not set).
 	snapUnspecifiedForTest = "SNAPSHOT_CAPABILITY_UNSPECIFIED"
 )
 
-// fakeDispatcher 按脚本回应 Dispatch,并记录每次调用的目标;fake.reply 的 n
-// 是该 (node, intent) 的第几次调用(0 起)。
+// fakeDispatcher responds to Dispatch by script and records each call target;
+// fake.reply's n is the zero-based call index for that (node, intent).
 type fakeDispatcher struct {
 	calls []DispatchTarget
 	reply func(d DispatchTarget, n int) (StepResult, error)
@@ -38,8 +40,8 @@ type fakeDispatcher struct {
 func (f *fakeDispatcher) dispatch(_ context.Context, d DispatchTarget) (StepResult, error) {
 	n := 0
 	for _, c := range f.calls {
-		// 按 (machine, intent 下标) 计数:node_id 会在 re-register 后轮换,
-		// 用它做键会把同一条 intent 的第二次调用误当成第一次。
+		// Count by (machine, intent index): node_id rotates after re-register, so
+		// keying on it would mistake the second call of one intent for the first.
 		if c.Machine.MachineID == d.Machine.MachineID && c.Index == d.Index {
 			n++
 		}
@@ -55,7 +57,7 @@ func (f *fakeDispatcher) dispatch(_ context.Context, d DispatchTarget) (StepResu
 	return f.reply(d, n)
 }
 
-// newRegistryWithNodes 建一个只含给定节点的注册表(t.Setenv 隔离)。
+// newRegistryWithNodes builds a registry containing only the given nodes (isolated via t.Setenv).
 func newRegistryWithNodes(t *testing.T, nodes ...Node) *Registry {
 	t.Helper()
 	t.Setenv(FleetDirEnv, t.TempDir())
@@ -71,14 +73,14 @@ func newRegistryWithNodes(t *testing.T, nodes ...Node) *Registry {
 	return r
 }
 
-// nodeWithSnapshot 造一台指定 snapshot 能力的 agent 节点。
+// nodeWithSnapshot builds an agent node with the given snapshot capability.
 func nodeWithSnapshot(nodeID, snapshotCap string) Node {
 	n := testNode(nodeID)
 	n.SnapshotCap = snapshotCap
 	return n
 }
 
-// agentMachine 造一台 agent 形态的目标机。
+// agentMachine builds an agent-kind target machine.
 func agentMachine(nodeID string) objectmodel.Machine {
 	return objectmodel.Machine{
 		MachineID:    nodeID,
@@ -87,15 +89,16 @@ func agentMachine(nodeID string) objectmodel.Machine {
 	}
 }
 
-// lowIntent 是判定表判低危的 intent(package.set + 非内核包)。
+// lowIntent is an intent the decision table marks low-risk (package.set + non-kernel package).
 func lowIntent() objectmodel.Intent {
 	return objectmodel.Intent{Kind: objectmodel.KindPackage, Target: "nginx", RiskClass: objectmodel.RiskClassLow}
 }
 
-// TestRefusalMessage_NamesActualCapability 钉住拒绝文案只讲节点**实有的**事实:
-// 旧文案固定打印常量 SNAPSHOT_CAPABILITY_NONE 再拼自报值,同一句里出现
-// "capability=NONE/\"RSYNC_TARGET\"" —— 运维看日志会以为那台机器没有回滚点
-// (真机验收撞过,daedalus-core#131)。
+// TestRefusalMessage_NamesActualCapability pins that the refusal message states
+// only facts the node actually has: the old message always printed the constant
+// SNAPSHOT_CAPABILITY_NONE plus the self-reported value, producing
+// "capability=NONE/\"RSYNC_TARGET\"" — operators reading logs would think the
+// machine had no rollback point (hit in real-machine acceptance, daedalus-core#131).
 func TestRefusalMessage_NamesActualCapability(t *testing.T) {
 	agent := Node{NodeID: "n1", Kind: objectmodel.MachineKindAgent, SnapshotCap: "SNAPSHOT_CAPABILITY_RSYNC_TARGET"}
 	msg := refusalMessage(agent, objectmodel.KindContainer)
@@ -116,8 +119,9 @@ func TestRefusalMessage_NamesActualCapability(t *testing.T) {
 	}
 }
 
-// highContainerIntent 是"既无内建回滚点、执行器也产不出凭据"的高危 intent:
-// container 改的是宿主状态,agent 没有它的执行器,也不承诺还原。
+// highContainerIntent is a high-risk intent with "neither a built-in rollback
+// point nor executor-produced credentials": container mutates host state, and the
+// agent has no executor for it nor promises restore.
 func highContainerIntent() objectmodel.Intent {
 	return objectmodel.Intent{
 		Kind:      objectmodel.KindContainer,
@@ -126,7 +130,7 @@ func highContainerIntent() objectmodel.Intent {
 	}
 }
 
-// highIntent 是声明为高危的 intent。
+// highIntent is an intent declared high-risk.
 func highIntent() objectmodel.Intent {
 	return objectmodel.Intent{
 		Kind:      objectmodel.KindPackage,
@@ -135,7 +139,7 @@ func highIntent() objectmodel.Intent {
 	}
 }
 
-// planOf 造一个能过 Validate 的 Plan(批大小由 size 给出)。
+// planOf builds a Plan that passes Validate (batch size given by size).
 func planOf(t *testing.T, intents []objectmodel.Intent, machines []objectmodel.Machine, size int) objectmodel.Plan {
 	t.Helper()
 	intentList := make([]objectmodel.Intent, len(intents))
@@ -159,9 +163,10 @@ func planOf(t *testing.T, intents []objectmodel.Intent, machines []objectmodel.M
 	return p
 }
 
-// TestScheduler_RefusesDispatchWhenKindHasNoRollbackPoint 钉住 N1 前置拒绝:
-// 该 kind 既没有内建回滚点、执行器也产不出凭据时,高危 intent 必须在下发
-// **之前**被拒(一个 RPC 都不发)。
+// TestScheduler_RefusesDispatchWhenKindHasNoRollbackPoint pins the N1
+// pre-dispatch refusal: when the kind has neither a built-in rollback point nor
+// executor-produced credentials, a high-risk intent must be refused BEFORE
+// dispatch (no RPC at all).
 func TestScheduler_RefusesDispatchWhenKindHasNoRollbackPoint(t *testing.T) {
 	r := newRegistryWithNodes(t, nodeWithSnapshot("n1", snapNone))
 	plan := planOf(t, []objectmodel.Intent{highContainerIntent()}, []objectmodel.Machine{agentMachine("n1")}, 1)
@@ -189,7 +194,7 @@ func TestScheduler_RefusesDispatchWhenKindHasNoRollbackPoint(t *testing.T) {
 	}
 }
 
-// TestClassifyApply_Table 钉住 ApplyIntentResult × gRPC code 到三桶的纯映射。
+// TestClassifyApply_Table pins the pure mapping of ApplyIntentResult × gRPC code into the three buckets.
 func TestClassifyApply_Table(t *testing.T) {
 	results := []struct {
 		result agentv1.ApplyIntentResult
@@ -238,8 +243,9 @@ func TestClassifyApply_Table(t *testing.T) {
 	})
 }
 
-// TestClassifyApply_FailedPreconditionNeedsReRegister 钉住 re-register 哨兵值
-// 与它的语义:node_id 轮换不是持久失败,但也不能当瞬时错误盲目重试。
+// TestClassifyApply_FailedPreconditionNeedsReRegister pins the re-register
+// sentinel value and its semantics: node_id rotation is not persistent failure,
+// but also must not be blind-retried as transient.
 func TestClassifyApply_FailedPreconditionNeedsReRegister(t *testing.T) {
 	if OutcomeReRegister != 3 {
 		t.Errorf("OutcomeReRegister = %d, want 3", OutcomeReRegister)
@@ -250,8 +256,9 @@ func TestClassifyApply_FailedPreconditionNeedsReRegister(t *testing.T) {
 	}
 }
 
-// TestScheduler_NodeIDMismatchReRegistersOnce 证明 node_id 轮换触发一次
-// re-register + 重试一次,成功后 registry 里只剩新的 node_id。
+// TestScheduler_NodeIDMismatchReRegistersOnce proves node_id rotation triggers
+// one re-register plus one retry, and on success only the new node_id remains in
+// the registry.
 func TestScheduler_NodeIDMismatchReRegistersOnce(t *testing.T) {
 	r := newRegistryWithNodes(t, nodeWithSnapshot("n1", snapBtrfs))
 	plan := planOf(t, []objectmodel.Intent{lowIntent()}, []objectmodel.Machine{agentMachine("n1")}, 1)
@@ -295,7 +302,7 @@ func TestScheduler_NodeIDMismatchReRegistersOnce(t *testing.T) {
 	}
 }
 
-// TestScheduler_NodeIDMismatchTwiceIsPersistent 证明连续两次 mismatch 才是 N3。
+// TestScheduler_NodeIDMismatchTwiceIsPersistent proves two consecutive mismatches are N3.
 func TestScheduler_NodeIDMismatchTwiceIsPersistent(t *testing.T) {
 	r := newRegistryWithNodes(t, nodeWithSnapshot("n1", snapBtrfs))
 	plan := planOf(t, []objectmodel.Intent{lowIntent()}, []objectmodel.Machine{agentMachine("n1")}, 1)
@@ -322,8 +329,8 @@ func TestScheduler_NodeIDMismatchTwiceIsPersistent(t *testing.T) {
 	}
 }
 
-// TestScheduler_LowRiskTransientRetriesUpToThree 证明低危瞬时失败重试到上限,
-// 用尽后转 N3 + dirty。
+// TestScheduler_LowRiskTransientRetriesUpToThree proves low-risk transient
+// failure retries up to the limit, then becomes N3 + dirty.
 func TestScheduler_LowRiskTransientRetriesUpToThree(t *testing.T) {
 	r := newRegistryWithNodes(t, nodeWithSnapshot("n1", snapBtrfs))
 	plan := planOf(t, []objectmodel.Intent{lowIntent()}, []objectmodel.Machine{agentMachine("n1")}, 1)
@@ -347,7 +354,7 @@ func TestScheduler_LowRiskTransientRetriesUpToThree(t *testing.T) {
 	}
 }
 
-// TestScheduler_LowRiskTransientThenSuccess 证明低位瞬时失败后成功即继续,不 dirty。
+// TestScheduler_LowRiskTransientThenSuccess proves a transient failure followed by success continues without dirty.
 func TestScheduler_LowRiskTransientThenSuccess(t *testing.T) {
 	r := newRegistryWithNodes(t, nodeWithSnapshot("n1", snapBtrfs))
 	plan := planOf(t, []objectmodel.Intent{lowIntent()}, []objectmodel.Machine{agentMachine("n1")}, 1)
@@ -374,11 +381,12 @@ func TestScheduler_LowRiskTransientThenSuccess(t *testing.T) {
 	}
 }
 
-// TestScheduler_HighRiskAnyFailurePausesImmediately 钉住 G9:高危的**任何**失败
-// 立即暂停,一次重试都不做。
+// TestScheduler_HighRiskAnyFailurePausesImmediately pins G9: ANY high-risk
+// failure pauses immediately with no retry at all.
 //
-// 用 file 高危而不是 package 高危:agent 节点上只有 file 有可承诺的回滚点,
-// package 高危会被准入闸门挡在 RPC 之前,测不到本条的暂停语义。
+// Uses high-risk file rather than package: on an agent node only file has a
+// committable rollback point, and high-risk package is blocked by admission
+// before the RPC, so it cannot exercise this pause semantics.
 func TestScheduler_HighRiskAnyFailurePausesImmediately(t *testing.T) {
 	r := newRegistryWithNodes(t, nodeWithSnapshot("n1", snapBtrfs))
 	plan := planOf(t, []objectmodel.Intent{highFileIntent()}, []objectmodel.Machine{agentMachine("n1")}, 1)
@@ -402,8 +410,9 @@ func TestScheduler_HighRiskAnyFailurePausesImmediately(t *testing.T) {
 	}
 }
 
-// TestScheduler_HighRiskSuccessDoesNotPause 证明高危成功照常推进。
-// 同前一条:用 file 高危,package 高危在 agent 节点上过不了准入闸门。
+// TestScheduler_HighRiskSuccessDoesNotPause proves high-risk success continues normally.
+// Same as the previous test: uses high-risk file because high-risk package cannot
+// pass admission on an agent node.
 func TestScheduler_HighRiskSuccessDoesNotPause(t *testing.T) {
 	r := newRegistryWithNodes(t, nodeWithSnapshot("n1", snapBtrfs))
 	plan := planOf(t, []objectmodel.Intent{highFileIntent()}, []objectmodel.Machine{agentMachine("n1")}, 1)
@@ -422,7 +431,7 @@ func TestScheduler_HighRiskSuccessDoesNotPause(t *testing.T) {
 	}
 }
 
-// TestScheduler_BatchBoundaryStopsOnDirty 证明某批出 N3 后,后续批一个 RPC 都不发。
+// TestScheduler_BatchBoundaryStopsOnDirty proves that after a batch hits N3, later batches send no RPC.
 func TestScheduler_BatchBoundaryStopsOnDirty(t *testing.T) {
 	r := newRegistryWithNodes(t, nodeWithSnapshot("n1", snapBtrfs), nodeWithSnapshot("n2", snapBtrfs))
 	machines := []objectmodel.Machine{agentMachine("n1"), agentMachine("n2")}
@@ -450,8 +459,9 @@ func TestScheduler_BatchBoundaryStopsOnDirty(t *testing.T) {
 	}
 }
 
-// TestScheduler_IntentIDIsStable 钉住 intent_id 的格式:<plan_id>/<machine_id>/<intent 下标>。
-// agent 侧照原样回写审计,格式变了就对不上账。
+// TestScheduler_IntentIDIsStable pins intent_id's format:
+// <plan_id>/<machine_id>/<intent index>. The agent writes it back into audit
+// verbatim, so changing the format breaks reconciliation.
 func TestScheduler_IntentIDIsStable(t *testing.T) {
 	r := newRegistryWithNodes(t, nodeWithSnapshot("n1", snapBtrfs))
 	plan := planOf(t, []objectmodel.Intent{lowIntent()}, []objectmodel.Machine{agentMachine("n1")}, 1)
@@ -467,9 +477,10 @@ func TestScheduler_IntentIDIsStable(t *testing.T) {
 	}
 }
 
-// TestScheduler_StepResultCarriesNodeAndIntentKind 钉住运行记录的两个新字段:
-// 恢复线索要按节点形态分支(agent 与 atomic 的还原手段不同),记录里必须带得出
-// 节点 kind 与 intent kind,否则读侧重算时无从判断。
+// TestScheduler_StepResultCarriesNodeAndIntentKind pins the run record's two
+// added fields: recovery clues branch by node shape (agent and atomic restore
+// differently), so the record must carry node kind and intent kind or the read
+// side cannot recompute them.
 func TestScheduler_StepResultCarriesNodeAndIntentKind(t *testing.T) {
 	r := newRegistryWithNodes(t, nodeWithSnapshot("n1", snapBtrfs))
 	plan := planOf(t, []objectmodel.Intent{lowIntent()}, []objectmodel.Machine{agentMachine("n1")}, 1)
@@ -489,7 +500,7 @@ func TestScheduler_StepResultCarriesNodeAndIntentKind(t *testing.T) {
 	}
 }
 
-// TestScheduler_UnregisteredNodeFailsClosed 证明目标机不在 registry 时整批不启动。
+// TestScheduler_UnregisteredNodeFailsClosed proves a target machine missing from the registry prevents the batch from starting.
 func TestScheduler_UnregisteredNodeFailsClosed(t *testing.T) {
 	r := newRegistryWithNodes(t)
 	plan := planOf(t, []objectmodel.Intent{lowIntent()}, []objectmodel.Machine{agentMachine("ghost")}, 1)
@@ -504,7 +515,7 @@ func TestScheduler_UnregisteredNodeFailsClosed(t *testing.T) {
 	}
 }
 
-// TestScheduler_MarksSeenAroundDispatch 证明每次 dispatch 前后都会刷新 last_seen。
+// TestScheduler_MarksSeenAroundDispatch proves last_seen is refreshed around each dispatch.
 func TestScheduler_MarksSeenAroundDispatch(t *testing.T) {
 	r := newRegistryWithNodes(t, nodeWithSnapshot("n1", snapBtrfs))
 	plan := planOf(t, []objectmodel.Intent{lowIntent()}, []objectmodel.Machine{agentMachine("n1")}, 1)
@@ -524,9 +535,10 @@ func TestScheduler_MarksSeenAroundDispatch(t *testing.T) {
 	}
 }
 
-// TestScheduler_RefusesHighRiskWhenSnapshotCapabilityUnknown 钉住 RF1 的 fail-closed
-// 边界:节点没有**确证**有回滚点时(空值 / proto 零值 UNSPECIFIED / NONE),高危
-// intent 一律不发 RPC —— "不知道有没有回滚点"必须按"没有"处理。
+// TestScheduler_RefusesHighRiskWhenSnapshotCapabilityUnknown pins RF1's
+// fail-closed boundary: when the node is not CONFIRMED to have a rollback point
+// (empty / proto zero UNSPECIFIED / NONE), high-risk intents send no RPC —
+// "unknown whether there is a rollback point" must be treated as none.
 func TestScheduler_RefusesHighRiskWhenSnapshotCapabilityUnknown(t *testing.T) {
 	for _, cap := range []string{"", snapUnspecifiedForTest, snapNone} {
 		t.Run("cap="+cap, func(t *testing.T) {
@@ -549,8 +561,9 @@ func TestScheduler_RefusesHighRiskWhenSnapshotCapabilityUnknown(t *testing.T) {
 	}
 }
 
-// TestScheduler_LowRiskStillRunsOnUnknownSnapshotCapability 是上面那条的反面控制组:
-// 能力未知只挡高危,不该把低危也一起挡死(否则整张 Plan 无法推进)。
+// TestScheduler_LowRiskStillRunsOnUnknownSnapshotCapability counter-controls the
+// previous test: unknown capability blocks only high-risk, not low-risk (or the
+// whole Plan could not progress).
 func TestScheduler_LowRiskStillRunsOnUnknownSnapshotCapability(t *testing.T) {
 	r := newRegistryWithNodes(t, nodeWithSnapshot("n1", snapUnspecifiedForTest))
 	plan := planOf(t, []objectmodel.Intent{lowIntent()}, []objectmodel.Machine{agentMachine("n1")}, 1)
@@ -569,13 +582,16 @@ func TestScheduler_LowRiskStillRunsOnUnknownSnapshotCapability(t *testing.T) {
 	}
 }
 
-// TestIntentHasRollbackPoint 钉住回滚点的两个维度在 agent 节点上的分工:
-// 只按 kind 判——file 有内建单文件 copy,其余一律没有。宿主快照能力回答的是
-// 「怎么还原」,不是「有没有还原点」;把能力也算进来,LVM 宿主上的 package
-// 高危就会被放行,而 lvconvert --merge 要卸载/重启才生效,承诺不了。
+// TestIntentHasRollbackPoint pins the split of the two rollback dimensions on
+// agent nodes: decide by kind only — file has a built-in single-file copy, others
+// have none. Host snapshot capability answers "how to restore", not "is there a
+// rollback point"; counting it would admit high-risk package on LVM hosts even
+// though lvconvert --merge only takes effect after unmount/reboot and cannot be
+// promised.
 //
-// 2026-11-12:agent 侧恢复上报宿主快照机制后,这条从「能力也算」收紧成「只按
-// kind」。atomic 节点的判定逻辑不变(仍按宿主能力)。
+// Measured 2026-11-12: after the agent side resumed reporting host snapshot
+// mechanisms, this was tightened from "count capability too" to "kind only". The
+// atomic node decision is unchanged (still by host capability).
 func TestIntentHasRollbackPoint(t *testing.T) {
 	for _, cap := range []string{
 		"SNAPSHOT_CAPABILITY_NONE",
@@ -588,8 +604,8 @@ func TestIntentHasRollbackPoint(t *testing.T) {
 		if !intentHasRollbackPoint(n, objectmodel.KindFile) {
 			t.Errorf("agent 节点(cap=%s)的 file intent 有内建 copy 回滚点", cap)
 		}
-		// package / service 的回滚点是执行器在 apply **之后**产出的凭据
-		// (dnf history undo / apt before-state),与宿主快照能力无关。
+		// package / service rollback points are credentials the executor produces AFTER
+		// apply (dnf history undo / apt before-state), independent of host snapshot capability.
 		if !intentHasRollbackPoint(n, objectmodel.KindPackage) {
 			t.Errorf("agent 节点(cap=%s)的 package intent 有执行器回滚凭据", cap)
 		}
@@ -611,9 +627,11 @@ func TestIntentHasRollbackPoint(t *testing.T) {
 	}
 }
 
-// TestScheduler_AdmitsHighRiskPackageOnAgentNode 钉住准入与执行侧同口径:
-// package 高危在 agent 节点上**要**下发(执行器靠 dnf/apt 凭据还原),节点自报的
-// 宿主快照能力不参与这条判定 —— 它回答"怎么还原文件/卷",不回答"能不能撤装包"。
+// TestScheduler_AdmitsHighRiskPackageOnAgentNode pins admission matching the
+// execution side: high-risk package MUST be dispatched on agent nodes (the
+// executor restores via dnf/apt credentials), and the self-reported host snapshot
+// capability does not participate — it answers "how to restore files/volumes",
+// not "can we undo a package install".
 func TestScheduler_AdmitsHighRiskPackageOnAgentNode(t *testing.T) {
 	for _, cap := range []string{
 		snapNone,
@@ -640,8 +658,8 @@ func TestScheduler_AdmitsHighRiskPackageOnAgentNode(t *testing.T) {
 	}
 }
 
-// highFileIntent 是声明为高危的 file intent:目标落在 /etc,判定表与显式声明
-// 都判 high。
+// highFileIntent is a file intent declared high-risk: the target is under /etc,
+// so both the decision table and the explicit declaration mark high.
 func highFileIntent() objectmodel.Intent {
 	return objectmodel.Intent{
 		Kind:      objectmodel.KindFile,
@@ -650,7 +668,7 @@ func highFileIntent() objectmodel.Intent {
 	}
 }
 
-// atomicMachine 造一台 atomic 形态的目标机。
+// atomicMachine builds an atomic-kind target machine.
 func atomicMachine(nodeID string) objectmodel.Machine {
 	return objectmodel.Machine{
 		MachineID:    nodeID,
@@ -659,9 +677,10 @@ func atomicMachine(nodeID string) objectmodel.Machine {
 	}
 }
 
-// TestScheduler_HighRiskFileIntentRunsOnAgentWithoutSnapshot 是端到端的那一半:
-// 高危 file intent 打到上报 NONE 的 agent 节点时不得被控制面提前吞掉 —— agent
-// 的单文件 copy 就是它的回滚点,该 intent 必须真的下发。
+// TestScheduler_HighRiskFileIntentRunsOnAgentWithoutSnapshot is the end-to-end
+// half: a high-risk file intent toward an agent node reporting NONE must not be
+// swallowed early by the control plane — the agent's single-file copy is its
+// rollback point, so the intent must actually be dispatched.
 func TestScheduler_HighRiskFileIntentRunsOnAgentWithoutSnapshot(t *testing.T) {
 	r := newRegistryWithNodes(t, nodeWithSnapshot("n1", snapNone))
 	plan := planOf(t, []objectmodel.Intent{highFileIntent()}, []objectmodel.Machine{agentMachine("n1")}, 1)
@@ -686,9 +705,9 @@ func TestScheduler_HighRiskFileIntentRunsOnAgentWithoutSnapshot(t *testing.T) {
 	}
 }
 
-// TestScheduler_HighRiskFileIntentRefusedOnAtomicWithoutSnapshot 是上面那条的
-// 反面:atomic 节点走 daedalus-tx,没有 file 适配器,不能替它承诺回滚,故仍须
-// 在下发前拒掉。
+// TestScheduler_HighRiskFileIntentRefusedOnAtomicWithoutSnapshot is the opposite
+// of the previous test: an atomic node goes through daedalus-tx, has no file
+// adapter, and cannot promise rollback, so it must still be refused before dispatch.
 func TestScheduler_HighRiskFileIntentRefusedOnAtomicWithoutSnapshot(t *testing.T) {
 	n := testNode("n1")
 	n.Kind = objectmodel.MachineKindAtomic
@@ -713,10 +732,11 @@ func TestScheduler_HighRiskFileIntentRefusedOnAtomicWithoutSnapshot(t *testing.T
 	}
 }
 
-// TestScheduler_HeartbeatTimeoutComesFromPolicy 钉住心跳时限的**唯一来源**:
-// policy.toml 的 [fleet].heartbeat_timeout_seconds。它此前只在 SDK 里被解析、
-// core 里零命中(issue #166);固定 60s 的 defaultCallTimeout 是工作 RPC 的兜底,
-// 不该拿来当活性判据。
+// TestScheduler_HeartbeatTimeoutComesFromPolicy pins the SINGLE source of the
+// heartbeat timeout: policy.toml [fleet].heartbeat_timeout_seconds. It was
+// previously parsed only in the SDK and never read in core (issue #166); the
+// fixed 60s defaultCallTimeout is the work RPC fallback and must not serve as the
+// liveness criterion.
 func TestScheduler_HeartbeatTimeoutComesFromPolicy(t *testing.T) {
 	pol := policy.Default()
 	pol.Fleet.HeartbeatTimeoutSeconds = 7
@@ -729,9 +749,10 @@ func TestScheduler_HeartbeatTimeoutComesFromPolicy(t *testing.T) {
 	}
 }
 
-// TestScheduler_HeartbeatFailureSkipsDispatch 钉住预检的**收益**:心跳预检失败的
-// 节点,一条工作 RPC 都不许发。判据是 Dispatch 调用次数为 0 —— 只看 Status=dirty
-// 证明不了控制面没有先把 RPC 发出去。
+// TestScheduler_HeartbeatFailureSkipsDispatch pins the benefit of the pre-check:
+// a node failing the heartbeat pre-check must receive no work RPC. The criterion
+// is Dispatch call count 0 — Status=dirty alone cannot prove the control plane
+// did not send the RPC first.
 func TestScheduler_HeartbeatFailureSkipsDispatch(t *testing.T) {
 	r := newRegistryWithNodes(t, nodeWithSnapshot("n1", snapBtrfs))
 	plan := planOf(t, []objectmodel.Intent{lowIntent()}, []objectmodel.Machine{agentMachine("n1")}, 1)
@@ -775,8 +796,9 @@ func TestScheduler_HeartbeatFailureSkipsDispatch(t *testing.T) {
 	}
 }
 
-// TestScheduler_HeartbeatOKDispatchesOnce 是预检通过的正向控制组:活节点照常
-// 下发一次,预检不许被当成重试预算的一部分。
+// TestScheduler_HeartbeatOKDispatchesOnce is the positive control for pre-check
+// passing: a live node dispatches once as usual, and the pre-check must not count
+// against the retry budget.
 func TestScheduler_HeartbeatOKDispatchesOnce(t *testing.T) {
 	r := newRegistryWithNodes(t, nodeWithSnapshot("n1", snapBtrfs))
 	plan := planOf(t, []objectmodel.Intent{lowIntent()}, []objectmodel.Machine{agentMachine("n1")}, 1)
@@ -810,9 +832,10 @@ func TestScheduler_HeartbeatOKDispatchesOnce(t *testing.T) {
 	}
 }
 
-// TestScheduler_RefusalSkipsHeartbeatProbe 钉住 Review Focus:无回滚点的拒绝路径
-// 现在连 RPC 都不发,预检必须排在拒绝判定**之后**。否则一台死节点会先被探测一个
-// 心跳时限,再被判"无回滚点"—— 错误原因被掩盖,而且白等一个时限。
+// TestScheduler_RefusalSkipsHeartbeatProbe pins the ordering: the no-rollback-point
+// refusal path sends no RPC, so the pre-check must come AFTER the refusal
+// decision. Otherwise a dead node would first spend a heartbeat timeout being
+// probed and then be judged "no rollback point", masking the reason and wasting a timeout.
 func TestScheduler_RefusalSkipsHeartbeatProbe(t *testing.T) {
 	r := newRegistryWithNodes(t, nodeWithSnapshot("n1", snapNone))
 	plan := planOf(t, []objectmodel.Intent{highContainerIntent()}, []objectmodel.Machine{agentMachine("n1")}, 1)
@@ -843,8 +866,9 @@ func TestScheduler_RefusalSkipsHeartbeatProbe(t *testing.T) {
 	}
 }
 
-// TestScheduler_NilProbeDispatchesNormally 钉住兼容缝:Probe==nil 表示"无预检
-// 通道,跳过"。既有测试大量直接构造 &Scheduler{...},这条保证它们的行为不变。
+// TestScheduler_NilProbeDispatchesNormally pins the compatibility seam:
+// Probe==nil means "no probe channel, skip". Many existing tests directly
+// construct &Scheduler{...}; this keeps their behavior unchanged.
 func TestScheduler_NilProbeDispatchesNormally(t *testing.T) {
 	r := newRegistryWithNodes(t, nodeWithSnapshot("n1", snapBtrfs))
 	plan := planOf(t, []objectmodel.Intent{lowIntent()}, []objectmodel.Machine{agentMachine("n1")}, 1)
@@ -863,12 +887,12 @@ func TestScheduler_NilProbeDispatchesNormally(t *testing.T) {
 	}
 }
 
-// scaleMachineID 是规模用例里的稳定机器标识(补零便于排序核对)。
+// scaleMachineID is a stable machine id for scale cases (zero-padded for sort checks).
 func scaleMachineID(i int) string {
 	return fmt.Sprintf("m%03d", i)
 }
 
-// scaleNodes 造 n 台已注册节点(统一形态,便于规模用例只关心规模本身)。
+// scaleNodes builds n registered nodes (uniform kind so scale cases care only about scale).
 func scaleNodes(n int) []Node {
 	nodes := make([]Node, n)
 	for i := range nodes {
@@ -877,7 +901,7 @@ func scaleNodes(n int) []Node {
 	return nodes
 }
 
-// scaleMachines 造 n 台目标机。
+// scaleMachines builds n target machines.
 func scaleMachines(n int) []objectmodel.Machine {
 	machines := make([]objectmodel.Machine, n)
 	for i := range machines {
@@ -886,12 +910,14 @@ func scaleMachines(n int) []objectmodel.Machine {
 	return machines
 }
 
-// TestScheduler_RunReadsRegistryOnce 钉住 Run 的取数路径:整批只读一次注册表
-// (一次 List),且**读路径不许写身份表** —— 下发前的节点快照是只读事实,
-// 写回去等于把观测混进身份。
+// TestScheduler_RunReadsRegistryOnce pins Run's data path: the whole batch reads
+// the registry once (one List), and the read path must not write the identity
+// table — the pre-dispatch node snapshot is read-only fact, and writing it back
+// would mix observations into identity.
 //
-// "读了几次"在外部不可观察(不引入为测试而生的钩子),所以这里钉可观察的那一半:
-// 缺节点的错误文案逐字不变,以及 Run 前后 nodes.jsonl 的内容与 mtime 都不变。
+// "How many reads" is not externally observable (no test-only hooks), so this
+// pins the observable half: the missing-node error text is verbatim unchanged,
+// and nodes.jsonl content and mtime are unchanged before and after Run.
 func TestScheduler_RunReadsRegistryOnce(t *testing.T) {
 	t.Run("Run 不写身份表", func(t *testing.T) {
 		const n = 200
@@ -913,7 +939,8 @@ func TestScheduler_RunReadsRegistryOnce(t *testing.T) {
 		if len(fake.calls) != n {
 			t.Errorf("Dispatch 次数 = %d, want %d", len(fake.calls), n)
 		}
-		// 不发 RPC 的 Run 只剩注册表侧成本:这是残余 O(n²) 纯读的可复算口径。
+		// A Run sending no RPC leaves only registry-side cost: the reproducible
+		// measurement for the residual O(n²) pure reads.
 		t.Logf("%d 节点 1 条 intent:Run 耗时 %s(fake dispatch)", n, elapsed.Round(time.Millisecond))
 
 		after := snapshotFile(t, r.path())
@@ -927,7 +954,7 @@ func TestScheduler_RunReadsRegistryOnce(t *testing.T) {
 
 	t.Run("缺节点文案逐字不变", func(t *testing.T) {
 		const n = 200
-		// 少注册最后一台:缺的那台是 m199。
+		// Leave the last machine unregistered: the missing one is m199.
 		r := newRegistryWithNodes(t, scaleNodes(n-1)...)
 		plan := planOf(t, []objectmodel.Intent{lowIntent()}, scaleMachines(n), 50)
 

@@ -14,7 +14,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// writeShellScript 写一个 stub 脚本(可执行),返回路径。
+// writeShellScript writes an executable stub script and returns its path.
 func writeShellScript(t *testing.T, body string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "stub.sh")
@@ -24,7 +24,7 @@ func writeShellScript(t *testing.T, body string) string {
 	return p
 }
 
-// recordFromAuditLog 解析 audit.jsonl 拿 (tool, outcome) 元组列表。
+// recordFromAuditLog parses audit.jsonl and returns the (tool, outcome) records.
 func recordFromAuditLog(t *testing.T, path string) []audit.Record {
 	t.Helper()
 	data, err := os.ReadFile(path)

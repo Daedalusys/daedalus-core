@@ -1,7 +1,10 @@
-// internal/fleet/batching.go:把 Plan 的目标机切成子批,并重算爆炸半径。
+// batching.go splits a Plan's target machines into sub-batches and recomputes
+// the blast radius.
 //
-// count 按台数切块;importance 按 support_level 分两批(supported 先、experimental 后,
-// 某档为空则不产生空批);custom 在 P0.5 显式未实现(报错而非静默退化成某一种)。
+// count chunks by machine count; importance splits into two batches by
+// support_level (supported first, experimental second; an empty group emits no
+// batch); custom is explicitly unimplemented and errors instead of silently
+// falling back to another strategy.
 package fleet
 
 import (
@@ -10,13 +13,14 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// Batch 是一个待跑子批:Index 自 0 连续递增,NodeIDs 为该批的 node_id 列表。
+// Batch is a pending sub-batch: Index runs contiguously from 0 and NodeIDs
+// holds the batch's node_id list.
 type Batch struct {
 	Index   int      `json:"index"`
 	NodeIDs []string `json:"node_ids"`
 }
 
-// SplitBatches 按 b 把 machines 切成子批。
+// SplitBatches splits machines into sub-batches according to b.
 func SplitBatches(machines []objectmodel.Machine, b objectmodel.Batching) ([]Batch, error) {
 	switch b.Strategy {
 	case objectmodel.BatchingCount:
@@ -32,7 +36,7 @@ func SplitBatches(machines []objectmodel.Machine, b objectmodel.Batching) ([]Bat
 	return nil, fmt.Errorf("fleet: batching.strategy 表外值 %q(P0.5 只做 count/importance)", b.Strategy)
 }
 
-// chunkBySize 按台数顺序切块。
+// chunkBySize chunks sequentially by machine count.
 func chunkBySize(machines []objectmodel.Machine, size int) []Batch {
 	out := []Batch{}
 	for start := 0; start < len(machines); start += size {
@@ -45,7 +49,7 @@ func chunkBySize(machines []objectmodel.Machine, size int) []Batch {
 	return out
 }
 
-// chunkByImportance 先 supported 后 experimental;某档为空则不产生空批。
+// chunkByImportance puts supported before experimental; an empty group emits no batch.
 func chunkByImportance(machines []objectmodel.Machine) []Batch {
 	var supported, experimental []objectmodel.Machine
 	for _, m := range machines {
@@ -65,7 +69,7 @@ func chunkByImportance(machines []objectmodel.Machine) []Batch {
 	return out
 }
 
-// machineIDs 取一批机器的 node_id 列表。
+// machineIDs returns the node_id list of one group of machines.
 func machineIDs(machines []objectmodel.Machine) []string {
 	out := make([]string, 0, len(machines))
 	for _, m := range machines {
@@ -74,9 +78,10 @@ func machineIDs(machines []objectmodel.Machine) []string {
 	return out
 }
 
-// ComputeBlastRadius 重算爆炸半径的声明值:台数 = 目标机数,按 intent 的资源 kind
-// 计数,最大风险 = intents 的最大风险。MaxDowntime 不由本函数推断(人审在提交时给),
-// 故留零值。
+// ComputeBlastRadius recomputes the declared blast radius: count = number of
+// target machines, breakdown counts intents by resource kind, and max risk is
+// the maximum risk across intents. MaxDowntime is not inferred here (human
+// review supplies it at submission), so it stays zero.
 func ComputeBlastRadius(intents []objectmodel.Intent, machines []objectmodel.Machine) objectmodel.BlastRadius {
 	breakdown := make(map[string]int, len(intents))
 	for _, in := range intents {

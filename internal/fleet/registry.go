@@ -1,13 +1,17 @@
-// internal/fleet/registry.go:控制面的被控节点名单(node registry)。
+// registry.go is the control plane's managed-node registry.
 //
-// 一行一 Node 落 <fleet root>/nodes.jsonl;写入走「读全量 → 覆盖同 node_id →
-// 临时文件 + os.Rename 原子替换」,权限 0600(含 cert fingerprint,不给他用户读)。
-// node_id 是控制面权威的唯一查询键;agent_id 是 agent 自报,只作参考。
+// One Node per line in <fleet root>/nodes.jsonl; writes do "read all → replace
+// same node_id → temp file + os.Rename atomic replace" with mode 0600 (it
+// carries cert fingerprints and is not readable by other users). node_id is the
+// control plane's authoritative unique lookup key; agent_id is agent-reported
+// reference data only.
 //
-// 身份与观测分家:nodes.jsonl 只管身份(声明字段 + 注册时间),last_seen 的刷新
-// 走 append-only 的 seen.log(见 seen.go),markSeen 因此不再整表重写。读侧把侧车
-// 折叠到身份表之上,Get/List 给出的仍是折叠后的最新 last_seen。崩溃语义:身份表
-// 原子替换、不丢;不 fsync 的 last_seen 可能丢最近的增量。
+// Identity and observation are split: nodes.jsonl holds identity only (declared
+// fields + registration time), while last_seen refreshes go to an append-only
+// seen.log (see seen.go), so markSeen no longer rewrites the whole table. The
+// read side folds the sidecar onto the identity table, so Get/List still return
+// the folded latest last_seen. Crash semantics: the identity table is atomically
+// replaced and never lost; the un-fsynced last_seen may lose recent increments.
 package fleet
 
 import (
@@ -24,18 +28,19 @@ import (
 )
 
 const (
-	// FleetDirEnv 覆盖 fleet 根目录;值必须绝对路径(相对或空值直接报错)。
+	// FleetDirEnv overrides the fleet root directory; the value must be absolute (relative or empty errors).
 	FleetDirEnv = "DAEDALUS_FLEET_DIR"
-	// FleetDirSystem 是镜像内 fleet 根目录。
+	// FleetDirSystem is the in-image fleet root directory.
 	FleetDirSystem = "/var/lib/daedalus/fleet"
-	// FleetDirHomeRel 是 $HOME 兜底相对路径。
+	// FleetDirHomeRel is the $HOME fallback relative path.
 	FleetDirHomeRel = ".local/share/daedalus/fleet"
 
-	// nodesFileName 是注册表文件名。
+	// nodesFileName is the registry file name.
 	nodesFileName = "nodes.jsonl"
 )
 
-// Node 是控制面对外的一个被控节点形状(node list 直接渲染,不再二次加工)。
+// Node is the control plane's outward shape for one managed node (node list
+// renders it directly without further processing).
 type Node struct {
 	NodeID           string                   `json:"node_id"`
 	AgentID          string                   `json:"agent_id"`
@@ -54,12 +59,13 @@ type Node struct {
 	LastSeenUnix     int64                    `json:"last_seen_unix"`
 }
 
-// Registry 是节点名单的句柄:持有已解析的 fleet 根目录。
+// Registry is a handle to the node registry: it holds the resolved fleet root.
 type Registry struct {
 	root string
 }
 
-// OpenRegistry 解析 fleet 根目录(env → 系统探测 → $HOME 兜底),相对路径 fail-closed。
+// OpenRegistry resolves the fleet root (env → system probe → $HOME fallback);
+// relative paths fail closed.
 func OpenRegistry() (*Registry, error) {
 	root, err := dirs.Dir(FleetDirEnv, FleetDirSystem, FleetDirHomeRel)
 	if err != nil {
@@ -68,19 +74,22 @@ func OpenRegistry() (*Registry, error) {
 	return &Registry{root: root}, nil
 }
 
-// Root 返回已解析的 fleet 根目录(plan 运行记录与注册表同根落盘)。
+// Root returns the resolved fleet root (plan run records and the registry share
+// this root).
 func (r *Registry) Root() string {
 	return r.root
 }
 
-// path 返回注册表文件路径。
+// path returns the registry file path.
 func (r *Registry) path() string {
 	return filepath.Join(r.root, nodesFileName)
 }
 
-// Put 写入或覆盖一个节点:同 node_id 后者胜;整表原子替换,不做行级追加。
-// 写入前先把观测侧车折叠进身份表,写完清空侧车 —— 折叠过的 last_seen 已经是
-// 身份表的一部分,侧车再留着只会让下一次读重复折叠。
+// Put writes or overwrites a node: same node_id, last writer wins; the whole
+// table is atomically replaced, never appended line-wise. Before writing, the
+// observation sidecar is folded into the identity table and cleared afterwards —
+// the folded last_seen is already part of the identity table, and keeping the
+// sidecar would only make the next read fold it again.
 func (r *Registry) Put(n Node) error {
 	if n.NodeID == "" {
 		return fmt.Errorf("fleet: Node.NodeID 为空:注册表以 node_id 为唯一键")
@@ -106,7 +115,8 @@ func (r *Registry) Put(n Node) error {
 	return r.resetSeen()
 }
 
-// Get 查一个节点;未注册返回 ok=false 且 err 为 nil(调用方靠 ok 区分,不靠 err)。
+// Get looks up a node; unregistered returns ok=false with a nil err (callers
+// distinguish via ok, not err).
 func (r *Registry) Get(nodeID string) (Node, bool, error) {
 	all, err := r.load()
 	if err != nil {
@@ -120,8 +130,9 @@ func (r *Registry) Get(nodeID string) (Node, bool, error) {
 	return Node{}, false, nil
 }
 
-// List 返回全部节点,按 node_id 升序(与写入次序无关);空注册表返回空切片
-// 而非 nil(下游按数组消费)。
+// List returns all nodes sorted by node_id ascending (independent of write
+// order); an empty registry returns an empty slice, not nil (downstream consumes
+// it as an array).
 func (r *Registry) List() ([]Node, error) {
 	all, err := r.load()
 	if err != nil {
@@ -131,8 +142,9 @@ func (r *Registry) List() ([]Node, error) {
 	return all, nil
 }
 
-// Delete 摘掉一个节点的行(node_id 轮换后旧行必须消失,否则同一台机会在
-// registry 里留下两条)。节点不存在时报错——静默成功会掩盖轮换的 bug。
+// Delete removes a node's row (an old row must disappear after a node_id
+// rotation, otherwise one machine leaves two registry entries). Deleting a
+// missing node errors — silent success would mask a rotation bug.
 func (r *Registry) Delete(nodeID string) error {
 	all, err := r.load()
 	if err != nil {
@@ -156,16 +168,20 @@ func (r *Registry) Delete(nodeID string) error {
 	return r.resetSeen()
 }
 
-// MarkSeen 追加一条 last_seen 观测;节点未注册时报错(不凭空造行)。
+// MarkSeen appends a last_seen observation; an unregistered node errors (no
+// invented rows).
 //
-// 身份表一个字节都不动:观测走 append-only 的侧车(见 seen.go),markSeen 因此
-// 是 O(1) 追加而不是整表读改写。崩溃可能丢最近的观测(侧车不 fsync),但节点
-// 身份不受影响。
+// The identity table is not touched at all: observations go to an append-only
+// sidecar (see seen.go), so markSeen is an O(1) append instead of a full
+// read-modify-write. A crash may lose recent observations (the sidecar does not
+// fsync), but node identity is unaffected.
 //
-// 这里读一遍身份表只为"未注册校验"(纯读、无 fsync):要再压这段 O(n) 成本就得
-// 上内存索引 / write-behind,那必须重新回答「崩溃时丢什么」,不在这条路径上顺手做。
+// Reading the identity table here serves only the "unregistered check" (pure
+// read, no fsync): reducing this O(n) cost further would require an in-memory
+// index / write-behind, which changes the "what does a crash lose" answer and is
+// not done opportunistically on this path.
 func (r *Registry) MarkSeen(nodeID string, unix int64) error {
-	// 读身份表只为"未注册校验"——观测本身不落在它里面。
+	// The identity table is read only for the "unregistered check"; observations do not land in it.
 	all, err := r.loadBase()
 	if err != nil {
 		return err
@@ -179,16 +195,19 @@ func (r *Registry) MarkSeen(nodeID string, unix int64) error {
 	return r.compactSeenIfNeeded(all)
 }
 
-// markSeenKnown 追加一条 last_seen 观测,**不读身份表**。
+// markSeenKnown appends a last_seen observation without reading the identity table.
 //
-// 契约:调用方必须已持有身份表快照(all),并且**已自行校验过** nodeID 已注册。
-// MarkSeen 的"未注册必须报错"是对外的 fail-fast 边界(谁都能调,故自己读表);
-// 热路径上的调用方(Scheduler.Run)已经在整批开始前一次 List() 里对每台机器做过
-// 未注册校验,再重放整张表纯属重复劳动 —— 一次 Plan 有 2n 次 markSeen,每次
-// 重放 n 行身份表,合计是二次曲线(issue #184)。
+// Contract: the caller must already hold an identity-table snapshot (all) and
+// must have verified that nodeID is registered. MarkSeen's "unregistered must
+// error" is the public fail-fast boundary (anyone can call it, so it reads the
+// table itself); the hot-path caller (Scheduler.Run) already verified every
+// machine during one List() before the batch started, so replaying the whole
+// table is pure duplicate work — a Plan has 2n markSeen calls, each replaying n
+// identity rows, which adds up to quadratic (issue #184).
 //
-// 观测侧的语义一字不减:追加不 fsync(崩溃只丢最近的 last_seen)、行数越过阈值
-// 仍压实成"每个被观测过的节点一行"、压实仍是原子替换。
+// Observation semantics are unchanged: appends do not fsync (a crash loses only
+// recent last_seen values), line count over the threshold still compacts to one
+// row per observed node, and compaction still replaces atomically.
 func (r *Registry) markSeenKnown(nodeID string, unix int64, all []Node) error {
 	if err := r.appendSeen(nodeID, unix); err != nil {
 		return err
@@ -196,11 +215,14 @@ func (r *Registry) markSeenKnown(nodeID string, unix int64, all []Node) error {
 	return r.compactSeenIfNeeded(all)
 }
 
-// compactSeenIfNeeded 只在侧车**字节数**够得着压实阈值时才去数行并压实。
+// compactSeenIfNeeded counts lines and compacts only when the sidecar's byte
+// size reaches the compaction threshold.
 //
-// 每行至少 1 字节 ⇒ 行数 ≤ 字节数,所以 size < 阈值时必然 lines < 阈值,
-// 不可能触发压实。热路径因此只剩一次 Stat,而不是把整个侧车读一遍数行;
-// 真要压实时仍走 compactSeen(同一套阈值口径、同一套原子替换)。
+// Each line is at least 1 byte ⇒ lines ≤ bytes, so size < threshold implies
+// lines < threshold and compaction cannot trigger. The hot path therefore costs
+// one Stat instead of reading the whole sidecar to count lines; when compaction
+// is actually due it still goes through compactSeen (same threshold rule, same
+// atomic replace).
 func (r *Registry) compactSeenIfNeeded(all []Node) error {
 	info, err := os.Stat(r.seenPath())
 	if err != nil {
@@ -215,8 +237,8 @@ func (r *Registry) compactSeenIfNeeded(all []Node) error {
 	return r.compactSeen(all)
 }
 
-// load 读出注册表全部节点(身份表 + 折叠后的观测);文件不存在视为空注册表
-// (合法初始态)。
+// load reads all registry nodes (identity table + folded observations); a
+// missing file is an empty registry (a valid initial state).
 func (r *Registry) load() ([]Node, error) {
 	all, err := r.loadBase()
 	if err != nil {
@@ -225,7 +247,8 @@ func (r *Registry) load() ([]Node, error) {
 	return r.foldSeen(all)
 }
 
-// loadBase 只读身份表(不折叠观测):写路径用它读出待改的行,读路径经 load 折叠。
+// loadBase reads the identity table only (without folding observations): write
+// paths use it to read rows to modify, read paths fold via load.
 func (r *Registry) loadBase() ([]Node, error) {
 	f, err := os.Open(r.path())
 	if err != nil {
@@ -258,7 +281,8 @@ func (r *Registry) loadBase() ([]Node, error) {
 	return out, nil
 }
 
-// store 原子落盘整个注册表:同目录临时文件 → fsync → rename 覆盖。
+// store atomically writes the whole registry: temp file in the same directory →
+// fsync → rename over the target.
 func (r *Registry) store(nodes []Node) error {
 	if err := os.MkdirAll(r.root, 0o755); err != nil {
 		return fmt.Errorf("fleet: 建 fleet 根目录 %s 失败: %w", r.root, err)
@@ -268,7 +292,7 @@ func (r *Registry) store(nodes []Node) error {
 		return fmt.Errorf("fleet: 建注册表临时文件失败: %w", err)
 	}
 	tmpName := tmp.Name()
-	defer os.Remove(tmpName) // rename 成功后此处是 no-op
+	defer os.Remove(tmpName) // no-op after a successful rename
 
 	w := bufio.NewWriter(tmp)
 	for _, n := range nodes {

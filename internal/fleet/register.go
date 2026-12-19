@@ -1,8 +1,11 @@
-// internal/fleet/register.go:控制面主动向 agent 发起 Register,把结果组装成节点行。
+// register.go has the control plane initiate Register toward the agent and
+// assemble the result into a node row.
 //
-// 控制面主动 outbound、agent 常驻 listen(spec §4.4):登记由控制面发起,被控端
-// 不开第二个入口。support_level 由 agent 自报的发行版/版本判定;自报缺失或落在
-// 矩阵外一律 experimental——分级诚实度:不知道就不打 supported。
+// The control plane dials outbound and the agent stays listening (spec §4.4):
+// registration is initiated by the control plane so the managed side opens no
+// second entry point. support_level is derived from the distro/version the
+// agent reports; missing or off-matrix reports are always experimental —
+// grading honesty: when in doubt, do not mark supported.
 package fleet
 
 import (
@@ -15,13 +18,14 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// RegisterOptions 是控制面登记一台节点时要写下的字段。
+// RegisterOptions holds the fields the control plane records when registering a node.
 //
-// ★ proto 缝:RegisterResponse 只回带 node_id 与 snapshot_capability,**不回带**
-// OS 信息(OsInfo 只在 RegisterRequest 上)。故 distro / version / hostname 只能
-// 由操作者经 CLI 提供;缺失时 support_level 记 experimental(分级诚实度:不知道
-// 就不打 supported),绝不臆造。要让控制面自动学到 OS 信息,需要 proto 在响应侧
-// 补字段(归 sdk#28 范围)。
+// ★ proto seam: RegisterResponse returns only node_id and snapshot_capability and
+// does NOT return OS info (OsInfo exists only on RegisterRequest). So distro /
+// version / hostname can only come from the operator via the CLI; when missing,
+// support_level is experimental (grading honesty: when in doubt, do not mark
+// supported), never fabricated. Learning OS info automatically on the control
+// plane requires adding response-side proto fields (tracked in sdk#28).
 type RegisterOptions struct {
 	AgentID       string
 	Kind          objectmodel.MachineKind
@@ -30,8 +34,8 @@ type RegisterOptions struct {
 	Hostname      string
 }
 
-// RegisterNode 向 cfg.Addr 处的 agent 发起 Register,组装出一行 Node。
-// 调用方负责用 ctx 或 cfg.CallTimeout 限定超时。
+// RegisterNode sends Register to the agent at cfg.Addr and assembles a Node row.
+// The caller bounds the timeout via ctx or cfg.CallTimeout.
 func RegisterNode(ctx context.Context, cfg DialConfig, opts RegisterOptions) (Node, error) {
 	if !opts.Kind.Valid() {
 		return Node{}, fmt.Errorf("fleet: 节点形态 %q 非法(只接受 atomic|agent)", opts.Kind)
@@ -55,8 +59,8 @@ func RegisterNode(ctx context.Context, cfg DialConfig, opts RegisterOptions) (No
 
 	level, err := SupportLevelFor(opts.Distro, opts.DistroVersion)
 	if err != nil {
-		// 操作者没给发行版/版本属"信息不足",不是误用:按 experimental 记录,
-		// 绝不因为不知道就打 supported。
+		// Missing distro/version from the operator is "insufficient information",
+		// not misuse: record experimental and never mark supported out of ignorance.
 		level = objectmodel.SupportLevelExperimental
 	}
 

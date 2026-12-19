@@ -1,8 +1,11 @@
-// internal/fleet/toolcall.go:控制面到节点的只读工具调用面(ListTools / CallTool)。
+// toolcall.go is the control plane's read-only tool-call surface toward nodes
+// (ListTools / CallTool).
 //
-// 两端契约:控制面只报告、不动手——本文件不提供任何修复动作,也不重试;放行判定
-// 全在节点侧(远程调用白名单 ∩ 插件自报 ReadOnlyHint),控制面只把参数原样透传、
-// 把结局归类。传输契约见 fleet 控制面设计稿 §4.4。
+// Contract between the two ends: the control plane reports only and never acts —
+// this file provides no remediation and no retries; allow decisions all live on
+// the node side (remote-call allowlist ∩ plugin-reported ReadOnlyHint), and the
+// control plane only passes arguments through verbatim and classifies the
+// outcome. See the fleet control-plane design §4.4 for the transport contract.
 package fleet
 
 import (
@@ -14,22 +17,23 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// ToolCallOutcome 是一次工具调用的结局:巡检据此决定这一条算「正常 / 被拒 /
-// 节点掉线 / 工具自己错」,四种结局在邮件里的措辞与后续处理都不同。
+// ToolCallOutcome is the outcome of one tool call: the patrol uses it to decide
+// whether this is "normal / denied / node unreachable / tool failed", and the
+// four outcomes differ in email wording and follow-up handling.
 type ToolCallOutcome int
 
 const (
-	// ToolCallOK:节点回了工具的正常输出。
+	// ToolCallOK: the node returned normal tool output.
 	ToolCallOK ToolCallOutcome = iota
-	// ToolCallDenied:节点的只读闸把它拒了(不在白名单 / 插件自报非只读 / 没开远程面)。
+	// ToolCallDenied: the node's read-only gate rejected it (not allowlisted / plugin reported non-read-only / remote surface disabled).
 	ToolCallDenied
-	// ToolCallNodeUnreachable:节点侧的问题——没注册、连不上、超时。
+	// ToolCallNodeUnreachable: node-side problem — unregistered, unreachable, or timed out.
 	ToolCallNodeUnreachable
-	// ToolCallToolFailed:工具自己失败(插件报业务错误,或 RPC 回了表外错误码)。
+	// ToolCallToolFailed: the tool itself failed (plugin business error, or RPC returned an off-table code).
 	ToolCallToolFailed
 )
 
-// String 返回结局的稳定词表(巡检的轮次记录与邮件直接消费)。
+// String returns the stable outcome vocabulary (consumed directly by patrol round records and emails).
 func (o ToolCallOutcome) String() string {
 	switch o {
 	case ToolCallOK:
@@ -44,11 +48,14 @@ func (o ToolCallOutcome) String() string {
 	return "unknown"
 }
 
-// ClassifyToolCall 把一次 CallTool 的回报映射进四种结局。纯函数:不碰网络。
+// ClassifyToolCall maps one CallTool result into the four outcomes. Pure
+// function: no network.
 //
-// 错误码分组与节点侧的真实语义对齐:节点拒(白名单 / 非只读 / 未配置远程面)回
-// PermissionDenied 或 FailedPrecondition;节点掉线回 Unavailable,调用方超时回
-// DeadlineExceeded;表外错误码(插件进程崩溃等)算工具失败。
+// Error-code groups align with real node-side semantics: node rejection
+// (allowlist / non-read-only / remote surface unconfigured) returns
+// PermissionDenied or FailedPrecondition; node offline returns Unavailable, and
+// caller timeout returns DeadlineExceeded; off-table codes (plugin process
+// crash, etc.) count as tool failure.
 func ClassifyToolCall(resp *agentv1.CallToolResponse, err error) ToolCallOutcome {
 	if err != nil {
 		switch status.Code(err) {
@@ -60,7 +67,7 @@ func ClassifyToolCall(resp *agentv1.CallToolResponse, err error) ToolCallOutcome
 			return ToolCallToolFailed
 		}
 	}
-	// 既无响应也无错误是协议异常:绝不能当成功——巡检会把空内容当证据。
+	// Neither response nor error is a protocol anomaly: never count it as success — patrol would treat empty content as evidence.
 	if resp == nil {
 		return ToolCallToolFailed
 	}
@@ -70,21 +77,24 @@ func ClassifyToolCall(resp *agentv1.CallToolResponse, err error) ToolCallOutcome
 	return ToolCallOK
 }
 
-// ToolCaller 是巡检链路里控制面唯一碰得到的工具调用面。
+// ToolCaller is the only tool-call surface the control plane touches in the
+// patrol chain.
 //
-// 每次调用都重新走 Registry.Get → Dial → RPC → 关连接:节点可能刚重新注册换了
-// 地址,长连接会把这层错位藏起来;只读调用频率低,建连成本不重要。
+// Every call re-runs Registry.Get → Dial → RPC → close: a node may have just
+// re-registered with a new address, which a long-lived connection would hide;
+// read-only calls are infrequent, so connection cost does not matter.
 type ToolCaller struct {
-	// Registry 是节点名单,目标地址从节点行取。
+	// Registry is the node registry; the target address comes from the node row.
 	Registry *Registry
-	// Dial 是建连注入缝:生产走 DialConfigFromEnv() 装配出的 mTLS Dial,
-	// 测试走 bufconn 假 server。
+	// Dial is the connection injection seam: production uses the mTLS Dial
+	// assembled from DialConfigFromEnv(), tests use a bufconn fake server.
 	Dial func(ctx context.Context, addr string) (agentv1.AgentServiceClient, func() error, error)
-	// CallTimeout 是单次 RPC 的时限;零值回落 defaultCallTimeout(与工作 RPC 同口径)。
+	// CallTimeout is the per-RPC timeout; zero falls back to defaultCallTimeout (same rule as work RPCs).
 	CallTimeout time.Duration
 }
 
-// NewToolCaller 装配生产形态:凭证路径来自环境变量,地址按节点行覆盖。
+// NewToolCaller assembles the production form: credential paths come from the
+// environment and the address is overridden per node row.
 func NewToolCaller(r *Registry) *ToolCaller {
 	return &ToolCaller{
 		Registry: r,
@@ -96,8 +106,10 @@ func NewToolCaller(r *Registry) *ToolCaller {
 	}
 }
 
-// ListTools 取节点允许被远程调用的工具清单。过滤(白名单 ∩ 插件自报只读)由节点侧
-// 完成,控制面原样返回——这里再判一次就是第二个策略事实源。
+// ListTools returns the tools the node allows remote calls to. Filtering
+// (allowlist ∩ plugin-reported read-only) happens on the node side and the
+// control plane returns it verbatim — re-checking here would create a second
+// policy source of truth.
 func (c *ToolCaller) ListTools(ctx context.Context, nodeID string) ([]agentv1.ToolDescriptor, error) {
 	client, closer, err := c.connect(ctx, nodeID)
 	if err != nil {
@@ -112,11 +124,13 @@ func (c *ToolCaller) ListTools(ctx context.Context, nodeID string) ([]agentv1.To
 	if err != nil {
 		return nil, err
 	}
-	// proto 的 repeated message 是指针切片,对外的形状用值切片:下游(网关)按值
-	// 持有描述符,不必到处判空;空元素直接丢弃(不是合法工具描述符)。
+	// Proto's repeated message is a pointer slice; the outward shape uses a
+	// value slice so downstream (gateway) holds descriptors by value without nil
+	// checks everywhere; nil elements are dropped (not valid tool descriptors).
 	//
-	// 逐字段构造而不是解引用复制:proto 消息内含互斥量,值拷贝会连锁一起复制
-	// (go vet copylocks),副本的 proto 内部状态也与原件不一致。
+	// Construct field by field instead of dereference-copying: proto messages
+	// contain a mutex, so a value copy copies the lock too (go vet copylocks)
+	// and the copy's internal proto state diverges from the original.
 	raw := resp.GetTools()
 	tools := make([]agentv1.ToolDescriptor, 0, len(raw))
 	for _, d := range raw {
@@ -134,10 +148,12 @@ func (c *ToolCaller) ListTools(ctx context.Context, nodeID string) ([]agentv1.To
 	return tools, nil
 }
 
-// CallTool 调一次只读工具;argumentsJSON 原样透传,节点侧按插件自己的策略判。
+// CallTool calls a read-only tool once; argumentsJSON is passed through
+// verbatim and the node side decides by the plugin's own policy.
 //
-// (响应, nil) 表示 RPC 通了——插件业务错误在响应的 IsError 里,不在 error 里;
-// (nil, err) 表示没拿到响应,err 的错误码保留节点语义,交给 ClassifyToolCall 归类。
+// (response, nil) means the RPC succeeded — plugin business errors live in the
+// response's IsError, not in error; (nil, err) means no response, and err's code
+// keeps node semantics for ClassifyToolCall to classify.
 func (c *ToolCaller) CallTool(ctx context.Context, nodeID, pluginID, toolName, argumentsJSON string) (*agentv1.CallToolResponse, error) {
 	client, closer, err := c.connect(ctx, nodeID)
 	if err != nil {
@@ -155,9 +171,10 @@ func (c *ToolCaller) CallTool(ctx context.Context, nodeID, pluginID, toolName, a
 	})
 }
 
-// connect 是 ListTools / CallTool 共用的前段:取节点 → 建连。节点侧的问题(没注册 /
-// 没有地址 / 连不上)带 Unavailable 语义,底层原因留在文案里给运维看(证书、端口、
-// 地址哪个坏了);装配缺失这类误用报 Internal。
+// connect is the shared prefix of ListTools / CallTool: get node → connect.
+// Node-side problems (unregistered / no address / unreachable) carry
+// Unavailable semantics with the underlying cause in the message for operators
+// (certificate, port, or address); wiring misuse reports Internal.
 func (c *ToolCaller) connect(ctx context.Context, nodeID string) (agentv1.AgentServiceClient, func() error, error) {
 	if c == nil || c.Registry == nil {
 		return nil, nil, status.Error(codes.Internal, "fleet: ToolCaller 未装配 Registry")
@@ -181,7 +198,7 @@ func (c *ToolCaller) connect(ctx context.Context, nodeID string) (agentv1.AgentS
 		return nil, nil, status.Errorf(codes.Unavailable, "fleet: 连接节点 %s(%s)失败: %v", nodeID, node.Addr, err)
 	}
 	if client == nil {
-		// Dial 回了非 nil closer 时必须关掉:连接已经建起来却没人用,放着就是泄漏。
+		// When Dial returns a non-nil closer it must be closed: the connection was established and unused, so leaving it leaks.
 		if closer != nil {
 			_ = closer()
 		}
@@ -193,7 +210,7 @@ func (c *ToolCaller) connect(ctx context.Context, nodeID string) (agentv1.AgentS
 	return client, closer, nil
 }
 
-// callContext 给一次 RPC 套上超时(零值回落 defaultCallTimeout)。
+// callContext bounds one RPC with a timeout (zero falls back to defaultCallTimeout).
 func (c *ToolCaller) callContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	timeout := c.CallTimeout
 	if timeout <= 0 {
