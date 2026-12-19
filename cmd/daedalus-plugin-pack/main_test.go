@@ -1,4 +1,4 @@
-// daedalus-plugin-pack CLI 的端到端测试:直接调用 run(),断言退出码与输出。
+// End-to-end tests for the daedalus-plugin-pack CLI: call run() directly and assert exit codes and output.
 package main
 
 import (
@@ -11,7 +11,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/plugin"
 )
 
-// buildSmokePluginDir 构造最小 native 插件目录并返回根路径。
+// buildSmokePluginDir builds a minimal native plugin directory and returns its root path.
 func buildSmokePluginDir(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
@@ -43,7 +43,7 @@ func buildSmokePluginDir(t *testing.T) string {
 	return root
 }
 
-// TestCLI_PackThenVerify 走通 CLI 的两种模式:打包 → 校验通过并打印摘要。
+// TestCLI_PackThenVerify walks both CLI modes: pack -> verify passes and prints the summary.
 func TestCLI_PackThenVerify(t *testing.T) {
 	src := buildSmokePluginDir(t)
 	out := filepath.Join(t.TempDir(), "smoke.daedalus")
@@ -67,7 +67,7 @@ func TestCLI_PackThenVerify(t *testing.T) {
 	}
 }
 
-// TestCLI_UsageErrors 锁定用法错误退出码 2:互斥旗标、缺参、无参。
+// TestCLI_UsageErrors pins usage-error exit code 2: mutually exclusive flags, missing args, no args.
 func TestCLI_UsageErrors(t *testing.T) {
 	tests := []struct {
 		name string
@@ -87,7 +87,7 @@ func TestCLI_UsageErrors(t *testing.T) {
 	}
 }
 
-// TestCLI_VerifyRuntimeFailure 校验不存在的包/坏 zip → 退出码 1。
+// TestCLI_VerifyRuntimeFailure: verifying a missing bundle / broken zip -> exit code 1.
 func TestCLI_VerifyRuntimeFailure(t *testing.T) {
 	bad := filepath.Join(t.TempDir(), "broken.zip")
 	if err := os.WriteFile(bad, []byte("not a zip"), 0o644); err != nil {
@@ -104,8 +104,8 @@ func TestCLI_VerifyRuntimeFailure(t *testing.T) {
 	}
 }
 
-// runCapture 执行 run() 并捕获 stdout(输出走 os.Stdout 的替身不可行,
-// 因此 run 的签名接收 *os.File,这里用管道重定向)。
+// runCapture executes run() and captures stdout (run takes *os.File, so this
+// redirects through a pipe).
 func runCapture(t *testing.T, argv []string) (int, string) {
 	t.Helper()
 	r, w, err := os.Pipe()

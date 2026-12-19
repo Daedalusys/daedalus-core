@@ -9,7 +9,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/policy"
 )
 
-// cmdOwnership 实现子命令(ownership get <kind>/<name>,查询模式)。
+// cmdOwnership implements the subcommand (ownership get <kind>/<name>, query mode).
 func cmdOwnership(stdout, stderr io.Writer, args []string) int {
 	if len(args) < 2 || args[0] != "get" {
 		fmt.Fprintln(stderr, "usage: daedalus-host ownership get <kind>/<name>")

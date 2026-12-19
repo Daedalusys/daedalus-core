@@ -9,12 +9,14 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// recoveryFor 只在 dirty 且已有成功落地的节点时给出本地恢复线索——控制面
-// 不代执行远程回滚(proto v1 没有 rollback RPC,回滚是本地的)。
+// recoveryFor returns local recovery hints only for dirty plans that already have
+// nodes with landed changes -- the control plane never executes remote rollbacks
+// (proto v1 has no rollback RPC; rollback is local).
 //
-// 线索按**节点形态**分支:daedalus-tx 只装在 atomic 镜像里,给 agent 节点那条
-// 命令等于指向一套它根本没有的工具。旧运行记录没有 node_kind(读成空串)按
-// atomic 处理,保持既有命令逐字不变。
+// Hints branch by **node shape**: daedalus-tx is installed only in atomic images,
+// so giving that command to an agent node points at a tool it does not have. Old
+// run records have no node_kind (read as empty string) and are treated as atomic,
+// keeping the existing command byte-identical.
 func recoveryFor(status string, results []planResult) []planRecovery {
 	out := []planRecovery{}
 	if status != string(objectmodel.PlanStatusDirty) {
@@ -37,9 +39,10 @@ func recoveryFor(status string, results []planResult) []planRecovery {
 	return out
 }
 
-// agentRecoveryCommand 给 agent 节点上的**已落地**变更一条人工恢复线索。
-// agent 侧按 kind 划定回滚点:file 有单文件快照可还原,package / service 没有
-// 自动还原手段(spec §2),只能指回包管理器 / 服务管理器。
+// agentRecoveryCommand gives a manual recovery hint for a **landed** change on an
+// agent node. The agent side defines rollback points by kind: file has a single-file
+// snapshot to restore; package / service have no automatic restore (spec §2) and
+// can only point back at the package/service manager.
 func agentRecoveryCommand(intentKind string) string {
 	switch intentKind {
 	case string(objectmodel.KindPackage):
@@ -47,16 +50,18 @@ func agentRecoveryCommand(intentKind string) string {
 	case string(objectmodel.KindService):
 		return "在目标机上用 systemctl 停掉对应单元,细节见 agent 审计日志"
 	case string(objectmodel.KindFile):
-		// 这条线索只出现在「本节点已成功落地、Plan 因别的节点转 dirty」时,
-		// 所以不能说"已还原"——agent 改成功之后并没有回滚,只是 apply 前留了
-		// 单文件快照。人要知道的是怎么把它拷回去。
+		// This hint only appears when this node already landed successfully and the Plan
+		// turned dirty because of another node, so it must not say "restored" -- the agent
+		// did not roll back after the change succeeded, it only kept a single-file snapshot
+		// before apply. What a human needs to know is how to copy it back.
 		return "该文件在 apply 前已由 agent 快照(路径见 agent 审计日志),需回退时在目标机上把快照拷回原路径"
 	}
 	return "该变更在 agent 上没有自动还原手段,细节见 agent 审计日志"
 }
 
-// protoResultWord 把 proto 枚举名归一成 SDK 侧冻结的小写词表
-// (APPLY_INTENT_RESULT_SUCCESS → success),与 objectmodel 的跨语言契约同源。
+// protoResultWord normalizes proto enum names into the SDK's frozen lowercase
+// vocabulary (APPLY_INTENT_RESULT_SUCCESS -> success), sharing the cross-language
+// contract with objectmodel.
 func protoResultWord(name interface{ String() string }) string {
 	return strings.ToLower(strings.TrimPrefix(name.String(), "APPLY_INTENT_RESULT_"))
 }

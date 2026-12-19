@@ -1,12 +1,13 @@
-// cmdPlan 实现 plan submit / plan status / plan advance —— 控制面唯一的跨机入口。
+// cmdPlan implements plan submit / plan status / plan advance -- the control plane's only cross-machine entry point.
 //
-// 退出码:0 提交并执行完成(状态在 JSON 里,complete/dirty 都算"提交成功"),
-// 1 运行期失败,2 用法错误。
+// Exit codes: 0 submitted and execution finished (state is in the JSON; complete/dirty both count as "submitted"),
+// 1 runtime failure, 2 usage error.
 //
-// ★ 恢复边界:proto v1 只有五个 RPC,**没有** rollback RPC,回滚是本地的
-// (spec §7.3 C1)。故暂停后的三条人审路径里,skip / force 由控制面实现,
-// roll back 只**渲染**每台已成功节点的本地 `daedalus-tx rollback <tx_id>` 命令
-// 交给人执行 —— 控制面不代执行远程回滚。
+// Recovery boundary: proto v1 has only five RPCs and **no** rollback RPC; rollback is local
+// (spec §7.3 C1). So of the three post-pause human-review paths, skip / force are implemented
+// by the control plane, while roll back only **renders** each successful node's local
+// `daedalus-tx rollback <tx_id>` command for a human to run -- the control plane never
+// executes remote rollbacks.
 package main
 
 import (
@@ -27,18 +28,18 @@ import (
 )
 
 const (
-	// planRecordFile 是运行记录文件名(与 nodes.jsonl 同根,append-only)。
+	// planRecordFile is the run record filename (same root as nodes.jsonl, append-only).
 	planRecordFile = "plans.jsonl"
-	// planRunTimeout 是 submit/advance 整体执行的兜底超时。
+	// planRunTimeout is the fallback timeout for overall submit/advance execution.
 	planRunTimeout = 10 * time.Minute
-	// planUsage 是 plan 子命令的用法文本。
+	// planUsage is the usage text for the plan subcommand.
 	planUsage = "usage: daedalus-host plan submit <plan.json> [--max-downtime <dur>]\n" +
 		"       daedalus-host plan status <plan-id>\n" +
 		"       daedalus-host plan advance <plan-id> (--skip <node-id> | --force)"
 )
 
-// planStatusOutput 是 plan submit/status/advance 的 stdout 契约(单行 JSON,
-// 字段名是消费方按字面解析的线上形状)。
+// planStatusOutput is the stdout contract for plan submit/status/advance (single-line
+// JSON; field names are the wire shape consumers parse literally).
 type planStatusOutput struct {
 	PlanID   string         `json:"plan_id"`
 	Status   string         `json:"status"`
@@ -48,9 +49,11 @@ type planStatusOutput struct {
 	Recovery []planRecovery `json:"recovery"`
 }
 
-// planResult 是单条 (intent, node) 的落地记录。NodeKind / IntentKind 是恢复线索
-// 的依据:节点形态决定还原手段(agent 侧没有 daedalus-tx),intent 种类决定给哪种
-// 恢复动作。旧记录缺这两个字段时按空值读入,恢复线索退回既有行为。
+// planResult is the landing record for one (intent, node). NodeKind / IntentKind are
+// the basis for recovery hints: node shape decides the restore method (agent side has
+// no daedalus-tx), intent kind decides which recovery action to give. Old records
+// missing these two fields read as empty values and recovery hints fall back to the
+// previous behavior.
 type planResult struct {
 	NodeID     string `json:"node_id"`
 	IntentID   string `json:"intent_id"`
@@ -62,29 +65,30 @@ type planResult struct {
 	Message    string `json:"message"`
 }
 
-// planRecovery 是 dirty 时的本地恢复线索(控制面不代执行)。
+// planRecovery is a local recovery hint when dirty (the control plane does not execute it).
 type planRecovery struct {
 	NodeID  string `json:"node_id"`
 	TxID    string `json:"tx_id"`
 	Command string `json:"command"`
 }
 
-// planRecord 是 plans.jsonl 的一行:完整 Plan(续跑要用)+ 该次运行的对外形状。
+// planRecord is one line of plans.jsonl: full Plan (needed for continuation) + the outward shape of that run.
 type planRecord struct {
 	Plan objectmodel.Plan `json:"plan"`
 	Run  planStatusOutput `json:"run"`
 }
 
-// fleetFlags 是控制面子命令的极简旗标解析结果。
+// fleetFlags is the minimal flag-parse result for control-plane subcommands.
 type fleetFlags struct {
 	strs  map[string]string
 	bools map[string]bool
 	rest  []string
 }
 
-// parseFleetFlags 解析控制面子命令的参数:支持 `--name value` 与 `--name=value`
-// 出现在**位置参数前后**(用法钉的是 `<addr> --agent-id <id>` 这种形态,标准库
-// flag 在遇到首个位置参数即停止解析,用不了)。未知旗标一律拒。
+// parseFleetFlags parses control-plane subcommand args: supports `--name value` and
+// `--name=value` appearing **before or after positional args** (usage pins shapes like
+// `<addr> --agent-id <id>`, and the standard library flag stops at the first positional,
+// so it cannot be used). Unknown flags are always rejected.
 func parseFleetFlags(args []string, strNames, boolNames []string) (fleetFlags, error) {
 	isStr := make(map[string]bool, len(strNames))
 	for _, n := range strNames {
@@ -128,7 +132,7 @@ func parseFleetFlags(args []string, strNames, boolNames []string) (fleetFlags, e
 	return f, nil
 }
 
-// cmdPlan 分派 plan 子命令。
+// cmdPlan dispatches plan subcommands.
 func cmdPlan(stdout, stderr io.Writer, args []string) int {
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, planUsage)
@@ -148,7 +152,7 @@ func cmdPlan(stdout, stderr io.Writer, args []string) int {
 	}
 }
 
-// cmdPlanSubmit 读 Plan JSON → 校验 → 执行 → 落运行记录 → 打印状态形状。
+// cmdPlanSubmit reads Plan JSON -> validates -> executes -> persists run record -> prints status shape.
 func cmdPlanSubmit(stdout, stderr io.Writer, args []string) int {
 	f, err := parseFleetFlags(args, []string{"max-downtime"}, nil)
 	if err != nil {
@@ -214,7 +218,7 @@ func cmdPlanSubmit(stdout, stderr io.Writer, args []string) int {
 	return exitOK
 }
 
-// cmdPlanStatus 打印该 plan-id 的最新一次运行(append-only,最后一行即最新态)。
+// cmdPlanStatus prints the latest run for this plan-id (append-only: the last line is the latest state).
 func cmdPlanStatus(stdout, stderr io.Writer, args []string) int {
 	if len(args) != 1 {
 		fmt.Fprintln(stderr, "usage: daedalus-host plan status <plan-id>")
@@ -232,12 +236,12 @@ func cmdPlanStatus(stdout, stderr io.Writer, args []string) int {
 		return exitRuntime
 	}
 	if !found {
-		// 未知 plan-id 是运行期失败(1),不是用法错误(2)。
+		// Unknown plan-id is a runtime failure (1), not a usage error (2).
 		fmt.Fprintf(stderr, "daedalus-host plan status: 未知 plan-id %s\n", planID)
 		controlPlaneAudit("host_plan_status", map[string]string{"plan_id": planID}, exitRuntime)
 		return exitRuntime
 	}
-	// recovery 是派生字段:读侧重算,保证无论谁写了这份记录都给出同一条契约。
+	// recovery is a derived field: recomputed on read so whichever side wrote the record yields the same contract.
 	rec.Run.Recovery = recoveryFor(rec.Run.Status, rec.Run.Results)
 	rec.Run.normalize()
 	fmt.Fprintln(stdout, mustJSON(rec.Run))
@@ -245,8 +249,9 @@ func cmdPlanStatus(stdout, stderr io.Writer, args []string) int {
 	return exitOK
 }
 
-// cmdPlanAdvance 是 spec §4.3 的人在环恢复:--skip 接受某节点的持久失败并把它
-// 从待跑批次摘掉;--force 不摘任何节点,强行续跑。两者都只对 dirty/paused 有效。
+// cmdPlanAdvance is the spec §4.3 human-in-the-loop recovery: --skip accepts a node's
+// persistent failure and removes it from pending batches; --force removes no node and
+// forces continuation. Both are valid only for dirty/paused plans.
 func cmdPlanAdvance(stdout, stderr io.Writer, args []string) int {
 	f, err := parseFleetFlags(args, []string{"skip"}, []string{"force"})
 	if err != nil {
@@ -275,7 +280,7 @@ func cmdPlanAdvance(stdout, stderr io.Writer, args []string) int {
 		return exitRuntime
 	}
 	if prev.Run.Status != string(objectmodel.PlanStatusDirty) && prev.Run.Status != string(objectmodel.PlanStatusPaused) {
-		// 非 dirty/paused 的 Plan 不需要人介入:拒绝而不是"顺手再跑一遍"。
+		// A non-dirty/paused Plan needs no human intervention: reject instead of "just run it again".
 		fmt.Fprintf(stderr, "daedalus-host plan advance: plan %s 当前 status=%s,只有 dirty/paused 才需要人介入\n",
 			planID, prev.Run.Status)
 		controlPlaneAudit("host_plan_advance", map[string]string{"plan_id": planID, "status": prev.Run.Status}, exitUsage)
@@ -325,7 +330,7 @@ func cmdPlanAdvance(stdout, stderr io.Writer, args []string) int {
 			return exitRuntime
 		}
 		nextOut := renderRun(run)
-		// 子跑干净且整张 Plan 都收尾了才算 complete;仍有半成功/未跑的机器就还是 dirty。
+		// Only when the sub-run is clean and the whole Plan has settled does it count as complete; machines still partial/unrun keep it dirty.
 		if nextOut.Status == string(objectmodel.PlanStatusComplete) && planAllSettled(prev.Plan, append(merged.Results, nextOut.Results...)) {
 			merged.Status = string(objectmodel.PlanStatusComplete)
 		} else {
@@ -347,7 +352,7 @@ func cmdPlanAdvance(stdout, stderr io.Writer, args []string) int {
 	return exitOK
 }
 
-// renderRun 把一次运行渲染成 stdout 契约;空集一律 [] 而非 null(下游按数组消费)。
+// renderRun renders one run into the stdout contract; empty sets are always [] rather than null (downstream consumes arrays).
 func renderRun(run *fleet.PlanRun) planStatusOutput {
 	out := planStatusOutput{
 		PlanID:  run.Plan.ID,
@@ -376,7 +381,7 @@ func renderRun(run *fleet.PlanRun) planStatusOutput {
 	return out
 }
 
-// normalize 把空集合统一成 [](下游按数组消费:null 会让 jq 与 shell 脚本出错)。
+// normalize normalizes empty collections to [] (downstream consumes arrays: null breaks jq and shell scripts).
 func (o *planStatusOutput) normalize() {
 	if o.Batches == nil {
 		o.Batches = []fleet.Batch{}
@@ -389,7 +394,7 @@ func (o *planStatusOutput) normalize() {
 	}
 }
 
-// markSkippedResults 把该节点名下所有结果标成人已接受。
+// markSkippedResults marks all results under that node as accepted by a human.
 func markSkippedResults(results []planResult, nodeID string) []planResult {
 	if nodeID == "" {
 		return results
@@ -404,9 +409,9 @@ func markSkippedResults(results []planResult, nodeID string) []planResult {
 	return out
 }
 
-// machineOfIntentID 取 intent_id(<plan_id>/<machine_id>/<intent 下标>)里的机器段。
-// 用 intent_id 而非结果的 node_id 认机器:node_id 会在 re-register 后轮换,
-// 而 intent_id 里的 machine_id 恒为 Plan 里的原值。
+// machineOfIntentID extracts the machine segment from intent_id (<plan_id>/<machine_id>/<intent index>).
+// It uses intent_id rather than the result's node_id because node_id rotates after re-register,
+// while machine_id in intent_id is always the original value from the Plan.
 func machineOfIntentID(intentID string) string {
 	parts := strings.Split(intentID, "/")
 	if len(parts) < 3 {
@@ -415,11 +420,12 @@ func machineOfIntentID(intentID string) string {
 	return parts[len(parts)-2]
 }
 
-// planPendingMachines 返回**还没有任何成功落地**的目标机(保持 Plan 原顺序)。
+// planPendingMachines returns target machines with **no successful landing yet** (preserving Plan order).
 //
-// 已经部分成功的机器**不进**待跑集:objectmodel.Plan 的 intents 作用于所有目标机,
-// 无法只重跑其中一条,整机重跑会把已成功的 intent 再应用一遍(重复副作用 +
-// 重复 intent_id)。这类机器要由人显式 skip 或本地 rollback 收尾。
+// Partially successful machines **do not enter** the pending set: objectmodel.Plan's intents apply to
+// all target machines and cannot rerun just one, so rerunning the whole machine reapplies already
+// successful intents (duplicate side effects + duplicate intent_id). Such machines must be finished
+// by an explicit human skip or local rollback.
 func planPendingMachines(plan objectmodel.Plan, results []planResult) []objectmodel.Machine {
 	successBy := make(map[string]int, len(plan.Machines))
 	for _, r := range results {
@@ -436,8 +442,9 @@ func planPendingMachines(plan objectmodel.Plan, results []planResult) []objectmo
 	return out
 }
 
-// planAllSettled 报告每台目标机都"已收尾":全部 intent 成功,或该机的结果已被
-// 人显式接受(skipped-by-human)。有任何一台既没跑完也没被接受 → 还没收尾。
+// planAllSettled reports every target machine is "settled": all intents succeeded, or that
+// machine's results were explicitly accepted by a human (skipped-by-human). Any machine neither
+// finished nor accepted -> not settled.
 func planAllSettled(plan objectmodel.Plan, results []planResult) bool {
 	successes := make(map[string]int, len(plan.Machines))
 	accepted := make(map[string]bool, len(plan.Machines))
@@ -459,7 +466,7 @@ func planAllSettled(plan objectmodel.Plan, results []planResult) bool {
 	return true
 }
 
-// removeMachine 从机器列表里摘掉一台(不存在则原样返回)。
+// removeMachine removes one machine from the list (unchanged when absent).
 func removeMachine(machines []objectmodel.Machine, nodeID string) []objectmodel.Machine {
 	out := make([]objectmodel.Machine, 0, len(machines))
 	for _, m := range machines {
@@ -471,7 +478,7 @@ func removeMachine(machines []objectmodel.Machine, nodeID string) []objectmodel.
 	return out
 }
 
-// isPlanMachine 报告 node_id 是否是该 Plan 的目标机之一。
+// isPlanMachine reports whether node_id is one of the Plan's target machines.
 func isPlanMachine(plan objectmodel.Plan, nodeID string) bool {
 	for _, m := range plan.Machines {
 		if m.MachineID == nodeID {
@@ -481,12 +488,12 @@ func isPlanMachine(plan objectmodel.Plan, nodeID string) bool {
 	return false
 }
 
-// planCtx 给一次 Plan 执行套上兜底超时;调用方必须 defer cancel。
+// planCtx applies a fallback timeout to one Plan execution; callers must defer cancel.
 func planCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), planRunTimeout)
 }
 
-// appendPlanRecord 追加一行运行记录(append-only:人介入几次就留几行)。
+// appendPlanRecord appends one run record line (append-only: each human intervention leaves one line).
 func appendPlanRecord(root string, rec planRecord) error {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return err
@@ -506,7 +513,7 @@ func appendPlanRecord(root string, rec planRecord) error {
 	return f.Sync()
 }
 
-// lastPlanRecord 取该 plan-id 的最后一行(最新态);文件不存在视为"还没提交过"。
+// lastPlanRecord takes the last line for this plan-id (latest state); a missing file means "never submitted".
 func lastPlanRecord(root, planID string) (planRecord, bool, error) {
 	f, err := os.Open(filepath.Join(root, planRecordFile))
 	if err != nil {
@@ -528,7 +535,7 @@ func lastPlanRecord(root, planID string) (planRecord, bool, error) {
 		}
 		var rec planRecord
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			// 运行记录损坏即 fail-closed:不能拿半截记录当最新态。
+			// A corrupted run record is fail-closed: a partial record must not be treated as the latest state.
 			return planRecord{}, false, fmt.Errorf("运行记录行损坏: %w", err)
 		}
 		if rec.Plan.ID == planID {
@@ -542,7 +549,7 @@ func lastPlanRecord(root, planID string) (planRecord, bool, error) {
 	return last, found, nil
 }
 
-// mustJSON 渲染单行 JSON(所有字段都是可序列化类型,失败是不可能的编程错误)。
+// mustJSON renders single-line JSON (all fields are serializable; failure is an impossible programming error).
 func mustJSON(v any) string {
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -551,8 +558,9 @@ func mustJSON(v any) string {
 	return string(b)
 }
 
-// controlPlaneAudit 落一条控制面审计:与 hostAudit 同一哈希链,args 换成
-// plan/node 语义的键值(dir/id 是插件宿主的形状,对控制面不适用)。
+// controlPlaneAudit writes one control-plane audit entry: same hash chain as hostAudit,
+// with args using plan/node semantic keys (dir/id is the plugin-host shape and does not
+// apply to the control plane).
 func controlPlaneAudit(tool string, fields map[string]string, code int) {
 	outcome := "success"
 	switch code {

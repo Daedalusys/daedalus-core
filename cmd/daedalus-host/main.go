@@ -1,23 +1,24 @@
-// Command daedalus-host 是 Daedalus 的插件宿主 CLI:发现/检视/校验/审计。
+// Command daedalus-host is Daedalus's plugin host CLI: discover/inspect/verify/audit.
 //
-// ★ 安全边界:宿主不是任何 MCP 服务器的父进程。
-// run-plugin / render-unit 只**打印**由 manifest 构造的启动命令 / systemd
-// ExecStart 片段;真正的进程父是 systemd,它按渲染出的 ExecStart 直接执行
-// 服务器二进制,并保留每服务的 DynamicUser/Landlock/seccomp/LoadCredential
-// drop-in 沙箱语义。宿主进程自身绝不 spawn 子进程。
+// Security boundary: the host is not the parent of any MCP server.
+// run-plugin / render-unit only **print** the launch command / systemd ExecStart
+// fragment constructed from the manifest; the real parent is systemd, which
+// executes the server binary directly via the rendered ExecStart and preserves
+// each service's DynamicUser/Landlock/seccomp/LoadCredential drop-in sandbox
+// semantics. The host process itself never spawns child processes.
 //
-// 用法:
+// Usage:
 //
-//	daedalus-host list [-dir <插件目录>]
-//	daedalus-host inspect <id> [-dir <插件目录>]
-//	daedalus-host verify <id> [-dir <插件目录>]
-//	daedalus-host run-plugin <id> [-dir <插件目录>] [-- 追加参数...]
-//	daedalus-host render-unit <id> [-dir <插件目录>]
+//	daedalus-host list [-dir <plugin dir>]
+//	daedalus-host inspect <id> [-dir <plugin dir>]
+//	daedalus-host verify <id> [-dir <plugin dir>]
+//	daedalus-host run-plugin <id> [-dir <plugin dir>] [-- extra args...]
+//	daedalus-host render-unit <id> [-dir <plugin dir>]
 //	daedalus-host bootc {status|switch <imgref> --digest sha256:<hex>|rollback} [--yes]
 //
-// 插件目录默认 /opt/daedalus/plugins(镜像内构建期内建),可被环境变量
-// DAEDALUS_PLUGIN_DIR 或 -dir 旗标覆盖(旗标优先)。
-// 退出码:0 成功,1 运行期/校验失败,2 用法错误。
+// The plugin dir defaults to /opt/daedalus/plugins (built into the image at build
+// time) and can be overridden by DAEDALUS_PLUGIN_DIR or the -dir flag (flag wins).
+// Exit codes: 0 success, 1 runtime/verification failure, 2 usage error.
 package main
 
 import (
@@ -33,25 +34,26 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/version"
 )
 
-// 退出码与 daedalus 家族 CLI 对齐:0 成功,1 运行期,2 用法错误。
+// Exit codes match the daedalus CLI family: 0 success, 1 runtime, 2 usage error.
 const (
 	exitOK      = 0
 	exitRuntime = 1
 	exitUsage   = 2
 )
 
-// DefaultPluginDir 是镜像内插件根目录(构建期内建,无运行时安装)。
+// DefaultPluginDir is the in-image plugin root (built at image build, no runtime install).
 const DefaultPluginDir = "/opt/daedalus/plugins"
 
-// EnvPluginDir 覆盖默认插件目录(开发态用);-dir 旗标又优先于环境变量。
+// EnvPluginDir overrides the default plugin dir (for dev); the -dir flag takes precedence over the env var.
 const EnvPluginDir = "DAEDALUS_PLUGIN_DIR"
 
-// hostIdentity 写入审计日志的调用者身份。
+// hostIdentity is the caller identity written to the audit log.
 const hostIdentity = "daedalus-host"
 
-// usage 返回 -h/--help 与用法错误时打印的帮助文本(列全子命令,含非父进程声明)。
-// 文案经 i18n.T 按 locale 取值,en_US/zh_CN 双语;{0} 填版本号。
-// i18n key: host.usage.prefix / host.usage.body(locales json 为单一事实源)。
+// usage returns the help text printed for -h/--help and usage errors (lists all
+// subcommands, including the non-parent statement). Text comes from i18n.T per
+// locale, bilingual en_US/zh_CN; {0} is filled with the version.
+// i18n keys: host.usage.prefix / host.usage.body (locale json is the single source of truth).
 func usage() string {
 	return i18n.T("host.usage.prefix") + i18n.T("host.usage.body", version.Version)
 }
@@ -60,9 +62,9 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-// run 解析全局旗标、分派子命令,返回退出码。stdout/stderr 注入以便测试捕获。
+// run parses global flags, dispatches subcommands, and returns the exit code. stdout/stderr are injected for test capture.
 func run(argv []string, stdout, stderr io.Writer) int {
-	i18n.Init() // locale 一次定死(LC_ALL > LANG > en_US),全部用户可见文案经 i18n.T。
+	i18n.Init() // i18n.Init() fixes the locale once (LC_ALL > LANG > en_US); all user-visible text goes through i18n.T.
 	rest, dirFlag, err := splitDirFlag(argv)
 	if err != nil {
 		fmt.Fprintf(stderr, "daedalus-host: %v\n", err)
@@ -95,19 +97,20 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		hostAudit("host_rescue_vnc", pluginDir, "", code)
 		return code
 	case "node":
-		// 控制面被控节点名单(审计在子命令内部按 list/add 分别落)。
+		// Control-plane managed node list (audit is written inside the subcommand per list/add).
 		return cmdNode(stdout, stderr, args)
 	case "plan":
-		// 跨机 Plan 的提交/查询/人在环恢复(审计同理按子命令落)。
+		// Cross-machine Plan submit/query/human-in-loop recovery (audit likewise per subcommand).
 		return cmdPlan(stdout, stderr, args)
 	case "bootc":
-		// 本机 bootc 部署管理(只读状态 / 切换 / 回滚);写操作要 --yes,语义见 bootc.go。
-		// 特权动作与 rescue 同一条纪律:直接做、但必须留审计(拒绝也留痕)。
+		// Local bootc deployment management (read-only status / switch / rollback); writes
+		// require --yes, semantics in bootc.go. Privileged actions follow the same discipline
+		// as rescue: do them directly, but always audit (denials also leave a trace).
 		code := cmdBootc(stdout, stderr, args)
 		hostAudit("host_bootc", pluginDir, bootcAuditTarget(args), code)
 		return code
 	case "mcp-config":
-		// 按本机插件目录生成外部 AI 客户端的 MCP 配置(只读;不 spawn、不落文件)。
+		// Generate external AI client MCP config from the local plugin dir (read-only; no spawn, no files written).
 		code := cmdMcpConfig(stdout, stderr, args, pluginDir)
 		hostAudit("host_mcp_config", pluginDir, "", code)
 		return code
@@ -120,19 +123,20 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		}
 		if id == "" {
 			fmt.Fprintf(stderr, "daedalus-host: %s: %s\n", cmd, i18n.T("host.error.missing_id"))
-			// 空 id 也是被拒的调用:与 parse 失败/非法 id/多余参数各拒绝分支
-			// 同一纪律,必须先落 denied 审计再退出(证据边界不容漏记)。
+			// An empty id is also a denied call: same discipline as parse failure/invalid id/
+			// extra args rejection branches, a denied audit must be written before exiting
+			// (the evidence boundary must not miss records).
 			hostAudit("host_"+auditSlug(cmd), pluginDir, "", exitUsage)
 			return exitUsage
 		}
 		tool := "host_" + auditSlug(cmd)
-		// 只有 run-plugin 接受 `--` 追加参数;其余子命令给 tail 即用法错误。
+		// Only run-plugin accepts trailing args after `--`; other subcommands given tail args return a usage error.
 		if len(tail) > 0 && cmd != "run-plugin" {
 			fmt.Fprintf(stderr, "daedalus-host: %s: %s\n", cmd, i18n.T("host.error.extra_args"))
 			hostAudit(tool, pluginDir, id, exitUsage)
 			return exitUsage
 		}
-		// id 注入防线:文法非法 '../' 等一律拒绝,绝不用它拼路径。
+		// id injection defense: invalid grammar such as '../' is always rejected and never used to build paths.
 		if !plugin.ValidID(id) {
 			fmt.Fprintf(stderr, "daedalus-host: %s: %s\n", cmd, i18n.T("host.error.invalid_id", id))
 			hostAudit(tool, pluginDir, id, exitUsage)
@@ -159,7 +163,7 @@ func run(argv []string, stdout, stderr io.Writer) int {
 	}
 }
 
-// splitDirFlag 从任意位置抽出 -dir/--dir <value>(子命令后置旗标也接受)。
+// splitDirFlag extracts -dir/--dir <value> from any position (flags after the subcommand are also accepted).
 func splitDirFlag(argv []string) (rest []string, dir string, err error) {
 	rest = make([]string, 0, len(argv))
 	for i := 0; i < len(argv); i++ {
@@ -177,7 +181,7 @@ func splitDirFlag(argv []string) (rest []string, dir string, err error) {
 	return rest, dir, nil
 }
 
-// parseIDArgs 取出 <id> 位置参数,并支持 `-- extra...` 形式的追加参数(run-plugin)。
+// parseIDArgs extracts the <id> positional arg and supports trailing args in the form `-- extra...` (run-plugin).
 func parseIDArgs(args []string) (id string, tail []string, err error) {
 	for i, a := range args {
 		if a == "--" {
@@ -196,7 +200,7 @@ func parseIDArgs(args []string) (id string, tail []string, err error) {
 	return args[0], nil, nil
 }
 
-// resolvePluginDir 应用旗标 > 环境变量 > 镜像默认值的优先级。
+// resolvePluginDir applies priority flag > env var > image default.
 func resolvePluginDir(flagVal string) string {
 	if flagVal != "" {
 		return flagVal
@@ -207,15 +211,15 @@ func resolvePluginDir(flagVal string) string {
 	return DefaultPluginDir
 }
 
-// auditSlug 把子命令名映射为审计工具名后缀(run-plugin → run_plugin)。
+// auditSlug maps a subcommand name to the audit tool-name suffix (run-plugin -> run_plugin).
 func auditSlug(cmd string) string {
 	return strings.ReplaceAll(cmd, "-", "_")
 }
 
-// hostAudit best-effort 追加一条哈希链审计:identity=daedalus-host,
-// tool=host_<command>,args 记录插件目录与 id,结果映射退出码
-// (0→success,1→error,2→denied)。任何写失败都静默忽略——
-// 审计是尽力而为,绝不能反过来拖垮宿主子命令。
+// hostAudit appends a hash-chain audit entry best-effort: identity=daedalus-host,
+// tool=host_<command>, args records the plugin dir and id, outcome maps the exit
+// code (0->success, 1->error, 2->denied). Any write failure is silently ignored --
+// audit is best-effort and must never take down host subcommands.
 func hostAudit(tool, pluginDir, id string, code int) {
 	outcome := "success"
 	switch code {
@@ -226,10 +230,10 @@ func hostAudit(tool, pluginDir, id string, code int) {
 	}
 	argsJSON := marshalArgs(map[string]string{"dir": pluginDir, "id": id})
 	v, err := audit.ParseValue(string(argsJSON))
-	if err != nil { // map[string]string 序列化必为合法 JSON;兜底原始字符串。
+	if err != nil { // map[string]string serialization is always valid JSON; fall back to raw string.
 		v = audit.NewString(string(argsJSON))
 	}
-	_, _ = audit.LogAudit(audit.Entry{ // 错误静默丢弃(尽力而为)。
+	_, _ = audit.LogAudit(audit.Entry{ // errors are silently dropped (best-effort).
 		Identity: hostIdentity,
 		Tool:     tool,
 		Args:     v,

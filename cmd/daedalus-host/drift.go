@@ -16,8 +16,8 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/state"
 )
 
-// cmdDrift 实现子命令(drift,扫描 desiredview 与 state.jsonl 比对)。
-// 签名沿用 host main dispatch:`cmdXxx(stdout, stderr, args) int`。
+// cmdDrift implements the subcommand (drift, scanning desiredview and comparing
+// against state.jsonl). The signature follows host main dispatch: cmdXxx(stdout, stderr, args) int.
 func cmdDrift(stdout, stderr io.Writer, args []string) int {
 	fs := flag.NewFlagSet("drift", flag.ContinueOnError)
 	kindF := fs.String("kind", "", "filter by kind")
@@ -82,15 +82,15 @@ func cmdDrift(stdout, stderr io.Writer, args []string) int {
 	return exitOK
 }
 
-// indexState 把 state.Read 的扁平列表索引为 map[Kind]map[string]ServiceState;
-// 同一 (kind, name) 多次出现时取 ObservedAt 最晚的(state 是 append-only 缓存)。
+// indexState indexes the flat state.Read list as map[Kind]map[string]ServiceState;
+// when (kind, name) appears multiple times, keep the latest ObservedAt (state is an append-only cache).
 func indexState(entries []state.StateEntry) map[objectmodel.Kind]map[string]objectmodel.ServiceState {
 	out := map[objectmodel.Kind]map[string]objectmodel.ServiceState{}
 	lastSeen := map[objectmodel.Kind]map[string]time.Time{}
 	for _, e := range entries {
 		var st objectmodel.ServiceState
 		if err := json.Unmarshal(e.Payload, &st); err != nil {
-			continue // 损坏行静默跳过(design RF4)
+			continue // silently skip corrupted lines (design RF4)
 		}
 		if out[objectmodel.Kind(e.Kind)] == nil {
 			out[objectmodel.Kind(e.Kind)] = map[string]objectmodel.ServiceState{}

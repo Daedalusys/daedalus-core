@@ -30,7 +30,7 @@ func TestCmdController_Start_ExitsClean(t *testing.T) {
 	go func() {
 		done <- cmdController(&stdout, &stderr, []string{"start", "--poll-interval=50ms"})
 	}()
-	// 给 informer 跑几个 tick 后 SIGTERM 终止。
+	// Let the informer run a few ticks, then terminate with SIGTERM.
 	time.Sleep(200 * time.Millisecond)
 	_ = syscall.Kill(syscall.Getpid(), syscall.SIGTERM)
 	select {
@@ -43,9 +43,9 @@ func TestCmdController_Start_ExitsClean(t *testing.T) {
 	}
 }
 
-// 单元里写的 ExecStart argv 必须能被本二进制的旗标集解析。
-// 这条钉住 daedalus-host-controller.service 与 CLI 的一致性:
-// 单元路径/旗标任一漂移,本测即红。
+// The ExecStart argv in the unit must parse against this binary's flag set.
+// This pins consistency between daedalus-host-controller.service and the CLI:
+// drift in either the unit path or flags turns this test red.
 func TestControllerUnit_ExecStartParsesAgainstFlagSet(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "files", "system", "usr",
 		"lib", "systemd", "system", "daedalus-host-controller.service"))
@@ -65,7 +65,6 @@ func TestControllerUnit_ExecStartParsesAgainstFlagSet(t *testing.T) {
 	if fields[0] != "/usr/local/bin/daedalus-host" {
 		t.Errorf("ExecStart 二进制应为 /usr/local/bin/daedalus-host, got %q", fields[0])
 	}
-	// fields = [bin, "controller", "start", flags...]
 	if len(fields) < 3 || fields[1] != "controller" || fields[2] != "start" {
 		t.Fatalf("ExecStart 子命令形态异常: %v", fields)
 	}

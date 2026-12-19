@@ -1,7 +1,8 @@
 package main
 
-// 本文件钉住 daedalus-patrol 的子命令分发与退出码:用法错误走 2、运行期错误走 1、
-// 成功走 0,--help 永远 0。清单用 testdata/ 的夹具,不依赖镜像里的 /etc/daedalus。
+// This file pins daedalus-patrol's subcommand dispatch and exit codes: usage
+// errors exit 2, runtime errors 1, success 0, and --help always 0. Checklist
+// cases use fixtures under testdata/ and do not depend on /etc/daedalus in the image.
 
 import (
 	"bytes"
@@ -144,8 +145,10 @@ func TestRun_Dispatch(t *testing.T) {
 }
 
 func TestRun_UnregisteredNodeFailsButRecordsFinding(t *testing.T) {
-	// 节点未注册就是节点不可达:本轮按运行期失败退出,但巡检级发现必须落盘 ——
-	// 「这台机器这轮没查成」也要有证据。SMTP 未配置,投递失败同样在本轮暴露。
+	// An unregistered node is an unreachable node: this round exits as a runtime
+	// failure, but the patrol-level finding must still land on disk -- "this machine
+	// was not checked this round" needs evidence too. SMTP is unconfigured, and
+	// delivery failure is exposed the same way.
 	t.Setenv("DAEDALUS_FLEET_DIR", t.TempDir())
 	roundRoot := t.TempDir()
 
@@ -177,7 +180,7 @@ func TestRun_UnregisteredNodeFailsButRecordsFinding(t *testing.T) {
 	}
 }
 
-// node_timeout 的上限是硬边界:超过它 systemd 会在收尾前把整轮杀掉。
+// The node_timeout upper bound is a hard boundary: exceeding it makes systemd kill the whole round before wrap-up.
 func TestNodeTimeout_Bounds(t *testing.T) {
 	cases := []struct {
 		in      string
@@ -204,8 +207,9 @@ func TestNodeTimeout_Bounds(t *testing.T) {
 	}
 }
 
-// 单元里的 TimeoutStartSec 与 CLI 的 unitStartTimeout 是两处手抄的数值:
-// 漂了之后现场表现是「正常轮次被 systemd 杀掉」,而不是配置错误。
+// TimeoutStartSec in the unit and the CLI's unitStartTimeout are two hand-copied
+// values: drift shows up in the field as "a normal round killed by systemd", not
+// as a configuration error.
 func TestUnitTimeoutMatchesNodeTimeoutCap(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "files", "system", "usr", "lib", "systemd", "system", "daedalus-patrol.service"))
 	if err != nil {
@@ -220,7 +224,7 @@ func TestUnitTimeoutMatchesNodeTimeoutCap(t *testing.T) {
 	if unitRaw == "" {
 		t.Fatal("单元文件里找不到 TimeoutStartSec=")
 	}
-	// systemd 的时间单位写成 min;time.ParseDuration 认 m。
+	// systemd spells the time unit min; time.ParseDuration recognizes m.
 	unit, err := time.ParseDuration(strings.ReplaceAll(unitRaw, "min", "m"))
 	if err != nil {
 		t.Fatalf("解析单元 TimeoutStartSec=%q 失败: %v", unitRaw, err)

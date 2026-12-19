@@ -1,16 +1,18 @@
 //go:build !demo
 
-// paths.go: prod 构建(默认,无 build tag)的路径常量。
-// 所有路径在编译期写死为镜像内安装位;demo 构建(-tags demo)
-// 由 paths_demo.go 接管同名变量,从本地 dev 配置解析路径。
+// paths.go: path constants for prod builds (default, no build tag).
+// All paths are baked to the in-image installation locations at compile time;
+// demo builds (-tags demo) let paths_demo.go take over the same variables and
+// resolve paths from the local dev config.
 package main
 
-// denoBinary 是镜像内 Deno 运行时的固定路径(65-ai-safety.sh 安装位)。
+// denoBinary is the fixed in-image path of the Deno runtime (installed by 65-ai-safety.sh).
 var denoBinary = "/usr/local/bin/deno"
 
-// devPrefix 是 demo 模式的 dev 根前缀;prod 恒为空串(路径不做改写)。
+// devPrefix is the dev root prefix in demo mode; in prod it is always empty (no path rewriting).
 var devPrefix = ""
 
-// devMode 是编译期常量:prod 恒为 false,buildStartTokens 里的重写分支
-// 被编译器常量折叠整体消除,prod 行为与历史版本完全一致。
+// devMode is a compile-time constant: always false in prod, so the rewrite branch
+// in buildStartTokens is constant-folded away and prod behavior is identical to
+// historical releases.
 const devMode = false

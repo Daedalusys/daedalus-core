@@ -1,8 +1,8 @@
 //go:build demo
 
-// paths_demo_test.go: 仅在 `-tags demo` 时编译,覆盖 dev 路径配置加载
-// 与 buildStartTokens 的镜像路径改写语义(改写仅命中 /opt/daedalus 与
-// /usr/local/bin 两个前缀,普通路径原样保留)。
+// paths_demo_test.go: compiled only with `-tags demo`, covering dev path config
+// loading and buildStartTokens image-path rewrite semantics (rewrite only hits the
+// /opt/daedalus and /usr/local/bin prefixes; ordinary paths are preserved).
 package main
 
 import (
@@ -14,7 +14,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/plugin"
 )
 
-// writeDevToml 在 path 处写入一份最小 daedalus-dev.toml,供各用例复用。
+// writeDevToml writes a minimal daedalus-dev.toml at path for reuse by cases.
 func writeDevToml(t *testing.T, path, prefix, deno string) {
 	t.Helper()
 	content := "Prefix = \"" + prefix + "\"\n"
@@ -26,8 +26,8 @@ func writeDevToml(t *testing.T, path, prefix, deno string) {
 	}
 }
 
-// TestLoadDevPaths_FromEnv 验证 $DAEDALUS_DEV_PATHS 指向绝对路径配置文件时,
-// loadDevPaths 读取成功且 Prefix/Deno 字段原样返回。
+// TestLoadDevPaths_FromEnv verifies that when $DAEDALUS_DEV_PATHS points to an
+// absolute config file, loadDevPaths succeeds and returns Prefix/Deno unchanged.
 func TestLoadDevPaths_FromEnv(t *testing.T) {
 	cfgFile := filepath.Join(t.TempDir(), "daedalus-dev.toml")
 	writeDevToml(t, cfgFile, "/tmp/devroot", "/tmp/devroot/usr/local/bin/deno")
@@ -45,8 +45,8 @@ func TestLoadDevPaths_FromEnv(t *testing.T) {
 	}
 }
 
-// TestLoadDevPaths_CwdSearch 验证未设环境变量时,loadDevPaths 从 cwd
-// 向上逐级查找 daedalus-dev.toml(配置放在父目录,子目录作为 cwd 命中)。
+// TestLoadDevPaths_CwdSearch verifies that without the env var, loadDevPaths
+// searches upwards from cwd for daedalus-dev.toml (config in parent dir, subdir as cwd hits).
 func TestLoadDevPaths_CwdSearch(t *testing.T) {
 	root := t.TempDir()
 	writeDevToml(t, filepath.Join(root, devPathsFileName), "/tmp/cwdroot", "")
@@ -66,8 +66,9 @@ func TestLoadDevPaths_CwdSearch(t *testing.T) {
 	}
 }
 
-// TestLoadDevPaths_NotFound 验证环境变量为空且各级目录都没有配置文件时,
-// loadDevPaths 返回非 nil error(fail-closed,绝不静默退化为 prod 行为)。
+// TestLoadDevPaths_NotFound verifies that when the env var is empty and no ancestor
+// has the config file, loadDevPaths returns a non-nil error (fail-closed, never
+// silently degrades to prod behavior).
 func TestLoadDevPaths_NotFound(t *testing.T) {
 	t.Setenv("DAEDALUS_DEV_PATHS", "")
 	t.Chdir(t.TempDir())
@@ -77,10 +78,10 @@ func TestLoadDevPaths_NotFound(t *testing.T) {
 	}
 }
 
-// TestBuildStartTokens_DemoRewritesEntrypoint 验证 deno 插件的 entrypoint
-// 中镜像路径被改写到 devPrefix 下:deno 二进制、/opt/daedalus、
-// /usr/local/bin/daedalus-audit 全部落到 /tmp/devroot;裸路径形态消失;
-// 普通路径 /home 不受改写影响。
+// TestBuildStartTokens_DemoRewritesEntrypoint verifies that image paths in a deno
+// plugin's entrypoint are rewritten under devPrefix: deno binary, /opt/daedalus, and
+// /usr/local/bin/daedalus-audit all land under /tmp/devroot; the bare path form is gone;
+// ordinary path /home is unaffected.
 func TestBuildStartTokens_DemoRewritesEntrypoint(t *testing.T) {
 	devPrefix = "/tmp/devroot"
 	denoBinary = "/tmp/devroot/usr/local/bin/deno"
@@ -107,9 +108,9 @@ func TestBuildStartTokens_DemoRewritesEntrypoint(t *testing.T) {
 			t.Errorf("cmdLine 缺少 %q:\n%s", want, cmdLine)
 		}
 	}
-	// 改写后的 token 是 /tmp/devroot/opt/daedalus,/home;裸形态
-	// "=/opt/daedalus" 必须消失(注意 "/opt/daedalus," 本身是替换结果的
-	// 子串,不能作为判据),普通路径 /home 原样保留。
+	// The rewritten token is /tmp/devroot/opt/daedalus,/home; the bare form
+	// "=/opt/daedalus" must disappear (note "/opt/daedalus," itself is a substring of the
+	// replacement result and cannot be the criterion), and ordinary path /home stays as-is.
 	if strings.Contains(cmdLine, "=/opt/daedalus") {
 		t.Errorf("cmdLine 仍含未改写的裸 /opt/daedalus 形态:\n%s", cmdLine)
 	}
@@ -118,8 +119,9 @@ func TestBuildStartTokens_DemoRewritesEntrypoint(t *testing.T) {
 	}
 }
 
-// TestBuildStartTokens_DemoNativeEntrypoint 验证 native 插件的 entrypoint
-// 同样经过改写管线;无镜像路径时改写是 no-op,tokens 逐元素原样。
+// TestBuildStartTokens_DemoNativeEntrypoint verifies native plugin entrypoints go
+// through the same rewrite pipeline; with no image paths the rewrite is a no-op and
+// tokens are element-wise unchanged.
 func TestBuildStartTokens_DemoNativeEntrypoint(t *testing.T) {
 	devPrefix = "/tmp/devroot"
 	t.Cleanup(func() { devPrefix = "" })

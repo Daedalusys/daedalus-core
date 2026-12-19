@@ -1,21 +1,25 @@
 package main
 
-// cmdBootc 实现 daedalus 本体的 bootc 部署管理子命令:
+// cmdBootc implements the bootc deployment management subcommands for daedalus itself:
 //
-//	daedalus-host bootc status [--json]                      只读,json 透传
+//	daedalus-host bootc status [--json]                      read-only, JSON passthrough
 //	daedalus-host bootc switch <imgref> --digest sha256:<hex> [--yes]
 //	daedalus-host bootc rollback [--yes]
 //
-// ★ 写操作双重闸:必须 --yes 才动手,否则只打印 `would run: …` 并以用法错误
-// (退出码 2)结束;switch 还必须给出 `--digest sha256:<64 位小写 hex>`,把
-// 镜像钉死到具体摘要 —— 只给 tag 的切换等于"你看过 A、装的是 B",tag 会漂。
-// `--yes` 只跳过"打印计划"这一步,不会顺带跳过 digest 校验或超时。
+// Write operations have a double gate: --yes is required to act, otherwise only
+// `would run: …` is printed and the command ends with a usage error (exit 2);
+// switch must also provide `--digest sha256:<64 lowercase hex>`, pinning the image
+// to a specific digest -- a tag-only switch means "you inspected A, installed B",
+// since tags drift. `--yes` only skips the "print plan" step and never skips
+// digest validation or the timeout.
 //
-// ★ 特权的把关方式与 rescue 一致:操作直接在宿主二进制里做,靠 root + 单元
-// 沙箱兜底,不走 confirm_token(那是给 AI 提案用的通道)。v1 不做 agent 通道:
-// 不加 objectmodel Kind、不动 SDK、不改 fleet。
+// Privileged gating matches rescue: the operation runs directly in the host binary,
+// guarded by root + the unit sandbox, not confirm_token (that channel is for AI
+// proposals). v1 has no agent channel: no new objectmodel Kind, no SDK change,
+// no fleet change.
 //
-// 超时:只读探测 60s,写操作(可能拉镜像)900s,一律 exec.CommandContext。
+// Timeouts: read-only probes 60s, write operations (may pull images) 900s, always
+// via exec.CommandContext.
 
 import (
 	"bytes"
@@ -30,22 +34,23 @@ import (
 	"time"
 )
 
-// bootcStatusTimeout / bootcWriteTimeout 声明为变量只为让测试缩短它们
-// (超时是真防线,不是装饰);生产值是固定常量,不接受任何外部输入覆盖。
+// bootcStatusTimeout / bootcWriteTimeout are variables only so tests can shorten
+// them (timeouts are a real defense, not decoration); production values are fixed
+// defaults and accept no external override.
 var (
 	bootcStatusTimeout = 60 * time.Second
 	bootcWriteTimeout  = 900 * time.Second
 )
 
-// bootcSubcommands 是帮助文本与分发实现共用的子命令清单(测试钉防漂移)。
+// bootcSubcommands is the subcommand list shared by help text and dispatch (tests pin it against drift).
 var bootcSubcommands = []string{"status", "switch", "rollback"}
 
-// digestPattern 是 switch 唯一接受的摘要形态。大写 hex 也不收:bootc 自己
-// 区分大小写,放宽只会把问题推迟到执行期。
+// digestPattern is the only digest shape switch accepts. Uppercase hex is rejected
+// too: bootc is case-sensitive, and relaxing this only defers the problem to runtime.
 var digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
-// bootcUsage 是 bootc 子家族的帮助文本(刻意不进 i18n locales:那份
-// host.usage.body 属 SDK 仓,本改动不跨仓)。
+// bootcUsage is the help text for the bootc subfamily (deliberately outside i18n
+// locales: host.usage.body belongs to the SDK repo, and this change stays in-repo).
 func bootcUsage() string {
 	return "usage: daedalus-host bootc {" + strings.Join(bootcSubcommands, "|") + "}\n\n" +
 		"  status [--json]                                  只读:打印 bootc status --json 原文\n" +
@@ -56,7 +61,7 @@ func bootcUsage() string {
 		"非 root 时 status 可能报权限错误,用 `sudo daedalus-host bootc status`。\n"
 }
 
-// cmdBootc 分发 status / switch / rollback。签名与 cmdRescue 同风格。
+// cmdBootc dispatches status / switch / rollback. Signature follows cmdRescue's style.
 func cmdBootc(stdout, stderr io.Writer, args []string) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, bootcUsage())
@@ -79,8 +84,8 @@ func cmdBootc(stdout, stderr io.Writer, args []string) int {
 	}
 }
 
-// bootcAuditTarget 把子命令名放进审计 args 的 id 字段(bootc 没有插件 id;
-// 记下是哪类特权动作,事后才追得回来)。
+// bootcAuditTarget puts the subcommand name into the audit args id field (bootc
+// has no plugin id; recording which privileged action happened allows later tracing).
 func bootcAuditTarget(args []string) string {
 	if len(args) == 0 {
 		return ""
@@ -88,9 +93,10 @@ func bootcAuditTarget(args []string) string {
 	return args[0]
 }
 
-// bootcStatus:只读,把 `bootc status --json` 的 stdout 原样写出去。
-// v1 只支持 json(输出格式不随 bootc 版本漂移);权限不足时给 sudo 提示,
-// 不把 stderr 吞掉、也不静默退化成"空结果"。
+// bootcStatus is read-only and writes `bootc status --json` stdout verbatim.
+// v1 supports json only (output format does not drift with bootc versions); on
+// insufficient permission it gives a sudo hint without swallowing stderr or
+// silently degrading to an "empty result".
 func bootcStatus(stdout, stderr io.Writer, args []string) int {
 	for _, a := range args {
 		if a != "--json" {
@@ -111,12 +117,13 @@ func bootcStatus(stdout, stderr io.Writer, args []string) int {
 	return exitOK
 }
 
-// errBootcTimeout 是超时哨兵:文案与判定同源,避免靠字符串匹配认超时。
+// errBootcTimeout is the timeout sentinel: message and detection share one source, avoiding string matching to detect timeouts.
 var errBootcTimeout = errors.New("bootc 调用超时")
 
-// runBootc 是 bootc 子命令的唯一执行出口:exec.CommandContext + 超时。
-// 返回 stdout/stderr 原文与子进程错误(超时、二进制缺失、非零退出都算错误,
-// 由调用方决定文案与退出码)。`args` 全部由本文件构造,无外部拼接面。
+// runBootc is the sole execution exit for bootc subcommands: exec.CommandContext
+// + timeout. It returns raw stdout/stderr and the subprocess error (timeout, missing
+// binary, non-zero exit all count as errors; the caller decides wording and exit
+// code). `args` are all constructed in this file, with no external concatenation surface.
 func runBootc(timeout time.Duration, args ...string) (stdout, stderr string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -131,8 +138,9 @@ func runBootc(timeout time.Duration, args ...string) (stdout, stderr string, err
 	return outBuf.String(), errBuf.String(), err
 }
 
-// bootcExitCode 把子进程错误映射成宿主退出码:子进程自己给出的正码原样透传
-// (脚本侧能区分用法错误与运行失败),其余(找不到二进制 / 被超时杀掉)归为 1。
+// bootcExitCode maps subprocess errors to host exit codes: positive codes from the
+// subprocess pass through verbatim (scripts can distinguish usage errors from runtime
+// failures); everything else (binary not found / killed by timeout) maps to 1.
 func bootcExitCode(err error) int {
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
@@ -143,7 +151,7 @@ func bootcExitCode(err error) int {
 	return exitRuntime
 }
 
-// reportBootcFailure 打印失败原因,并对两类高频病因给可操作提示。
+// reportBootcFailure prints the failure reason and actionable hints for two frequent causes.
 func reportBootcFailure(stderr io.Writer, err error, timeout time.Duration, what string) {
 	fmt.Fprintf(stderr, "bootc %s: %v\n", what, err)
 	switch {
@@ -154,8 +162,9 @@ func reportBootcFailure(stderr io.Writer, err error, timeout time.Duration, what
 	}
 }
 
-// needsRootHint:bootc 报权限类错误时要给 sudo 提示。bootc 的措辞随版本变,
-// 只认三类高频关键词;宁可漏判(用户仍看到原始 stderr)也不误判。
+// needsRootHint: give a sudo hint when bootc reports permission-class errors. bootc
+// wording changes across versions; match only three high-frequency keywords, preferring
+// a missed hint (the user still sees raw stderr) over a false positive.
 func needsRootHint(stderrText string) bool {
 	low := strings.ToLower(stderrText)
 	for _, s := range []string{"root", "permission denied", "not permitted", "operation not permitted"} {
@@ -166,9 +175,10 @@ func needsRootHint(stderrText string) bool {
 	return false
 }
 
-// extractBootedDeployment 只取稳定字段:deployments 里 booted=true 的 id,
-// 退路是 status.booted.image。解析不出来返回空串(由调用方转成人工确认提示),
-// 绝不拿它做业务判断。
+// extractBootedDeployment takes only stable fields: the id with booted=true in
+// deployments, falling back to status.booted.image. Returns empty string when
+// unparseable (caller turns that into a manual confirmation prompt); never used for
+// business decisions.
 func extractBootedDeployment(raw []byte) string {
 	var doc struct {
 		Deployments []struct {
@@ -192,10 +202,10 @@ func extractBootedDeployment(raw []byte) string {
 	return doc.Status.Booted.Image
 }
 
-// bootcSwitch 实现 `switch <imgref> --digest sha256:<hex> [--yes]`。
+// bootcSwitch implements `switch <imgref> --digest sha256:<hex> [--yes]`.
 //
-// 闸门顺序刻意固定:先做参数/digest 校验,再看 --yes —— `--yes` 只跳过"打印
-// 计划",绝不允许它把校验或超时一起跳过去。
+// Gate order is deliberately fixed: parameter/digest validation first, then --yes --
+// `--yes` only skips "print plan" and is never allowed to skip validation or timeout too.
 func bootcSwitch(stdout, stderr io.Writer, args []string) int {
 	var (
 		ref    string
@@ -263,7 +273,7 @@ func bootcSwitch(stdout, stderr io.Writer, args []string) int {
 	return reportBootedDeployment(stdout, stderr)
 }
 
-// bootcRollback 实现 `rollback [--yes]`。无 --yes 时只打印计划。
+// bootcRollback implements `rollback [--yes]`. Without --yes it only prints the plan.
 func bootcRollback(stdout, stderr io.Writer, args []string) int {
 	yes := false
 	for _, a := range args {
@@ -290,16 +300,18 @@ func bootcRollback(stdout, stderr io.Writer, args []string) int {
 	return reportBootedDeployment(stdout, stderr)
 }
 
-// reportBootedDeployment 是写操作之后的自证:再取一次 status,打印当前部署 id。
-// 没有它,用户无法区分"切换/回滚真的生效"与"命令返回 0 但什么都没动"。
-// 读失败不算写失败(系统状态已经落了),但必须明说"读不到部署,建议人工确认"。
+// reportBootedDeployment is self-evidence after a write: fetch status again and
+// print the current deployment id. Without it, a user cannot distinguish "switch/
+// rollback really took effect" from "command returned 0 but changed nothing".
+// A read failure does not count as a write failure (system state already landed), but
+// must explicitly say "cannot read deployment, manual confirmation recommended".
 func reportBootedDeployment(stdout, stderr io.Writer) int {
 	out, errOut, err := runBootc(bootcStatusTimeout, "status", "--json")
 	if err != nil {
 		fmt.Fprintf(stderr, "bootc: 写操作已返回成功,但读不到部署(%v);建议人工确认: sudo daedalus-host bootc status\n", err)
 		return exitOK
 	}
-	io.WriteString(stdout, errOut) // bootc status 的告警原样透传
+	io.WriteString(stdout, errOut) // bootc status warnings passed through verbatim
 	id := extractBootedDeployment([]byte(out))
 	if id == "" {
 		fmt.Fprintln(stderr, "bootc: 写操作已返回成功,但读不到部署 id;建议人工确认: sudo daedalus-host bootc status")

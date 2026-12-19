@@ -15,7 +15,7 @@ func TestCmdDrift_PrintsTableAndAudits(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv(audit.EnvLogPath, filepath.Join(tmp, "audit.jsonl"))
 	policyFile := filepath.Join(tmp, "policy.toml")
-	// 拷一份真实镜像 policy.toml 作为 fixture(包含所有必需字段)。
+	// Copy the real image policy.toml as a fixture (contains all required fields).
 	src, err := os.ReadFile(filepath.Join("..", "..", "files", "system", "opt", "daedalus", "shared", "policy.toml"))
 	if err != nil {
 		t.Fatalf("读镜像 policy.toml 失败: %v", err)

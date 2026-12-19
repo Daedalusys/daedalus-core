@@ -11,7 +11,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/plugin"
 )
 
-// capabilityManifest 派生 nativeManifest,换 id 以便同时装多个。
+// capabilityManifest derives from nativeManifest with a different id so multiple can be installed at once.
 func capabilityManifest(id, name string) *plugin.Manifest {
 	m := *nativeManifest()
 	m.ID = id
@@ -19,7 +19,7 @@ func capabilityManifest(id, name string) *plugin.Manifest {
 	return &m
 }
 
-// copilotManifest 是 type=copilot 的夹具:它不是 MCP server,配置里必须缺席。
+// copilotManifest is a type=copilot fixture: it is not an MCP server and must be absent from config.
 func copilotManifest() *plugin.Manifest {
 	m := *nativeManifest()
 	m.ID = "daedalus.copilot"
@@ -28,8 +28,8 @@ func copilotManifest() *plugin.Manifest {
 	return &m
 }
 
-// TestMcpConfig_ClaudeCodeShape 覆盖默认形状:插件 id 的 '.' 换成 '-',
-// 路径是绝对路径,manifest name/description 之类不额外外泄,copilot 被排除。
+// TestMcpConfig_ClaudeCodeShape covers the default shape: '.' in plugin ids becomes
+// '-', paths are absolute, manifest name/description etc do not leak, and copilot is excluded.
 func TestMcpConfig_ClaudeCodeShape(t *testing.T) {
 	root := t.TempDir()
 	installPlugin(t, root, capabilityManifest("daedalus.fs", "Filesystem"))
@@ -69,7 +69,7 @@ func TestMcpConfig_ClaudeCodeShape(t *testing.T) {
 	}
 }
 
-// TestMcpConfig_OpencodeShape 覆盖 opencode 的 mcp.servers + command 数组形状。
+// TestMcpConfig_OpencodeShape covers opencode's mcp.servers + command array shape.
 func TestMcpConfig_OpencodeShape(t *testing.T) {
 	root := t.TempDir()
 	installPlugin(t, root, capabilityManifest("daedalus.fs", "Filesystem"))
@@ -105,7 +105,7 @@ func TestMcpConfig_OpencodeShape(t *testing.T) {
 	}
 }
 
-// TestMcpConfig_CodexShape 覆盖 codex 的 [mcp_servers.<name>] TOML 形状。
+// TestMcpConfig_CodexShape covers codex's [mcp_servers.<name>] TOML shape.
 func TestMcpConfig_CodexShape(t *testing.T) {
 	root := t.TempDir()
 	installPlugin(t, root, capabilityManifest("daedalus.fs", "Filesystem"))
@@ -122,8 +122,9 @@ func TestMcpConfig_CodexShape(t *testing.T) {
 	}
 }
 
-// TestMcpConfig_RejectsUnknownInput 覆盖三类输入错误:必须是用法错误(2),
-// 且提示里带稳定错误码 —— 配置生成器的歧义输入不能静默产出错误配置。
+// TestMcpConfig_RejectsUnknownInput covers three input errors: they must be usage
+// errors (2) with a stable error code in the message -- ambiguous input to a config
+// generator must not silently produce bad config.
 func TestMcpConfig_RejectsUnknownInput(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -147,12 +148,12 @@ func TestMcpConfig_RejectsUnknownInput(t *testing.T) {
 	}
 }
 
-// TestMcpConfig_SkipsDegraded 覆盖"损坏插件不进配置但要在 stderr 留名":
-// 配置指向跑不起来的二进制比不列更糟。
+// TestMcpConfig_SkipsDegraded covers "corrupt plugins stay out of config but are
+// named on stderr": pointing config at an unrunnable binary is worse than omitting it.
 func TestMcpConfig_SkipsDegraded(t *testing.T) {
 	root := t.TempDir()
 	installPlugin(t, root, capabilityManifest("daedalus.fs", "Filesystem"))
-	// 只有目录、没有 manifest 的插件位:扫描会标 degraded。
+	// Plugin slot with a directory but no manifest: scan marks it degraded.
 	if err := os.MkdirAll(filepath.Join(root, "daedalus.broken"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -172,8 +173,8 @@ func TestMcpConfig_SkipsDegraded(t *testing.T) {
 	}
 }
 
-// TestMcpConfig_NoCapabilityPlugin 覆盖"只有 copilot、没有能力服务器":
-// 产出空配置没有意义,必须非零退出并点名。
+// TestMcpConfig_NoCapabilityPlugin covers "only copilot, no capability server":
+// producing an empty config is meaningless, so it must exit non-zero and name it.
 func TestMcpConfig_NoCapabilityPlugin(t *testing.T) {
 	root := t.TempDir()
 	installPlugin(t, root, copilotManifest())
@@ -190,7 +191,7 @@ func TestMcpConfig_NoCapabilityPlugin(t *testing.T) {
 	}
 }
 
-// keysOf 仅用于失败信息里展示实际键名。
+// keysOf only displays the actual key names in failure messages.
 func keysOf[T any](m map[string]T) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
@@ -199,7 +200,7 @@ func keysOf[T any](m map[string]T) []string {
 	return out
 }
 
-// TestMcpAuditEnv_SystemChainWritable 系统链可写时不配任何 env(配置里不出现 env 段)。
+// TestMcpAuditEnv_SystemChainWritable configures no env when the system chain is writable (no env section in config).
 func TestMcpAuditEnv_SystemChainWritable(t *testing.T) {
 	t.Setenv(audit.EnvLogPath, "")
 	dir := t.TempDir()
@@ -208,9 +209,10 @@ func TestMcpAuditEnv_SystemChainWritable(t *testing.T) {
 	}
 }
 
-// TestMcpAuditEnv_FallsBackToHome 系统链写不进去时回退到当前用户的 $HOME 链,
-// 与 copilot 的 resolveAuditPath 同口径 —— 这是客户端以低权限账号直连时
-// 「MCP 调用还进不进哈希链」的关键。
+// TestMcpAuditEnv_FallsBackToHome falls back to the current user's $HOME chain when
+// the system chain is not writable, matching copilot's resolveAuditPath -- this is the
+// key to whether "MCP calls still enter the hash chain" when a client connects directly
+// with an unprivileged account.
 func TestMcpAuditEnv_FallsBackToHome(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root 能写任何目录,构造不出不可写场景")
@@ -234,7 +236,7 @@ func TestMcpAuditEnv_FallsBackToHome(t *testing.T) {
 	}
 }
 
-// TestMcpAuditEnv_CallerOverrideWins 调用方已显式指定审计路径时原样继承,不覆盖。
+// TestMcpAuditEnv_CallerOverrideWins inherits as-is when the caller explicitly set the audit path, without overriding.
 func TestMcpAuditEnv_CallerOverrideWins(t *testing.T) {
 	t.Setenv(audit.EnvLogPath, "/tmp/daedalus-probe/audit.jsonl")
 	if got := mcpAuditEnv("/proc/daedalus-nonexistent/audit.jsonl"); len(got) != 0 {
@@ -242,9 +244,10 @@ func TestMcpAuditEnv_CallerOverrideWins(t *testing.T) {
 	}
 }
 
-// TestRenderMcpConfig_EmitsAuditEnv 渲染层:审计 env 非空时,每个服务器都带上
-// 这组变量(claude-code/codex 用 env,opencode 用 environment)。
-// 决策逻辑本身在 mcpAuditEnv 的用例里单独覆盖(那里能注入路径)。
+// TestRenderMcpConfig_EmitsAuditEnv at the render layer: when the audit env is
+// non-empty, every server carries this variable set (claude-code/codex use env, opencode
+// uses environment). The decision logic itself is covered separately in mcpAuditEnv tests
+// (where paths can be injected).
 func TestRenderMcpConfig_EmitsAuditEnv(t *testing.T) {
 	entries := []mcpServerEntry{{Name: "daedalus-fs", Cmd: "/opt/x/daedalus-fs"}}
 	env := map[string]string{authEnvLogPath: "/var/home/u/.local/share/daedalus/audit.jsonl"}

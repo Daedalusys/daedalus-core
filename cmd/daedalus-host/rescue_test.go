@@ -10,13 +10,15 @@ import (
 	"testing"
 )
 
-// TestRescue_NotOnHeadlessVariant: 在非 headless 镜像上跑 rescue 应非零退出 +
-// stderr 提到 "headless"。CI / 开发机 / 大多数主机都不带 VARIANT=headless 标记,
-// 这一断言保证救援子命令被限定在 daedalus-atomic headless 变体内。
+// TestRescue_NotOnHeadlessVariant: running rescue on a non-headless image must
+// exit non-zero and mention "headless" on stderr. CI / dev machines / most hosts
+// do not carry the VARIANT=headless marker; this assertion keeps the rescue
+// subcommand confined to the daedalus-atomic headless variant.
 //
-// 这里调 cmdRescue 时传 ["status"] 子子命令:空 args 会被 usage 拦截(stderr
-// 不含 "headless"),非空 args 才能走到 IsHeadless 闸门,stderr 报
-// "rescue: only on daedalus-atomic headless variant" → 满足断言。
+// Here cmdRescue is called with the ["status"] subcommand: empty args are caught by
+// usage first (stderr would not contain "headless"), and only non-empty args reach
+// the IsHeadless gate, which prints "rescue: only on daedalus-atomic headless
+// variant" to stderr -> satisfying the assertion.
 func TestRescue_NotOnHeadlessVariant(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := cmdRescue(&stdout, &stderr, []string{"status"})
@@ -28,10 +30,10 @@ func TestRescue_NotOnHeadlessVariant(t *testing.T) {
 	}
 }
 
-// TestRescue_Status_Structure: 文档化 status 输出所需的最小数据结构契约。
-// detectRescueState 必须至少能取到 XrdpUnitState 字符串 — 即便在非 headless
-// 主机(systemctl 不可达 / xrdp 未装)也要返回非空("unknown" 兜底),这是
-// status 输出格式的稳定前提。
+// TestRescue_Status_Structure: documents the minimal data-structure contract needed
+// by status output. detectRescueState must at least return an XrdpUnitState string --
+// even on a non-headless host (systemctl unreachable / xrdp not installed) it must be
+// non-empty ("unknown" fallback), which is the stable prerequisite of the status output format.
 func TestRescue_Status_Structure(t *testing.T) {
 	s := detectRescueState()
 	if s.XrdpUnitState == "" {
@@ -40,15 +42,17 @@ func TestRescue_Status_Structure(t *testing.T) {
 }
 
 // ============================================================================
-// 2026-10-22 真机回归:三个缺陷的表驱动 + 流程测试
+// 2026-10-22 real-machine regression: table-driven + flow tests for three defects
 //
-// 触发场景:在真的 daedalus-atomic headless 镜像里跑 rescue 三子命令。headless
-// 镜像按 files/scripts/77-xrdp.sh 的设计**不带 xrdp**,而当时 rescue 实现全程
-// 假设 xrdp 已在。三条命令的真机输出见各测试注释。
+// Trigger scenario: running the three rescue subcommands on a real daedalus-atomic
+// headless image. Per files/scripts/77-xrdp.sh the headless image **ships without
+// xrdp**, while the rescue implementation at the time assumed xrdp was present
+// throughout. Real-machine output for the three commands is in each test comment.
 // ============================================================================
 
-// stubExec 把 execOut 换成记录调用的假实现,返回给调用方的 out/err 由
-// fn 决定。t.Cleanup 自动还原,避免污染其他测试。
+// stubExec replaces execOut with a fake that records calls; the out/err returned to
+// the caller is decided by fn. t.Cleanup restores automatically, avoiding pollution of
+// other tests.
 func stubExec(t *testing.T, fn func(name string, args ...string) (string, error)) *[]string {
 	t.Helper()
 	orig := execOut
@@ -61,8 +65,9 @@ func stubExec(t *testing.T, fn func(name string, args ...string) (string, error)
 	return &calls
 }
 
-// stubPaths 把三个会被写/读的文件路径指向临时目录。生产值是字面量,这里换成
-// t.TempDir() 以免测试真去动 /etc/xrdp 与 /etc/yum.repos.d。
+// stubPaths points the three read/written file paths at a temp dir. Production values
+// are literals; here they become t.TempDir() so tests never touch /etc/xrdp or
+// /etc/yum.repos.d.
 func stubPaths(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -76,12 +81,13 @@ func stubPaths(t *testing.T) string {
 	return dir
 }
 
-// TestMapXrdpUnitState:状态映射表驱动。
+// TestMapXrdpUnitState: state mapping table-driven.
 //
-// 回归点是 not-found 一行:真机 `systemctl show xrdp` 在 unit 缺失时**仍返回 0**
-// 并输出 LoadState=not-found / ActiveState=inactive / SubState=dead。原代码把
-// not-found 映射成 "disabled",`rescue status` 于是报 `xrdp: disabled`,把排障
-// 方向带偏成“去 enable 一下”—— 实际是没装。
+// The regression point is the not-found row: on a real machine `systemctl show xrdp`
+// when the unit is missing **still exits 0** and prints LoadState=not-found /
+// ActiveState=inactive / SubState=dead. Original code mapped not-found to "disabled",
+// so `rescue status` reported `xrdp: disabled`, steering troubleshooting toward
+// "go enable it" -- when it was actually not installed.
 func TestMapXrdpUnitState(t *testing.T) {
 	cases := []struct {
 		name           string
@@ -107,8 +113,9 @@ func TestMapXrdpUnitState(t *testing.T) {
 	}
 }
 
-// TestUnitMissing:systemctl “unit 不存在”文案判定。只认三种高频措辞,
-// 拿不准一律返回 false(宁可多报错,不可吃掉真错误)。
+// TestUnitMissing: systemctl "unit does not exist" wording detection. Recognizes only
+// three high-frequency phrases and returns false when unsure (prefer over-reporting an
+// error over swallowing a real one).
 func TestUnitMissing(t *testing.T) {
 	cases := []struct {
 		out  string
@@ -127,15 +134,16 @@ func TestUnitMissing(t *testing.T) {
 	}
 }
 
-// TestRescue_DisableVnc_IdempotentWhenNotInstalled:回归 —— 真机上在一台
-// 从未开过 VNC 的机器跑 `daedalus-host rescue disable-vnc` 得到:
+// TestRescue_DisableVnc_IdempotentWhenNotInstalled: regression -- on a real machine
+// that never enabled VNC, `daedalus-host rescue disable-vnc` produced:
 //
 //	Failed to disable unit: Unit xrdp.service does not exist
-//	rescue: systemctl disable --now 失败: exit status 1
+//	rescue: systemctl disable --now failed: exit status 1
 //	EXIT=1
 //
-// 但“本就没开”正是 disable 想达到的状态,报非零是自相矛盾(且会让自动化
-// 脚本误判)。这里钉:unit 缺失 → 仍 exitOK,且 stderr 给出说明。
+// But "never enabled" is exactly the state disable wants, so non-zero exit is
+// self-contradictory (and misleads automation scripts). Pin: missing unit -> still
+// exitOK, with an explanation on stderr.
 func TestRescue_DisableVnc_IdempotentWhenNotInstalled(t *testing.T) {
 	stubPaths(t)
 	stubExec(t, func(name string, args ...string) (string, error) {
@@ -143,7 +151,7 @@ func TestRescue_DisableVnc_IdempotentWhenNotInstalled(t *testing.T) {
 			return "Failed to disable unit: Unit xrdp.service does not exist",
 				errors.New("exit status 1")
 		}
-		return "", nil // mask / firewall 一律放行
+		return "", nil // allow mask / firewall unconditionally
 	})
 
 	var stdout, stderr bytes.Buffer
@@ -159,8 +167,9 @@ func TestRescue_DisableVnc_IdempotentWhenNotInstalled(t *testing.T) {
 	}
 }
 
-// TestRescue_DisableVnc_RealFailureStillFails:幂等不能吃掉真错误 ——
-// 报的是 masked 而非 does not exist 时,必须照旧非零退出。
+// TestRescue_DisableVnc_RealFailureStillFails: idempotence must not swallow real
+// errors -- when the message is masked rather than does not exist, it must still exit
+// non-zero as before.
 func TestRescue_DisableVnc_RealFailureStillFails(t *testing.T) {
 	stubPaths(t)
 	stubExec(t, func(name string, args ...string) (string, error) {
@@ -176,18 +185,19 @@ func TestRescue_DisableVnc_RealFailureStillFails(t *testing.T) {
 	}
 }
 
-// TestRescue_EnableVnc_InstallsXrdpWhenNotInstalled:回归 —— 真机上在 headless
-// 镜像跑 `daedalus-host rescue enable-vnc` 得到:
+// TestRescue_EnableVnc_InstallsXrdpWhenNotInstalled: regression -- on a real machine
+// running `daedalus-host rescue enable-vnc` on the headless image produced:
 //
-//	rescue: 写 startwm.sh 失败: open /etc/xrdp/startwm.sh: no such file or directory
+//	rescue: failed to write startwm.sh: open /etc/xrdp/startwm.sh: no such file or directory
 //	EXIT=1
 //
-// 根因:/etc/xrdp 目录由 xrdp 包创建,而 headless 镜像不装 xrdp。
-// 这里钉:状态为 not-installed 时,dnf 装包必须排在写 startwm.sh **之前**,
-// 且走 EPEL → COPR 的既有顺序;最终 exitOK 且 startwm.sh 真落盘。
+// Root cause: the /etc/xrdp directory is created by the xrdp package, and the
+// headless image does not install xrdp. Pin: when state is not-installed, dnf package
+// install must run **before** writing startwm.sh, following the existing EPEL -> COPR
+// order; final exitOK and startwm.sh really lands on disk.
 func TestRescue_EnableVnc_InstallsXrdpWhenNotInstalled(t *testing.T) {
 	dir := stubPaths(t)
-	// EL10 常态:EPEL 装不上 xrdp → 代码必须写 COPR repo 后再试一次,第二次成功。
+	// Normal for EL10: EPEL cannot install xrdp -> code must write the COPR repo and retry, succeeding the second time.
 	var xrdpInstalls int
 	calls := stubExec(t, func(name string, args ...string) (string, error) {
 		if name == "dnf" && len(args) >= 3 && args[0] == "install" &&
@@ -196,12 +206,12 @@ func TestRescue_EnableVnc_InstallsXrdpWhenNotInstalled(t *testing.T) {
 			if xrdpInstalls == 1 {
 				return "No match for argument: xrdp", errors.New("exit status 1")
 			}
-			return "", nil // COPR repo 写好后装上
+			return "", nil // installs after the COPR repo is written
 		}
 		return "", nil
 	})
 
-	// sesman.ini 先摆好,让 hardenSesmanDepth 有活干
+	// Prepare sesman.ini first so hardenSesmanDepth has work to do
 	sesman := "[Globals]\nini_version=1\n\n[Xvnc]\nparam=Xvnc\nport=5900\n"
 	if err := os.WriteFile(sesmanIniPath, []byte(sesman), 0o644); err != nil {
 		t.Fatal(err)
@@ -213,7 +223,7 @@ func TestRescue_EnableVnc_InstallsXrdpWhenNotInstalled(t *testing.T) {
 		t.Fatalf("enable-vnc 应成功,exit %d; stderr=%s", code, stderr.String())
 	}
 
-	// startwm.sh 落盘(内容是 xterm stub)
+	// startwm.sh lands (content is the xterm stub)
 	got, err := os.ReadFile(filepath.Join(dir, "startwm.sh"))
 	if err != nil {
 		t.Fatalf("startwm.sh 未落盘: %v", err)
@@ -222,7 +232,7 @@ func TestRescue_EnableVnc_InstallsXrdpWhenNotInstalled(t *testing.T) {
 		t.Errorf("startwm.sh 应写 xterm 兜底 stub,got %q", string(got))
 	}
 
-	// COPR repo 文件写出,且 $releasever 保持字面量交给 dnf 展开
+	// COPR repo file is written and $releasever stays literal for dnf to expand
 	repo, err := os.ReadFile(coprRepoPath)
 	if err != nil {
 		t.Fatalf("COPR repo 文件未写出: %v", err)
@@ -231,19 +241,19 @@ func TestRescue_EnableVnc_InstallsXrdpWhenNotInstalled(t *testing.T) {
 		t.Errorf("COPR baseurl 必须保留字面量 $releasever 交 dnf 展开,got %q", string(repo))
 	}
 
-	// 顺序:第一次 dnf install 必须早于 startwm 写入,而 startwm 写入早于 unmask
+	// Order: the first dnf install must precede the startwm write, and the startwm write precedes unmask
 	assertOrder(t, *calls,
 		"dnf install -y epel-release",
 		"systemctl unmask xrdp xrdp-sesman",
 	)
 }
 
-// TestRescue_EnableVnc_SkipsInstallWhenPresent:xrdp 已装(非 headless 或已
-// rescue 过一次)时不得再动 dnf —— 避免无谓出网。
+// TestRescue_EnableVnc_SkipsInstallWhenPresent: when xrdp is already installed
+// (non-headless or rescued once before), dnf must not be touched -- avoid needless network access.
 func TestRescue_EnableVnc_SkipsInstallWhenPresent(t *testing.T) {
 	stubPaths(t)
-	// 必须把二进制也摆上:判据是文件存在性,不是 unit 状态(见
-	// TestRescue_EnableVnc_InstallsWhenMaskedButAbsent 的反面)。
+	// The binary must also be planted: the criterion is file existence, not unit state
+	// (the converse of TestRescue_EnableVnc_InstallsWhenMaskedButAbsent).
 	stubXrdpBinary(t, true)
 	calls := stubExec(t, func(name string, args ...string) (string, error) { return "", nil })
 
@@ -258,9 +268,10 @@ func TestRescue_EnableVnc_SkipsInstallWhenPresent(t *testing.T) {
 	}
 }
 
-// TestRescue_EnableVnc_InstallFailureFallsBackToConsoleHint:装不上(典型场景:
-// 机器正因为断网而砖)时必须非零退出,并在 stderr 指明串口/sshd 两条不依赖
-// xrdp 的备选路径,而不是留一句天书。
+// TestRescue_EnableVnc_InstallFailureFallsBackToConsoleHint: when install fails (typical
+// scenario: the machine is bricked because it has no network), it must exit non-zero
+// and point at the two xrdp-independent fallback paths, serial console / sshd, instead
+// of leaving an unintelligible message.
 func TestRescue_EnableVnc_InstallFailureFallsBackToConsoleHint(t *testing.T) {
 	stubPaths(t)
 	stubExec(t, func(name string, args ...string) (string, error) {
@@ -281,8 +292,9 @@ func TestRescue_EnableVnc_InstallFailureFallsBackToConsoleHint(t *testing.T) {
 	}
 }
 
-// TestRescueStatus_HintsWhenNotInstalled:status 报 not-installed 时补指引行。
-// 前两行结构固定不变(既有契约),第三行是纯增量提示。
+// TestRescueStatus_HintsWhenNotInstalled: status adds a hint line when reporting
+// not-installed. The first two lines keep their fixed structure (existing contract);
+// the third line is purely additive.
 func TestRescueStatus_HintsWhenNotInstalled(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := rescueStatus(&stdout, &stderr, rescueState{XrdpUnitState: "not-installed"}); code != 0 {
@@ -303,8 +315,9 @@ func TestRescueStatus_HintsWhenNotInstalled(t *testing.T) {
 	}
 }
 
-// TestHardenSesmanDepth:在 [Xvnc] 段后插 depth=24(TigerVNC 1.15 不支持 32bpp,
-// 不改会 VNC 黑屏),且已存在时保持幂等。
+// TestHardenSesmanDepth: inserts depth=24 after the [Xvnc] section (TigerVNC 1.15
+// does not support 32bpp; without this VNC is black), and stays idempotent when it
+// already exists.
 func TestHardenSesmanDepth(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -341,7 +354,7 @@ func TestHardenSesmanDepth(t *testing.T) {
 	}
 }
 
-// assertOrder:断言 needle 按给定先后顺序出现在 calls 里(不强求相邻)。
+// assertOrder: asserts needles appear in calls in the given order (not necessarily adjacent).
 func assertOrder(t *testing.T, calls []string, needles ...string) {
 	t.Helper()
 	pos := -1
@@ -360,24 +373,25 @@ func assertOrder(t *testing.T, calls []string, needles ...string) {
 	}
 }
 
-// TestRescue_EnableVnc_InstallsWhenMaskedButAbsent:真机第二轮回归。
+// TestRescue_EnableVnc_InstallsWhenMaskedButAbsent: second real-machine regression.
 //
-// 场景:先跑 disable-vnc(它会 `systemctl mask xrdp`,哪怕包根本没装 —— mask 的
-// 语义就是“不论 unit 存不存在一律拦”),再跑 enable-vnc。
+// Scenario: run disable-vnc first (it runs `systemctl mask xrdp`, even if the package
+// is not installed at all -- mask semantics is "always block regardless of unit
+// existence"), then run enable-vnc.
 //
-// 踩过的坑:第一版修复用 state.XrdpUnitState == "not-installed" 判断要不要装包。
-// 但 disable-vnc 之后 `systemctl show xrdp` 报的是 **masked** 不是 not-found,
-// 于是 enable-vnc 认为“装过了,跳过安装”,紧接着写 /etc/xrdp/startwm.sh 仍然
-// ENOENT。真机输出:
+// Trap hit before: the first fix used state.XrdpUnitState == "not-installed" to decide
+// whether to install. But after disable-vnc, `systemctl show xrdp` reports **masked**,
+// not not-found, so enable-vnc thought "already installed, skip install" and the next
+// write to /etc/xrdp/startwm.sh still hit ENOENT. Real-machine output:
 //
-//	rescue: WARN sesman.ini depth 未调整: open /etc/xrdp/sesman.ini: no such file or directory
-//	rescue: 写 startwm.sh 失败: open /etc/xrdp/startwm.sh: no such file or directory
+//	rescue: WARN sesman.ini depth not adjusted: open /etc/xrdp/sesman.ini: no such file or directory
+//	rescue: failed to write startwm.sh: open /etc/xrdp/startwm.sh: no such file or directory
 //	EXIT=1
 //
-// 这里钉:装没装只看包落下的文件,unit 状态一律不作数。
+// Pin: whether installed is judged only by files the package drops; unit state never counts.
 func TestRescue_EnableVnc_InstallsWhenMaskedButAbsent(t *testing.T) {
 	stubPaths(t)
-	stubXrdpBinary(t, false) // 包不在,尽管 unit 状态是 masked
+	stubXrdpBinary(t, false) // package absent even though unit state is masked
 
 	var xrdpInstalls int
 	stubExec(t, func(name string, args ...string) (string, error) {
@@ -405,8 +419,8 @@ func TestRescue_EnableVnc_InstallsWhenMaskedButAbsent(t *testing.T) {
 	}
 }
 
-// TestRescue_EnableVnc_SkipsInstallWhenBinaryPresent:二进制在就不该再动 dnf。
-// 这条与上面那条成对,把“装没装”的判据钉死在文件存在性上。
+// TestRescue_EnableVnc_SkipsInstallWhenBinaryPresent: if the binary is present, dnf
+// must not run. Paired with the test above, this pins the install criterion to file existence.
 func TestRescue_EnableVnc_SkipsInstallWhenBinaryPresent(t *testing.T) {
 	stubPaths(t)
 	stubXrdpBinary(t, true)
@@ -423,7 +437,7 @@ func TestRescue_EnableVnc_SkipsInstallWhenBinaryPresent(t *testing.T) {
 	}
 }
 
-// stubXrdpBinary:把 xrdpBinPath 指向 temp 下的文件,按 present 决定建不建。
+// stubXrdpBinary: points xrdpBinPath at a file under temp, creating it based on present.
 func stubXrdpBinary(t *testing.T, present bool) {
 	t.Helper()
 	dir := t.TempDir()
