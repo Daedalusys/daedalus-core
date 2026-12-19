@@ -1,82 +1,82 @@
 #!/usr/bin/env bash
 # =============================================================================
-# iso-verify.sh —— 产出 ISO,并验证它真能当裸机介质用
+# iso-verify.sh -- produce an ISO and verify it can really serve as a bare-metal medium
 # =============================================================================
-# 解决什么问题
-#   `just iso`(legacy `bootc-image-builder --type iso`)**构建不出任何 ISO**:
-#   osbuild 的每个包下载都失败。上游已把 `iso`/`anaconda-iso` 标为 legacy 且
-#   不再被新的 osbuild-based builder 支持(见 core#84 的 6 组对照实验)。
-#   本脚本走**官方推荐的新工具链** `image-builder-cli` + `generic-iso`,并补齐
-#   ISO 载荷,把「能产出可引导 ISO」变成可重跑、有产物、有退出码的验证。
+# What it solves
+#   `just iso` (legacy `bootc-image-builder --type iso`) **cannot build any ISO**:
+#   every package download in osbuild fails. Upstream marks `iso`/`anaconda-iso` as legacy and
+#   no longer supported by the new osbuild-based builder (see core#84's 6 comparison experiments).
+#   This script uses the **officially recommended new toolchain** `image-builder-cli` + `generic-iso` and fills in the
+#   ISO payload, turning "can produce a bootable ISO" into a re-runnable, artifact-producing, exit-code verification.
 #
-# 为什么需要一个派生 payload 镜像(而不是改发布镜像)
-#   ISO 载荷需要的几个东西在**发布镜像里没有**,直接改发布镜像会:
-#     - 让所有下游(容器/qcow2/registry 拉取)都多带只对 ISO 有用的东西;
-#     - 与 bootc 自己的 /boot 处理逻辑打架(bootc 镜像构建期把 /boot 剥空,
-#       ESP 是安装时才创建的 —— 实测 `rpm -V shim-x64` 全部 missing);
-#     - 连累已跑通的 qcow2 实机门禁重跑。
-#   故只在**一次性派生层**里补齐,发布产物一格不动。派生层也不推 registry。
+# Why a derived payload image (instead of changing the release image)
+#   Several things the ISO payload needs are **not in the release image**; changing the release image directly would:
+#     - make all downstream consumers (containers/qcow2/registry pulls) carry ISO-only bits;
+#     - fight bootc's own /boot handling (image build strips /boot empty;
+#       ESP is created only at install time -- measured: `rpm -V shim-x64` all missing);
+#     - force re-running the already passing qcow2 real-machine gates.
+#   So the payload is filled in a **disposable derived layer** only; the release artifact is untouched. The derived layer is not pushed to a registry either.
 #
-# 判据分两段(rev-2,依据 Task 1 探查结论重排)
-#   段一 P2-2a:引导 ISO,用 SSH 自证它引导出的是**可用的 live 系统** ——
-#        (1) SSH 登录成功;(2) 根确为 live 介质;(3) 系统就是本镜像。
-#        理由:live 内核参数里没有 console=ttyS0,串口不可能有输出,SSH 是唯一稳定判据。
-#   段二 P2-2b(默认硬判据):live 环境里的 oneshot 单元对**空虚拟盘**执行 `bootc install to-disk`,
-#        装完重启;然后引导那块盘,等串口出现 `login:`,并断言目标盘有分区表。
-#        受阻(例如 live 环境拿不到 source 镜像)时如实记 BLOCKED —— 但**外因**(拉 source
-#        镜像时的网络问题,装机尝试全判 transient)记 BLOCKED_EXTERNAL 并以 0 退出:
-#        外部 registry 的一次 TCP 抖断不该让整条出货腿红(见 #138),且这类 ISO 不会被
-#        晋级到 Release(只有 INSTALLED_LOGIN 才发,见 #191)。逻辑失败仍以非 0 退出 ——
-#        判据不允许「跑到就算过」;只有本地排查 P2-2a 时才用 VERIFY_REQUIRE_INSTALL=0 临时放宽。
+# Verdict has two segments (ordered per probing findings)
+#   Segment 1, P2-2a: boot the ISO and self-prove over SSH that it booted a **usable live system** --
+#        (1) SSH login succeeds; (2) root really is the live medium; (3) the system is this image.
+#        Rationale: the live kernel args have no console=ttyS0, serial cannot show anything, SSH is the only stable criterion.
+#   Segment 2, P2-2b (default hard criterion): a oneshot unit in the live environment runs `bootc install to-disk` onto an **empty virtual disk**,
+#        reboots after install; then boot that disk, wait for `login:` on serial, and assert the target disk has a partition table.
+#        On blockage (e.g. live env cannot reach the source image) record BLOCKED faithfully -- but **external causes** (network problems
+#        pulling the source image, all install attempts classified transient) record BLOCKED_EXTERNAL and exit 0:
+#        one TCP blip from an external registry must not turn the whole shipping leg red (see #138), and such an ISO is not
+#        promoted to Release (only INSTALLED_LOGIN is published, see #191). Logic failures still exit non-zero --
+#        the criterion never allows "ran = passed"; only local P2-2a debugging temporarily relaxes with VERIFY_REQUIRE_INSTALL=0.
 #
-# 为什么不走 kickstart(这是 Task 1 实测推翻计划前提后的结论,别再走回头路)
-#   `generic-iso` **不消费 blueprint**:传了 `--blueprint` 构建照样成功,但产出的
-#   manifest 里没有任何 kickstart 痕迹(源码里 manifestForGenericISO 根本不接 bp);
-#   而且它**不是安装器**,只是「payload 容器 rootfs 的 live ISO」(payload 里
-#   `rpm -q anaconda` = not installed)。所以「给 ISO 注入 kickstart 让它无人值守」
-#   这条路不存在。探查证据:docs/superpowers/plans/notes/2026-11-06-iso-blueprint.md。
+# Why not kickstart (Task 1 measurements overturned the plan's premise; do not go back)
+#   `generic-iso` **does not consume blueprints**: passing `--blueprint` still builds fine, but the produced
+#   manifest has no kickstart trace at all (manifestForGenericISO in the source does not take bp);
+#   and it is **not an installer**, just a "live ISO of the payload container rootfs" (in payload
+#   `rpm -q anaconda` = not installed). So "inject kickstart into the ISO for unattended install"
+#   has no path. Probe evidence: docs/superpowers/plans/notes/2026-11-06-iso-blueprint.md.
 #
-# 用法(在 x86-64-v3 + KVM 宿主上,需 sudo:rootful podman)
-#   sudo ./iso-verify.sh                    # 全流程
-#   ./iso-verify.sh --only-preflight        # 只体检
+# Usage (on an x86-64-v3 + KVM host, needs sudo: rootful podman)
+#   sudo ./iso-verify.sh                    # full flow
+#   ./iso-verify.sh --only-preflight        # preflight only
 #   sudo VERIFY_IMAGE=ghcr.io/... ./iso-verify.sh
 #
-# 环境变量
-#   VERIFY_WORK     工作目录(默认:$SUDO_USER 家目录下 daedalus-iso-verify)
-#   VERIFY_IMAGE    基准镜像(默认 ghcr.io/daedalusys/daedalus-os:latest)
-#   VERIFY_INSTALL_MIRROR  **已退役**,不再支持。外部加速镜像(ghcr.1ms.run)本身是单点:
-#                   blob 会被它重定向到另一个 CDN 主机,实测 TLS 握手超时或整段挂死,
-#                   一挂就是整腿红(core#138,近 5 次 run 红 4 次)。guest 装机改走代理
-#                   (见 ISO_INSTALL_PROXY),代理不可用时行为就是直连 + 超时红,没有第三方。
-#   VERIFY_MEM      引导内存 MiB(默认 8192;装机时要把镜像拉进 live 环境,4G 偏紧)
-#   VERIFY_BOOT_TIMEOUT   等 live 系统可 SSH 的秒数(默认 600)
-#   VERIFY_INSTALL_TIMEOUT 等装机完成的秒数(默认 2400)
-#   VERIFY_REQUIRE_INSTALL 默认 1:**装完能引导到 login: 是硬判据**(否则装机链任何一处退化
-#                   都会被 LIVE_OK 掩盖成绿)。只在本地排查 P2-2a 时才临时设 0。
-#   VERIFY_SSH_PORT live 自证的 hostfwd/ssh 端口(默认 2222;同一台宿主上并行跑多个
-#                   worker 时端口会撞,撞上就是 qemu "Could not set up host forwarding
-#                   rule" → QEMU 当场退出、整条验证假失败,故可配)
-#   VERIFY_DISK_SIZE 目标盘大小(默认 20G)
+# Environment variables
+#   VERIFY_WORK     work dir (default: daedalus-iso-verify under $SUDO_USER's home)
+#   VERIFY_IMAGE    base image (default ghcr.io/daedalusys/daedalus-os:latest)
+#   VERIFY_INSTALL_MIRROR  **retired**, no longer supported. The external accelerated mirror (ghcr.1ms.run) was a single point:
+#                   blobs get redirected to another CDN host; measured TLS handshake timeouts or whole-segment hangs,
+#                   one hang turns the whole leg red (core#138, red 4 of last 5 runs). Guest install now uses a proxy
+#                   (see ISO_INSTALL_PROXY); when the proxy is unavailable behavior is direct + timeout red, no third party.
+#   VERIFY_MEM      boot memory MiB (default 8192; install pulls the image into the live env, 4G is tight)
+#   VERIFY_BOOT_TIMEOUT   seconds to wait for the live system to accept SSH (default 600)
+#   VERIFY_INSTALL_TIMEOUT seconds to wait for install completion (default 2400)
+#   VERIFY_REQUIRE_INSTALL defaults to 1: **booting the installed disk to login: is a hard criterion** (otherwise any degradation in the install chain
+#                   would be masked as LIVE_OK green). Only set 0 temporarily for local P2-2a debugging.
+#   VERIFY_SSH_PORT hostfwd/ssh port for live self-proof (default 2222; running several workers on one host
+#                   collides: qemu fails with "Could not set up host forwarding
+#                   rule" and exits, making the whole verification fail spuriously -- hence configurable)
+#   VERIFY_DISK_SIZE target disk size (default 20G)
 #
-# 退出码
-#   0  live 系统自证通过(且 P2-2b 达成时判定态为 INSTALLED_LOGIN)
-#   1  验证失败(live 起不来 / 装完引导不到 login: / panic)
-#   2  前置不满足
+# Exit codes
+#   0  live system self-proof passes (and verdict is INSTALLED_LOGIN when P2-2b is achieved)
+#   1  verification failed (live does not come up / installed disk does not boot to login: / panic)
+#   2  prerequisite not met
 # =============================================================================
 set -uo pipefail
 
 IMAGE="${VERIFY_IMAGE:-ghcr.io/daedalusys/daedalus-os:latest}"
-# 拉取代理(可选)。优先级:仓库 secret(workflow 注入 ISO_INSTALL_PROXY)>
-# runner 自己环境里的 VERIFY_INSTALL_PROXY。地址**从不打印**:
-#   - guest 侧:派生后经 QEMU SMBIOS(type=1 serial)在本次引导里递入 ——
-#     **不写进 payload**,因为 payload 会烘成 ISO 并晋级成 Release 资产。
-#   - 宿主侧:**不 export**(见下)。代理地址几乎总是 127.0.0.1 形态,而 podman 会把
-#     代理环境变量原样递进构建容器的 RUN 步骤 —— 容器里的 127.0.0.1 是容器自己,
-#     于是 `dnf` 报 `Failed to connect to 127.0.0.1 port 7890`、payload 镜像派生直接失败
-#     (run 43664603334 的实测)。宿主到 ghcr.io 本来就是通的(与 guest 里 60KB/s 那条路
-#     不是同一条),构建容器内走直连才是对的;`podman build` 另加 --http-proxy=false 兜底
-#     (runner 自己的环境里若还留着代理变量,也不会漏进构建)。
-# 空 ⇒ 不启用代理,行为与以前完全一致。
+# Pull proxy (optional). Priority: repo secret (workflow injects ISO_INSTALL_PROXY) >
+# runner's own VERIFY_INSTALL_PROXY. The address is **never printed**:
+#   - guest side: passed in for this boot via QEMU SMBIOS (type=1 serial) after derivation --
+#     **not written into payload**, because payload is baked into the ISO and promoted to a release asset.
+#   - host side: **not exported** (see below). The proxy address is almost always 127.0.0.1, and podman passes
+#     proxy env vars through into the build container's RUN steps -- inside the container 127.0.0.1 is the container itself,
+#     so `dnf` reports `Failed to connect to 127.0.0.1 port 7890` and payload derivation fails outright
+#     (measured in run 43664603334). Host -> ghcr.io is reachable directly anyway (different path from the 60KB/s guest side),
+#     so direct from the build container is correct; `podman build` also gets --http-proxy=false as a backstop
+#     (even leftover proxy vars in the runner env will not leak into the build).
+# Empty => proxy disabled, behavior identical to before.
 INSTALL_PROXY="${ISO_INSTALL_PROXY:-${VERIFY_INSTALL_PROXY:-}}"
 GUEST_PROXY=""
 if [ -n "$INSTALL_PROXY" ]; then
@@ -89,7 +89,7 @@ if [ -n "$INSTALL_PROXY" ]; then
         *//10.0.2.2:*) : ;;
         *) warn "代理不是 localhost 形态,guest 侧按原样透传(可能不可达)" ;;
     esac
-    # QEMU 的 -smbios 是 key=value 逗号分隔,值里出现逗号会截断。
+    # QEMU's -smbios is comma-separated key=value; a comma inside a value would truncate it.
     case "$GUEST_PROXY" in
         *,*) die "代理地址含逗号,无法经 SMBIOS 递入 guest" ;;
     esac
@@ -100,8 +100,8 @@ INSTALL_TIMEOUT="${VERIFY_INSTALL_TIMEOUT:-2400}"
 DISK_SIZE="${VERIFY_DISK_SIZE:-20G}"
 BUILDER_IMAGE="${VERIFY_BUILDER_IMAGE:-ghcr.io/osbuild/image-builder-cli:latest}"
 REQUIRE_INSTALL="${VERIFY_REQUIRE_INSTALL:-1}"
-# hostfwd 端口可配:同一台靶机上多个 worker 会同时跑 QEMU,写死就会互相撞
-# (症状是 qemu 抛 "Could not set up host forwarding rule" 后直接退出,很难定位)。
+# hostfwd port configurable: multiple workers on one target machine run QEMU concurrently, hard-coding it collides
+# (symptom: qemu throws "Could not set up host forwarding rule" and exits, hard to diagnose).
 SSH_PORT="${VERIFY_SSH_PORT:-2222}"
 ONLY_PREFLIGHT=0
 
@@ -129,17 +129,17 @@ die()  { bad "$*"; exit 1; }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# 被测镜像的新鲜度与 guest-driver 走同一条判据(远端 manifest digest),不另立一套:
-# 本地缓存的同名 tag 可能是旧内容,而 ISO 是拿它派生 payload 再构建的 ——
-# 用旧镜像产出的「可引导 + 装完能 login」是假绿,比假红更危险。
-# 脚本被单独拷走时判定函数不在:那种情形退化为「无条件重拉」而不是「本地有就跳过」。
+# Freshness of the image under test uses the same criterion as guest-driver (remote manifest digest), not a separate one:
+# a locally cached same-named tag may be old content, and the ISO derives payload from it and builds --
+# a "bootable + login works after install" verdict from an old image is a false green, more dangerous than a false red.
+# When the script is copied away alone the decision function is absent: in that case degrade to "always re-pull" rather than "local exists = skip".
 if [ -r "$SCRIPT_DIR/lib/artifact-fingerprint.sh" ]; then
     # shellcheck source=lib/artifact-fingerprint.sh
     . "$SCRIPT_DIR/lib/artifact-fingerprint.sh"
 fi
 
-# 镜像拉取经「有界 + 重试」:一次挂住的拉取会一路吃到整腿的 job 时限,
-# 而「慢但会成功」的大镜像拉取(实测 2.25 GB 跑了 42 分钟)不能被短超时砍掉。
+# Image pull goes through the bounded+retry helper: one hung pull can eat the whole leg's job timeout,
+# while a slow-but-succeeding large image pull (measured: 2.25 GB took 42 minutes) cannot be cut by a short timeout.
 # shellcheck source=/dev/null
 . "$SCRIPT_DIR/lib/net-retry.sh"
 
@@ -173,19 +173,19 @@ info "工作目录: $WORK"
 if [ "$ONLY_PREFLIGHT" = 1 ]; then say "只体检模式,停止"; exit 0; fi
 [ "$(id -u)" -eq 0 ] || die "需要 root(rootful podman):请 sudo"
 
-# ------------------------------------------------- Phase 1 · 派生 payload 镜像 --
-# 全部依赖都在这一步补齐;发布镜像不动。每一项都是实测逼出来的:
-#   - releasever      : 否则镜像里 dnf 装不了包(见 PR #83 / core#84)
-#   - cdboot + 工具链 : mksquashfs / xorriso / implantisomd5 / isohybrid 缺一不可
-#   - rpm2cpio 还原   : bootc 镜像构建期剥空 /boot,ESP 文件不在盘上,必须从 RPM 还原
-#   - shim 改名       : AlmaLinux 提供 shimx64-almalinux.efi,builder 找 shimx64.efi
-#   - dracut-live     : 没有 dmsquash-live 模块,initramfs 挂不了 root=live 的 live 根
-#                       (实测 lsinitrd 里 dmsquash-live 计数 = 0,那正是「GRUB 之后
-#                        串口再无输出、目标盘零写入」的真因)
-#   - iso.yaml        : generic-iso 的内核参数/标签来自容器里的
-#                       /usr/lib/image-builder/bootc/iso.yaml,加 console=ttyS0 才能
-#                       看见 live 引导过程(判据仍以 SSH 为准,串口只用于诊断)
-#   - verify 用户     : live 自证靠 SSH 登录;密钥对每次运行随机生成,不进仓库不进日志
+# ------------------------------------------------- Phase 1 · derive payload image --
+# Every dependency is filled in here; the release image is untouched. Each one was forced by measurements:
+#   - releasever      : otherwise dnf in the image cannot install packages (see PR #83 / core#84)
+#   - cdboot + toolchain : mksquashfs / xorriso / implantisomd5 / isohybrid are all required
+#   - rpm2cpio restore : bootc image build strips /boot empty; ESP files are not on disk and must be restored from RPMs
+#   - shim rename      : AlmaLinux ships shimx64-almalinux.efi, builder looks for shimx64.efi
+#   - dracut-live      : without dmsquash-live module, initramfs cannot mount the root=live live root
+#                        (measured: dmsquash-live count in lsinitrd = 0 -- the real cause of "after GRUB
+#                         no serial output and zero writes to the target disk")
+#   - iso.yaml         : generic-iso kernel args/label come from the container's
+#                        /usr/lib/image-builder/bootc/iso.yaml; console=ttyS0 is needed to
+#                        see the live boot process (the criterion remains SSH; serial is diagnostics only)
+#   - verify user      : live self-proof logs in over SSH; keypair generated randomly each run, never in repo or logs
 say "Phase 1 · 派生一次性 ISO payload 镜像"
 mkdir -p "$VM" "$SSH_DIR"
 chmod 700 "$SSH_DIR"
@@ -194,16 +194,16 @@ ssh-keygen -t ed25519 -N '' -C "daedalus-iso-verify@$(hostname)" -f "$SSH_KEY" >
     || die "生成 SSH 密钥对失败"
 KEY_FP="$(ssh-keygen -lf "$SSH_KEY.pub" | awk '{print $2}')"
 info "SSH 公钥指纹(sha256): $KEY_FP"
-# 授权公钥与 os-release 快照:live 自证要拿它们跟目标系统比对
+# Authorized public key and os-release snapshot: live self-proof compares them against the target system
 install -m 0644 "$SSH_KEY.pub" "$VM/authorized_keys"
 cp -f "$SCRIPT_DIR/iso-autoinstall.sh" "$SCRIPT_DIR/iso-autoinstall.service" "$VM/"
 podman run --rm "$IMAGE" cat /etc/os-release > "$VM/os-release.expected" 2>/dev/null \
     || { echo "读基准镜像的 os-release 失败" >&2; exit 2; }
 
-# 装机拉取通道:**只走代理**(外部加速镜像已退役,见文件头的 VERIFY_INSTALL_MIRROR 说明)。
-# guest 侧从 registry 拉 1.26GB,直连只有 ~60KB/s(宿主的 codeload 有 16MB/s,所以这是
-# 「到 ghcr 这条路」的问题);代理地址经 SMBIOS 递进 guest,不在宿主 export ——
-# podman build 会把 127.0.0.1 形态的代理原样递进构建容器,dnf 会连不上。
+# Install pull channel: **proxy only** (external mirror retired, see VERIFY_INSTALL_MIRROR note at file top).
+# Guest pulls 1.26GB from the registry at only ~60KB/s directly (the host's codeload does 16MB/s, so this is a
+# "path to ghcr" problem); the proxy address is passed into the guest via SMBIOS and not exported on the host --
+# podman build would pass a 127.0.0.1-style proxy into the build container and dnf would fail to connect.
 if [ -n "$GUEST_PROXY" ]; then
     info "guest 拉取走代理(地址不打印)"
 else
@@ -243,13 +243,13 @@ RUN set -eux; \\
         /etc/systemd/system/multi-user.target.wants/daedalus-iso-autoinstall.service; \\
     echo iso-payload-ok
 EOF
-# 新鲜度判定必须在派生 payload 之前:payload 镜像复刻的是这一步之后的那份内容。
+# Freshness decision must happen before deriving payload: the payload image replicates the content after this step.
 if [ "$(type -t artifact_fp_refresh 2>/dev/null)" = function ]; then
     artifact_fp_refresh "$IMAGE" || die "无法确认 $IMAGE 的新鲜度(远端 digest 查不到或拉取失败)"
     podman image exists "$IMAGE" >/dev/null 2>&1 || die "$IMAGE 在本地不存在且未能拉取"
 else
-    # 判定函数缺失(脚本被单独拷到别处跑):不能退回「本地有就跳过」——
-    # 那正是用旧镜像产出假绿的那条路径,宁可多拉一次。
+    # Decision function absent (script copied elsewhere and run alone): must not fall back to "local exists = skip" --
+    # that is exactly the path that yields false green from an old image; pulling once more is safer.
     warn "找不到 artifact-fingerprint.sh → 无条件重拉 $IMAGE(不做新鲜度比对)"
     net_retry "$NET_PULL_TIMEOUT" "$NET_PULL_ATTEMPTS" \
         podman pull --retry 3 --retry-delay 5s "$IMAGE" >>"$LOG" 2>&1 \
@@ -259,7 +259,7 @@ podman build --security-opt label=disable --http-proxy=false -t localhost/daedal
     || { bad "派生 payload 镜像失败,见 $LOG"; exit 1; }
 ok "payload 镜像就绪: localhost/daedalus-iso-payload"
 
-# ------------------------------------------------------- Phase 2 · 出 ISO ------
+# ------------------------------------------------------- Phase 2 · build ISO -----
 say "Phase 2 · 用新版 image-builder CLI 出 generic-iso"
 mkdir -p "$OUT"; rm -rf "$OUT"/*
 podman run --rm --privileged --security-opt label=disable \
@@ -271,16 +271,16 @@ ISO="$(find "$OUT" -name '*.iso' | head -1)"
 [ -n "$ISO" ] || { bad "builder 报成功但没有 .iso"; exit 1; }
 ok "ISO: $ISO($(du -h "$ISO" | cut -f1))"
 
-# --------------------------------------- Phase 3 · 引导 ISO:live 自证 + 无人值守装 --
+# --------------------------------------- Phase 3 · boot ISO: live self-proof + unattended install --
 say "Phase 3 · 引导 ISO:先自证 live 系统可用,再看它能否无人值守装到盘"
 rm -f "$TARGET"
 qemu-img create -f qcow2 "$TARGET" "$DISK_SIZE" >>"$LOG" 2>&1 || die "创建目标盘失败"
 ok "目标盘(每次新建,不复用旧盘): $TARGET($DISK_SIZE)"
 : > "$SERIAL_LIVE"
 
-# 目标盘是 virtio 盘 → guest 内是 /dev/vda;ISO 走 cdrom → /dev/sr0。
-# daedalus.install.disk 由内核参数点名:live 里的装机脚本只认这个参数,不做任何选盘推测。
-# SMBIOS type=1 serial 是代理地址的唯一递入通道(空时不加该参数,guest 侧即无代理)。
+# Target disk is a virtio disk -> /dev/vda inside the guest; the ISO is cdrom -> /dev/sr0.
+# daedalus.install.disk is named by kernel arg: the installer script in the live env reads only this arg, no disk guessing.
+# SMBIOS type=1 serial is the only channel for the proxy address (no proxy in guest when empty, so omit the arg).
 SMBIOS_ARGS=()
 [ -n "$GUEST_PROXY" ] && SMBIOS_ARGS+=("-smbios" "type=1,serial=$GUEST_PROXY")
 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m "$MEM" -smp 2 \
@@ -295,9 +295,9 @@ info "qemu pid=$QEMU_PID,串口 → $SERIAL_LIVE"
 SSH_OPTS="-i $SSH_KEY -p $SSH_PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o BatchMode=yes -o LogLevel=ERROR"
 live_ssh() { ssh $SSH_OPTS verify@127.0.0.1 "$@" 2>>"$LOG"; }
 
-# target_partition_evidence —— 独立于串口的「盘上真有系统」证据。
-#   qcow2 不是块设备,fdisk/parted 直接读不了,故先用 qemu-img dd 把盘首(含主 GPT)
-#   抽成一个普通文件,再对它做 GPT 结构与分区条目数断言。只看「装好了」的自述不够。
+# target_partition_evidence -- "there really is a system on the disk" evidence independent of serial.
+#   qcow2 is not a block device; fdisk/parted cannot read it directly, so first use qemu-img dd to extract the
+#   disk head (including primary GPT) into a regular file, then assert GPT structure and partition entry count. The self-report "installed" alone is not enough.
 target_partition_evidence() {
     local head="$WORK/target-head.img"
     qemu-img dd -f qcow2 -O raw if="$TARGET" of="$head" bs=512 count=4096 >/dev/null 2>&1 \
@@ -316,7 +316,7 @@ PY
     grep -qE 'GPT=True ENTRY_COUNT=[1-9][0-9]* NONEMPTY_PARTITIONS=[1-9]' "$WORK/target-gpt.txt"
 }
 
-# ---- 段一 a:等 SSH 可用 ----
+# ---- Segment 1a: wait for SSH ----
 live_ok=0; install_possible=1; elapsed=0
 while [ "$elapsed" -lt "$BOOT_TIMEOUT" ]; do
     if live_ssh true >/dev/null 2>&1; then live_ok=1; break; fi
@@ -332,7 +332,7 @@ if [ "$live_ok" -ne 1 ]; then
     verdict="LIVE_UNREACHABLE"
 else
     ok "SSH 登录成功(live 自证的第 1 条)"
-    # ---- 段一 b:根确为 live 介质 ----
+    # ---- Segment 1b: root really is the live medium ----
     live_src="$(live_ssh "findmnt -no SOURCE / 2>/dev/null || true" | tr -d '\r')"
     live_fstype="$(live_ssh "findmnt -no FSTYPE / 2>/dev/null || true" | tr -d '\r')"
     live_run="$(live_ssh "ls -d /run/live /run/initramfs/live 2>/dev/null | head -1" | tr -d '\r')"
@@ -342,7 +342,7 @@ else
         *live*|*squashfs*|*overlay*) live_media=1 ;;
     esac
     [ "$live_media" -eq 1 ] && ok "根确为 live 介质" || bad "根不像 live 介质(source=$live_src fstype=$live_fstype)"
-    # ---- 段一 c:系统就是本镜像 ----
+    # ---- Segment 1c: the system is this image ----
     live_osrel="$(live_ssh "cat /etc/os-release 2>/dev/null" | tr -d '\r')"
     printf '%s\n' "$live_osrel" > "$WORK/live-os-release.txt"
     if [ "$live_osrel" = "$(cat "$VM/os-release.expected")" ]; then
@@ -357,8 +357,8 @@ else
         && ok "live 根里有 Daedalus 的安全策略(/opt/daedalus/shared/policy.toml)" \
         || bad "live 根里没有 Daedalus 安全策略 —— 装的可能不是本镜像"
     live_ssh "cat /proc/cmdline" > "$WORK/live-cmdline.txt" 2>/dev/null
-    # 上游 iso.yaml 的字段是 kernel_args(不是 kernelargs),写错了会被静默忽略 ——
-    # 这一条就是为了让那种静默失效当场暴露,而不是等 40 分钟的超时。
+    # Upstream iso.yaml's field is kernel_args (not kernelargs); a typo is silently ignored --
+    # this assertion exists to expose that silent failure on the spot instead of waiting 40 minutes.
     if grep -q 'daedalus.install.disk=' "$WORK/live-cmdline.txt" 2>/dev/null; then
         ok "live 内核参数里带上了装机目标盘(iso.yaml 的 kernel_args 生效)"
     else
@@ -368,14 +368,14 @@ else
     live_ssh "lsblk -o NAME,SIZE,TYPE,MOUNTPOINTS" > "$WORK/live-lsblk.txt" 2>/dev/null
 fi
 
-# ---- 段一 b:P2-2b 无人值守装机 ----
+# ---- Segment 2: P2-2b unattended install ----
 install_state="SKIPPED"
 if [ "$live_ok" -eq 1 ] && [ "$install_possible" -eq 1 ]; then
     say "Phase 3.2 · 等无人值守装机完成(live 里 bootc install to-disk)"
     elapsed=0; poll=0
     while [ "$elapsed" -lt "$INSTALL_TIMEOUT" ]; do
         if ! kill -0 "$QEMU_PID" 2>/dev/null; then install_state="DONE"; break; fi
-        # 每 30s 问一次单元状态:单元失败就当场收证据收工,不把时间耗在等超时上
+        # Poll unit state every 30s: when the unit fails, collect evidence on the spot and stop instead of waiting for timeout
         poll=$((poll+10))
         if [ "$poll" -ge 30 ]; then
             poll=0
@@ -390,17 +390,17 @@ if [ "$live_ok" -eq 1 ] && [ "$install_possible" -eq 1 ]; then
     else
         [ "$install_state" = "FAILED" ] || install_state="NOT_DONE"
         bad "安装器未自行完成(单元状态=$install_state)—— 明确记 BLOCKED,不当成笼统 TIMEOUT"
-        # 每次尝试一份日志(第 N 次 = <base>.N),这里**全量**收集:只收最后一份就会把
-        # 第一次为什么失败盖掉 —— 那正是"Device ... is mounted"看不懂的根源。
+        # One log per attempt (attempt N = <base>.N); collect **all** here: taking only the last would hide
+        # why the first attempt failed -- the root cause behind unreadable "Device ... is mounted".
         live_ssh 'for f in /run/daedalus-iso-autoinstall.log*; do [ -f "$f" ] || continue; echo "### $f"; cat "$f"; done' > "$WORK/install-attempt.log" 2>/dev/null
-        # 每次尝试一行摘要(attempt/src/rc/class):让"外因不可得"与"装机逻辑失败"在
-        # artifact 里就能分开,不用人去翻上面那一大坨日志。
+        # One summary line per attempt (attempt/src/rc/class): lets "external unavailable" and "install-logic failure" be separated in the
+        # artifact without digging through the huge log above.
         live_ssh 'cat /run/daedalus-iso-install-summary.txt 2>/dev/null' > "$WORK/install-summary.txt" 2>/dev/null || true
-        # 外因 vs 逻辑:摘要里每一行都带 class=transient|fatal(见 iso-autoinstall.sh)。
-        # 全是 transient → 这次失败是**外部网络**(拉 source 镜像时 TCP/TLS 抖了),
-        # 不是装机逻辑坏了;出现 fatal 才是逻辑问题(ref 写错 / 盘选错 / 脚本崩)。
-        # 2026-11-19 实测:guest 经宿主代理拉 ghcr.io 时被 connection reset,两次尝试
-        # 都判 transient —— 这类失败不该让整条出货腿红(同 #138 的抱怨)。
+        # External cause vs logic: each summary line carries class=transient|fatal (see iso-autoinstall.sh).
+        # All transient -> this failure is **external network** (TCP/TLS blip while pulling the source image),
+        # not broken install logic; any fatal means a logic problem (bad ref / wrong disk / script crash).
+        # Measured 2026-11-19: guest via host proxy pulling ghcr.io hit connection reset, both attempts
+        # classified transient -- such failures must not turn the whole shipping leg red (same complaint as #138).
         if [ -s "$WORK/install-summary.txt" ] \
            && grep -q 'attempt=' "$WORK/install-summary.txt" \
            && ! grep -q 'class=fatal' "$WORK/install-summary.txt"; then
@@ -409,24 +409,24 @@ if [ "$live_ok" -eq 1 ] && [ "$install_possible" -eq 1 ]; then
         fi
         live_ssh "systemctl status daedalus-iso-autoinstall --no-pager 2>&1" > "$WORK/install-unit-status.txt" 2>/dev/null
         live_ssh "lsblk -o NAME,SIZE,TYPE,MOUNTPOINTS" > "$WORK/live-lsblk-after-install.txt" 2>/dev/null
-        # 失败现场:谁占着目标盘。下一次红时,这份证据直接给出答案。
+        # Failure scene: who holds the target disk. On the next red, this evidence gives the answer directly.
         live_ssh "findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS; echo '--- lsblk -f ---'; lsblk -f" > "$WORK/live-mounts-after-install.txt" 2>/dev/null
         info "装机尝试日志 → $WORK/install-attempt.log"
-        # 打**全量**(每次尝试一份,带 ### 分隔头):只打尾部会把第一次尝试为什么失败
-        # 留在 artifact 里 —— 而 artifact 有 1.5G,取证成本高到没人愿意下载。
+        # Dump the **whole thing** (one file per attempt, separated by ### headers): printing only the tail would leave why the first attempt failed
+        # inside the artifact -- and artifacts are 1.5G, expensive enough that nobody wants to download them.
         sed 's/^/         /' "$WORK/install-attempt.log" 2>/dev/null | head -200
-        # 现场:失败当刻谁占着盘 / 盘上有没有分区。
+        # Scene: who holds the disk at the moment of failure / does the disk have partitions.
         sed 's/^/         /' "$WORK/live-mounts-after-install.txt" 2>/dev/null | head -40
     fi
 fi
 
 kill "$QEMU_PID" 2>/dev/null; sleep 1; kill -9 "$QEMU_PID" 2>/dev/null; QEMU_PID=""
 
-# ---- 段二:引导装好的盘,等 login: ----
+# ---- Segment 2: boot the installed disk, wait for login: ----
 installed_state="SKIPPED"
 if [ "$install_state" = "DONE" ]; then
     say "Phase 3.3 · 引导装好的盘,等串口 login:"
-    # 独立于串口的证据:目标盘必须有分区表(只看「装好了」的自述是不够的)
+    # Evidence independent of serial: the target disk must have a partition table (the self-report "installed" alone is not enough)
     if target_partition_evidence; then
         ok "目标盘有分区表(GPT + 非空分区条目)"
     else
@@ -458,24 +458,24 @@ if [ "$install_state" = "DONE" ]; then
     kill "$QEMU_PID" 2>/dev/null; sleep 1; kill -9 "$QEMU_PID" 2>/dev/null; QEMU_PID=""
 fi
 
-# ------------------------------------------------------------------- 判定汇总 --
-# 顺序很重要:BLOCKED_EXTERNAL 必须**先于**兜底的 LIVE_OK 判。
-# (2026-11-19 实跑踩过:早先把 `elif live_ok -eq 1 → LIVE_OK` 放在 BLOCKED_EXTERNAL
-#  之前,那一步把外因分支整个遮住 —— live 自证通过时永远判 LIVE_OK,装机因外部网络
-#  未完成也照样把出货腿判红。判定表由 tests/ci/iso-verdict-test.sh 钉住。)
+# ------------------------------------------------------------------- verdict summary --
+# Order matters: BLOCKED_EXTERNAL must be checked **before** the fallback LIVE_OK.
+# (Hit in a real run 2026-11-19: putting `elif live_ok -eq 1 -> LIVE_OK` before BLOCKED_EXTERNAL
+#  masked the external-cause branch entirely -- live self-proof passing always yielded LIVE_OK, and install failing due to external network
+#  still turned the shipping leg red. The verdict table is pinned by tests/ci/iso-verdict-test.sh.)
 if [ "$live_ok" -eq 1 ] && [ "$installed_state" = "INSTALLED_LOGIN" ]; then
     verdict="INSTALLED_LOGIN"
 elif [ "$live_ok" -eq 0 ]; then
     verdict="LIVE_UNREACHABLE"
 elif [ "$install_state" = "BLOCKED_EXTERNAL" ]; then
-    # live 自证通过、ISO 本身没问题,只是装机时拉不到 source 镜像(外部)。
+    # Live self-proof passed and the ISO itself is fine; only the install could not reach the source image (external).
     verdict="BLOCKED_EXTERNAL"
 else
     verdict="LIVE_OK"
 fi
 
-# 判定落盘:出货 workflow 的「ISO 晋级到 Release」那一步读它 —— 只有
-# INSTALLED_LOGIN 才允许把 ISO 当用户资产发出去(没验过装机的 ISO 不该被当安装器发布,见 #191)。
+# Record the verdict to disk: the shipping workflow's "promote ISO to Release" step reads it -- only
+# INSTALLED_LOGIN may publish the ISO as a user asset (an ISO that never proved install must not ship as an installer, see #191).
 printf '%s\n' "$verdict" > "$WORK/iso-verdict.txt"
 
 say "Summary"

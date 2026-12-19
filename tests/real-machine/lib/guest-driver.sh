@@ -1,39 +1,39 @@
 # shellcheck shell=bash
 # =============================================================================
-# guest-driver.sh —— 一次性 verify 镜像 → qcow2 → QEMU guest → SSH 的共享驱动
+# guest-driver.sh -- shared driver: disposable verify image -> qcow2 -> QEMU guest -> SSH
 # =============================================================================
-# 解决什么问题
-#   「只有真 guest 才能证伪」的探针(沙箱反证 / audit 真 inode / 破坏性插件 /
-#   写守卫 / 只读插件 / 插件盘点 / copilot / bootc install+upgrade)每条都要
-#   同一套准备动作:派生一个**带登录凭据的一次性镜像** → 出 qcow2 → 起 QEMU →
-#   等 SSH。这套动作在本文件里只实现一次,探针只写自己的断言。
+# What it solves
+#   The probes that only a real guest can falsify (sandbox counter-example / audit real
+#   inode / destructive plugins / write guard / read-only plugins / plugin inventory /
+#   copilot / bootc install+upgrade) all need the same setup: derive a disposable image
+#   **with login credentials** -> qcow2 -> QEMU -> wait for SSH. Implemented once here; the probes only write their own assertions.
 #
-# 为什么需要派生镜像
-#   发布镜像没有登录凭据(78-dev-user.sh 是凭据门控的,CI 不传),而探针必须在
-#   guest 内执行。派生镜像复刻 78-dev-user.sh 的组/用户/sudoers/tmpfiles,只在
-#   本地存在:不推 registry、不进发布产物、口令随机且用完即弃(证据只记指纹)。
+# Why a derived image
+#   Release images have no login credentials (78-dev-user.sh is credential-gated and CI
+#   passes none), yet the probes must run inside the guest. The derived image replicates
+#   78-dev-user.sh's groups/user/sudoers/tmpfiles and exists locally only: not pushed to a registry, not part of the release artifacts, password random and discarded after use (the evidence keeps only the fingerprint).
 #
-# 用法(在 x86-64-v3 + KVM 宿主上,需 rootful podman 与 root)
+# Usage (on an x86-64-v3 + KVM host, with rootful podman and root)
 #   source tests/real-machine/lib/guest-driver.sh
-#   driver_init                 # 幂等:工作目录已有 qcow2 就复用
-#   driver_boot                 # 起 QEMU 并等 SSH;导出 DRIVER_QEMU_PID
-#   gssh uname -r               # 在 guest 里执行
+#   driver_init                 # idempotent: reuse the qcow2 already in the work dir
+#   driver_boot                 # start QEMU and wait for SSH; exports DRIVER_QEMU_PID
+#   gssh uname -r               # run inside the guest
 #   gssh_scp /local/path /remote/path
 #   driver_verdict PASS "A3-1 ..."
-#   driver_exit                 # 累积语义:任一条 FAIL 即非零
+#   driver_exit                 # cumulative: any FAIL makes the exit code non-zero
 #
-# 环境变量
-#   VERIFY_IMAGE        基准镜像(默认 ghcr.io/daedalusys/daedalus-os:latest)
-#   VERIFY_WORK         工作目录(默认:调用者家目录下 daedalus-guest-driver)
-#   VERIFY_MEM          引导内存 MiB(默认 4096)
-#   VERIFY_BOOT_TIMEOUT 等 SSH/重启的单步上限秒数(默认 240)
-#   VERIFY_SSH_PORT     hostfwd 的宿主端口(默认 2223;避开 iso-verify.sh 的 2222)
-#   DRIVER_QEMU_SNAPSHOT    1 时引导写入落临时 overlay(基础 qcow2 不被写脏)
-#   DRIVER_QEMU_EXTRA_ARGS  追加到 qemu 命令行的原始参数串(如再挂一块盘)
+# Environment variables
+#   VERIFY_IMAGE        base image (default ghcr.io/daedalusys/daedalus-os:latest)
+#   VERIFY_WORK         work dir (default: daedalus-guest-driver under the caller's home)
+#   VERIFY_MEM          boot memory MiB (default 4096)
+#   VERIFY_BOOT_TIMEOUT per-step ceiling in seconds for SSH/reboot waits (default 240)
+#   VERIFY_SSH_PORT     host port for hostfwd (default 2223; avoids iso-verify.sh's 2222)
+#   DRIVER_QEMU_SNAPSHOT    1 routes boot writes to a temporary overlay (base qcow2 stays clean)
+#   DRIVER_QEMU_EXTRA_ARGS  raw argument string appended to the qemu command line (e.g. an extra disk)
 # =============================================================================
 
-# 指纹工具与被测镜像绑定:复用 qcow2 前必须先确认它是由**当前**镜像构建的。
-# 库不在时报「取不到指纹」会把人引向镜像问题,所以先显式判死。
+# The fingerprint tool is bound to the image under test: reusing a qcow2 requires that it
+# was built from the **current** image. A missing library would report "cannot get fingerprint" and point at the image, so fail explicitly first.
 _fp_lib="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/artifact-fingerprint.sh"
 [ -r "$_fp_lib" ] || {
     echo "缺少指纹工具库: $_fp_lib(本库必须与 guest-driver.sh 同目录)" >&2
@@ -41,15 +41,15 @@ _fp_lib="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/artifact-fingerprin
 }
 # shellcheck source=artifact-fingerprint.sh
 . "$_fp_lib"
-# 导出 OCI 归档经「有界 + 重试」:一次卡住的导出(磁盘慢/IO 争抢)不能无限期挂着。
+# Exporting the OCI archive goes through the bounded+retry helper: an export that hangs (slow disk, IO contention) must not block forever.
 # shellcheck source=/dev/null
 . "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/net-retry.sh"
 
-# 组/用户/口令:与 78-dev-user.sh 的要点一致(见下方 driver_derive 注释)。
+# Groups/user/password match the essentials of 78-dev-user.sh (see the driver_derive comment below).
 DRIVER_USER="verify"
 
-# 工作目录与日志:证据要能被**调用者**读走(CI upload-artifact 以 runner 用户读),
-# 而本驱动以 root 跑,故把工作目录归还给发起 sudo 的用户。
+# Work dir and log: the evidence must be readable by the **caller** (CI upload-artifact reads it
+# as the runner user), while this driver runs as root, so hand the work dir back to the user who invoked sudo.
 _inv="${SUDO_USER:-$USER}"
 _inv_home="$(getent passwd "$_inv" 2>/dev/null | cut -d: -f6)"; [ -n "${_inv_home:-}" ] || _inv_home="$HOME"
 DRIVER_WORK="${VERIFY_WORK:-$_inv_home/daedalus-guest-driver}"
@@ -84,13 +84,13 @@ driver_cleanup() {
         kill -9 "$DRIVER_QEMU_PID" 2>/dev/null
         DRIVER_QEMU_PID=""
     fi
-    # 归还工作目录给调用者(证据要能被非 root 读走;失败路径也要还)。
+    # Hand the work dir back to the caller (evidence must be readable by non-root; the failure path does the same).
     chown -R "${_owner:-root}" "$DRIVER_WORK" 2>/dev/null || true
 }
 
-# derive <from-ref> <new-tag> <extra-containerfile-lines> —— 派生一次性 verify 镜像。
-# 复刻 78-dev-user.sh 的要点:video/render 组病态半初始化必须先补 /etc/group
-# (否则 useradd -G 直接失败);home 必须走 tmpfiles(bootc 不从镜像 seed /var)。
+# derive <from-ref> <new-tag> <extra-containerfile-lines> -- derive a disposable verify image.
+# Mirrors 78-dev-user.sh: the video/render groups may be half-initialized, so /etc/group
+# must be patched first (otherwise useradd -G fails); the home dir must come from tmpfiles (bootc does not seed /var from the image).
 driver_derive() {
     local from="$1" tag="$2" extra="$3"
     cat > "$DRIVER_WORK/Containerfile" <<EOF
@@ -108,9 +108,9 @@ EOF
         || { bad "派生镜像 $tag 构建失败,见 $DRIVER_LOG"; driver_cleanup; exit 1; }
 }
 
-# driver_init —— 幂等:qcow2 与派生镜像已就绪**且由当前被测镜像构建**时复用
-# (重跑探针时省掉 ~7GB 构建)。
-# 导出:DRIVER_QCOW2 / DRIVER_IMAGE_BASE
+# driver_init -- idempotent: reuse the qcow2 and the derived image when they are ready
+# **and** were built from the current image under test (saves the ~7GB rebuild on re-runs).
+# Exports: DRIVER_QCOW2 / DRIVER_IMAGE_BASE
 driver_init() {
     local vm="$DRIVER_WORK/verify-image"
     local out="$DRIVER_WORK/output"
@@ -121,14 +121,14 @@ driver_init() {
     : > "$DRIVER_SERIAL"
     DRIVER_QCOW2="$(find "$out/qcow2" -name '*.qcow2' 2>/dev/null | head -1)"
 
-    # 复用判据必须包含「产物与当前被测镜像同源」:只看文件在不在,会让上一次
-    # run 留下的旧 qcow2 冒充本次镜像的产物,门禁结论因此失真。
+    # The reuse criterion must include "built from the current image under test": looking only
+    # at whether the file exists lets a stale qcow2 from a previous run pose as this image's artifact, which falsifies the gate verdict.
     local fp_file="$DRIVER_WORK/.qcow2-fingerprint" fp_now
     if fp_now="$(artifact_fingerprint "$DRIVER_IMAGE")"; then :; else
         bad "取不到被测镜像 $DRIVER_IMAGE 的指纹"; exit 1
     fi
-    # 产物必须是**唯一**的那一个:目录里有多个 .qcow2 时,按名字取第一个就可能
-    # 取到旧的,而指纹会被写到它头上。复用与重建两条路都守这条。
+    # The artifact must be the **only** one: with several .qcow2 files in the dir, taking the first
+    # by name can grab a stale one and the fingerprint gets written onto it. Both the reuse and the rebuild path enforce this.
     local qcow2_count
     qcow2_count="$(find "$out/qcow2" -name '*.qcow2' -type f 2>/dev/null | wc -l | tr -d ' ')"
     if [ "${VERIFY_FORCE_REBUILD:-0}" = "1" ]; then
@@ -148,8 +148,8 @@ driver_init() {
         rm -f "$DRIVER_QCOW2" 2>/dev/null || true
         podman rmi -f "$DRIVER_IMAGE_BASE" >/dev/null 2>&1 || true
         DRIVER_QCOW2=""
-        # 决定重建就先把指纹删掉:万一构建中途失败,下一轮不能拿半成品当产物复用,
-        # 更不能给它盖上本次镜像的指纹。
+        # Delete the fingerprint before deciding to rebuild: if the build fails halfway, the next
+        # round must not reuse the half-built artifact, let alone stamp it with this image's fingerprint.
         artifact_fp_remove "$fp_file"
     fi
 
@@ -158,8 +158,8 @@ driver_init() {
     DRIVER_VPASS="$(cat "$DRIVER_PASS_FILE")"
 
     say "driver_init · 派生一次性 verify 镜像(本地,不推 registry)"
-    # 被测镜像的新鲜度由上面的 artifact_fingerprint 统一负责;这里再判一次
-    # 「本地有没有」就会绕过远端比对,让旧内容冒充本次镜像。
+    # Freshness of the image under test is owned by artifact_fingerprint above; checking
+    # "does it exist locally" again here would bypass the remote comparison and let old content pose as this image.
     driver_derive "$DRIVER_IMAGE" "$DRIVER_IMAGE_BASE" ""
     ok "派生镜像就绪: $DRIVER_IMAGE_BASE(verify 用户: $DRIVER_USER,密码随机)"
 
@@ -171,20 +171,20 @@ driver_init() {
         quay.io/centos-bootc/bootc-image-builder:latest \
         --local --type qcow2 --output /output "$DRIVER_IMAGE_BASE" >>"$DRIVER_LOG" 2>&1 \
         || { bad "bootc-image-builder 失败,见 $DRIVER_LOG"; exit 1; }
-    # 产物必须是**这次** builder 出的那一个:目录里若还留着别的 .qcow2(删失败的
-    # 旧产物、builder 自己多产出的),按名字取第一个就可能取到旧的,而下面会把
-    # 本次镜像的指纹写到它头上 —— 那等于拿旧产物冒充本次结果。
+    # The artifact must be the one this builder produced: if other .qcow2 files remain (old ones
+    # that failed to delete, extra output from the builder), taking the first by name can grab
+    # a stale one, and the fingerprint below would be written onto it -- presenting a stale artifact as this run's result.
     qcow2_count="$(find "$out/qcow2" -name '*.qcow2' -type f | wc -l | tr -d ' ')"
     [ "$qcow2_count" = 1 ] || { bad "产物目录里有 $qcow2_count 个 .qcow2,期望恰好 1 个(见 $DRIVER_LOG)"; exit 1; }
     DRIVER_QCOW2="$(find "$out/qcow2" -name '*.qcow2' -type f | head -1)"
     [ -n "${DRIVER_QCOW2:-}" ] || { bad "builder 没产出 qcow2"; exit 1; }
     [ -s "$DRIVER_QCOW2" ] || { bad "builder 产出的 qcow2 是空文件: $DRIVER_QCOW2"; exit 1; }
     ok "qcow2: $DRIVER_QCOW2($(du -h "$DRIVER_QCOW2" | cut -f1))"
-    # 指纹最后写:中途失败不会留下「产物在但没建完」的指纹。
+    # Write the fingerprint last: a failure midway leaves no fingerprint claiming "artifact present but build incomplete".
     artifact_fp_write "$fp_file" "$fp_now"
 }
 
-# driver_oci_archive <tag> <out-path> —— 把镜像打成 OCI 归档(scp 进 guest 用)。
+# driver_oci_archive <tag> <out-path> -- pack the image as an OCI archive (for scp into the guest).
 driver_oci_archive() {
     local tag="$1" path="$2"
     net_retry "$NET_SAVE_TIMEOUT" "$NET_SAVE_ATTEMPTS" \
@@ -193,11 +193,11 @@ driver_oci_archive() {
     ok "OCI 归档: $path($(du -h "$path" | cut -f1))"
 }
 
-# driver_boot —— 起 QEMU(可写,允许重启),等 SSH 可达。导出 DRIVER_QEMU_PID。
-# DRIVER_QEMU_SNAPSHOT=1 时写入落临时 overlay:基础 qcow2 不被写脏,多个探针
-# 可安全复用同一份 qcow2(overlay 在重启间保持,故 boot/reboot 序列照常)。
+# driver_boot -- start QEMU (writable, reboots allowed) and wait for SSH. Exports DRIVER_QEMU_PID.
+# With DRIVER_QEMU_SNAPSHOT=1 writes land in a temporary overlay: the base qcow2 stays clean
+# and several probes can safely share one qcow2 (the overlay survives reboots, so boot/reboot sequences work as usual).
 driver_boot() {
-    # 上一个探针若硬退出可能留下占着同端口的 qemu;只清我们自己的端口。
+    # A previous probe that died hard may leave a qemu holding the same port; only clear our own port.
     pkill -f "hostfwd=tcp::${DRIVER_SSH_PORT}-:22" 2>/dev/null && sleep 1
     local drive_opts="if=virtio,format=qcow2"
     [ "${DRIVER_QEMU_SNAPSHOT:-0}" = 1 ] && drive_opts="$drive_opts,snapshot=on"
@@ -226,16 +226,16 @@ EOF
     ok "SSH 可达(${DRIVER_USER}@127.0.0.1:${DRIVER_SSH_PORT})"
 }
 
-# gssh <cmd...> —— 在 guest 里执行(gssh -o ... 'cmd',或 gssh cmd1 '&&' cmd2)。
+# gssh <cmd...> -- run inside the guest (gssh -o ... 'cmd', or gssh cmd1 '&&' cmd2).
 gssh() { ssh "${DRIVER_SSH_OPTS[@]}" "${DRIVER_USER}@127.0.0.1" "$@" </dev/null; }
 
-# gssh_scp <local> <remote> —— 把文件送进 guest。
+# gssh_scp <local> <remote> -- copy a file into the guest.
 gssh_scp() {
     scp -P "$DRIVER_SSH_PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
         "$1" "${DRIVER_USER}@127.0.0.1:$2" >>"$DRIVER_LOG" 2>&1
 }
 
-# driver_wait_ssh <秒数> —— 轮询等 SSH 可达。
+# driver_wait_ssh <seconds> -- poll until SSH answers.
 driver_wait_ssh() {
     local t="$1" i=0
     while [ "$i" -lt "$t" ]; do
@@ -245,8 +245,8 @@ driver_wait_ssh() {
     return 1
 }
 
-# driver_reboot_and_wait <旧 boot_id> <秒数> —— 等 guest 重启后 SSH 回来且 boot_id 变化,
-# 成功时把新 boot_id 打到 stdout。
+# driver_reboot_and_wait <old boot_id> <seconds> -- wait for SSH after the guest rebooted and the
+# boot_id changed; prints the new boot_id to stdout on success.
 driver_reboot_and_wait() {
     local old="$1" t="$2" i=0 b
     while [ "$i" -lt "$t" ]; do
@@ -259,7 +259,7 @@ driver_reboot_and_wait() {
     return 1
 }
 
-# driver_verdict <PASS|FAIL> <说明> —— 结论累积:任一 FAIL 即 driver_exit 非零。
+# driver_verdict <PASS|FAIL> <message> -- verdicts accumulate: any FAIL makes driver_exit non-zero.
 driver_verdict() {
     local v="$1"; shift
     printf '%s  %s\n' "$v" "$*"
@@ -268,7 +268,7 @@ driver_verdict() {
     return 0
 }
 
-# driver_exit —— 统一收尾:清理 QEMU、归还工作目录、按累积结果给退出码。
+# driver_exit -- single teardown: clean up QEMU, hand the work dir back, exit code from the accumulated verdicts.
 driver_exit() {
     driver_cleanup
     if [ "$DRIVER_FAIL_N" -gt 0 ]; then

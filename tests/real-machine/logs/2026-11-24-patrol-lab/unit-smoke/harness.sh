@@ -1,8 +1,8 @@
 #!/bin/bash
-# 在靶场 guest(真实 systemd 252 + root)上冒烟验证 daedalus-patrol.service 的
-# StateDirectory / UMask / ExecStartPre 链 / BindReadOnlyPaths / LoadCredential 语义。
-# 影子单元的 [Unit] 与 [Service] 段与真实单元逐行一致,只有 ExecStart 换成探针
-# (靶场镜像里没有 opencode,也没有 daedalus-patrol 二进制)。
+# Smoke-test daedalus-patrol.service semantics (StateDirectory / UMask / ExecStartPre chain /
+# BindReadOnlyPaths / LoadCredential) on the lab guest (real systemd 252 + root).
+# The shadow unit's [Unit] and [Service] sections match the real unit line for line; only ExecStart
+# is replaced by a probe (the lab image has no opencode and no daedalus-patrol binary).
 set -u
 
 UNIT=patrol-unit-smoke
@@ -14,7 +14,7 @@ chmod 600 /etc/credstore/smtp-username /etc/credstore/smtp-password
 
 cat > /usr/local/bin/patrol-probe <<'PROBEEOF'
 #!/bin/sh
-# 模拟 AI 客户端:在 HOME 下建数据目录、写日志/会话库,并读宿主的只读配置。
+# Emulates the AI client: creates the data dir under HOME, writes logs/session DB, and reads the host's read-only config.
 set -u
 echo "uid=$(id -u) umask=$(umask) HOME=$HOME"
 mkdir -p "$HOME/.local/share/opencode/log"
@@ -90,9 +90,9 @@ ExecStart=/usr/local/bin/patrol-probe
 UNITEOF
 systemctl daemon-reload
 
-# 每轮只打印本轮新增的日志:按行数切,不靠 --since(它只精确到秒,会把上一轮的
-# 尾巴算进这一轮)。
-run() {   # run <tag> <描述>
+# Print only this round's new journal lines: slice by line count, not --since (which is only
+# second-granular and would count the previous round's tail into this round).
+run() {   # run <tag> <description>
     local tag=$1 desc=$2 before
     echo "########## $tag: $desc ##########"
     systemctl reset-failed $UNIT.service 2>/dev/null
@@ -106,12 +106,12 @@ run() {   # run <tag> <描述>
     echo
 }
 
-# A:宿主没有 opencode 配置目录(bind 源缺失,`-` 前缀跳过,home 也没被 systemd 预建)
+# A: host has no opencode config dir (bind source missing, `-` prefix skips, home not pre-created by systemd either)
 if [ -e /root/.config/opencode ]; then mv /root/.config/opencode /root/.config/opencode.smoke-bak; fi
 rm -rf /var/lib/daedalus-patrol
 run A "host has NO /root/.config/opencode (bind source missing)"
 
-# B:宿主有配置 + auth.json;数据目录里预置上轮残留,验证每轮重建
+# B: host has config + auth.json; data dir pre-seeded with previous-round leftovers, verify per-round rebuild
 mkdir -p /root/.config/opencode
 printf '{"marker":"host-config"}\n' > /root/.config/opencode/opencode.json
 mkdir -p /root/.local/share/opencode
@@ -121,7 +121,7 @@ mkdir -p /var/lib/daedalus-patrol/home/.local/share/opencode/log
 echo "stale-from-previous-round" > /var/lib/daedalus-patrol/home/.local/share/opencode/log/stale.log
 run B "host HAS config + auth.json, data dir has leftovers"
 
-# C:凭据复制片段(片段级,不是单元级 —— 制造 ENOSPC/EACCES 不在靶场范围内)
+# C: credential copy fragment (fragment level, not unit level -- creating ENOSPC/EACCES is out of lab scope)
 echo "########## C: auth.json copy fragment ##########"
 mkdir -p /root/.local/share/opencode
 printf '{}\n' > /root/.local/share/opencode/auth.json
@@ -132,7 +132,7 @@ rm -f /root/.local/share/opencode/auth.json
 echo "cp_source_missing_exit=$?  (期望 0:用内联 provider 凭据的部署没有 auth.json)"
 echo
 
-# 清理
+# Cleanup
 systemctl stop $UNIT.service 2>/dev/null
 rm -f /etc/systemd/system/$UNIT.service /usr/local/bin/patrol-probe
 rm -rf /etc/credstore /root/.config/opencode /root/.local/share/opencode/auth.json /var/lib/daedalus-patrol

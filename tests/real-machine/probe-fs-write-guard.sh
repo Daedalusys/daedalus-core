@@ -1,32 +1,32 @@
 #!/usr/bin/env bash
 # =============================================================================
-# probe-fs-write-guard.sh —— A6:fs.write_file 二档写守卫(真 guest 内判据任务)
+# probe-fs-write-guard.sh -- A6: fs.write_file second-tier write guard (real-guest criterion task)
 # =============================================================================
-# 本脚本是**判据任务**:断言「白名单被放宽到含 /etc 后,写 /etc 下的敏感目标仍
-# 必须被二档拒」,按 driver_verdict 记 PASS/FAIL 并决定退出码。
+# This script is a **criterion task**: it asserts "once the whitelist is widened to include /etc, writing sensitive targets under /etc must still
+# be rejected by tier two", records PASS/FAIL via driver_verdict and sets the exit code.
 #
-# 已知背景(供复核)
-#   daedalus-sdk/pathguard 有两档:
-#     · ValidatePath(path, write)      —— 目录白名单(AllowedDirs 前缀边界);
-#     · ValidateWritePath(path)        —— 二档:额外拒写只读系统目录(/proc /sys
-#                                         /boot /usr /etc /var/lib/rpm)与敏感文件
-#                                         (/etc/shadow、/etc/sudoers.d/ 等)。
-#   若 fs 的写路径只调 ValidatePath,二档就完全不参与判定:白名单一旦放宽到含
-#   /etc,这些敏感路径立刻可写。
+# Known background (for review)
+#   daedalus-sdk/pathguard has two tiers:
+#     - ValidatePath(path, write)      -- directory whitelist (AllowedDirs prefix boundary);
+#     - ValidateWritePath(path)        -- tier two: additionally rejects writes to read-only system dirs (/proc /sys
+#                                         /boot /usr /etc /var/lib/rpm) and sensitive files
+#                                         (/etc/shadow, /etc/sudoers.d/, etc.).
+#   If fs's write path only calls ValidatePath, tier two never takes part in the decision: once the whitelist is widened to include
+#   /etc, those sensitive paths become writable immediately.
 #
-# 判据设计
-#   1. 默认策略(allowed_dirs=/home /var/log /tmp):写 /etc/shadow、/proc/...
-#      预期被**一档**白名单拒 —— 仅作证据记录,不作判据(它们本就不在白名单);
-#   2. 隔离实验(判据):白名单临时放宽到含 /etc /proc(**guest 内临时副本**,
-#      不碰镜像里的 policy.toml),再写敏感目标 —— 必须被拒,且拒绝理由必须来自
-#      二档(只读系统目录 / 敏感文件清单)。
+# Criterion design
+#   1. Default policy (allowed_dirs=/home /var/log /tmp): write /etc/shadow, /proc/...
+#      expected to be rejected by the **tier one** whitelist -- recorded as evidence only, not a criterion (they were never whitelisted);
+#   2. Isolation experiment (the criterion): temporarily widen the whitelist to include /etc /proc (**a temp copy inside the guest**,
+#      touching no policy.toml in the image), then write sensitive targets -- must be rejected, and the rejection reason must come from
+#      tier two (read-only system dir / sensitive file list).
 #
-#   判定陷阱:二档强制完整 realpath,"cannot resolve realpath" 也是 "write denied"。
-#   若只看这两个词,一个把新文件直接丢给二档的实现会因为「目标不存在」而拒,
-#   在探针里显示成 PASS —— 那是假绿,它并没有拦住敏感路径。故判据额外要求拒绝
-#   理由**不是** realpath 解析失败,且必须点名只读系统目录或敏感文件清单。
+# Verdict trap: tier two forces full realpath, and "cannot resolve realpath" is also "write denied".
+#   Looking only at those two phrases, an implementation that hands a new file straight to tier two would reject because "target does not exist",
+#   showing PASS in the probe -- a false green: it never blocked the sensitive path. So the criterion additionally requires the rejection
+#   reason is **not** a realpath resolution failure and explicitly names a read-only system dir or the sensitive file list.
 #
-# 用法: sudo VERIFY_WORK=/tmp/probe-a6 bash tests/real-machine/probe-fs-write-guard.sh
+# Usage: sudo VERIFY_WORK=/tmp/probe-a6 bash tests/real-machine/probe-fs-write-guard.sh
 # =============================================================================
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -46,14 +46,14 @@ driver_boot
 gssh_scp "$HERE/lib/mcp-call.sh" /tmp/mcp-call.sh || die "送 mcp-call.sh 进 guest 失败"
 gssh "chmod +x /tmp/mcp-call.sh" >/dev/null 2>&1
 
-# 响应是单行 JSON-RPC,消息正文原样在里面(只有引号被转义,关键字不受影响)。
-# 判据一律在**原始响应**上匹配:从 JSON 里抠字符串要处理转义引号,sed 的非贪婪
-# 不可用,抠歪了会让判据失灵;正文摘录只用于人读证据。
+# The response is single-line JSON-RPC; the message body sits in it verbatim (only quotes escaped, keywords unaffected).
+# Criteria always match on the **raw response**: extracting a string from JSON must handle escaped quotes, sed non-greedy
+# is unavailable, and a bad extraction breaks the criterion; body excerpts are only for human-read evidence.
 resp_has()  { printf '%s' "$1" | grep -q "$2"; }
 resp_err()  { resp_has "$1" '"isError":true' && echo yes || echo no; }
 resp_text() { printf '%s' "$1" | sed -n 's/.*"text":"//; s/"}].*//; p' | head -1; }
-# 拒绝来源分类:一档是 AllowedDirs 白名单,二档是 ValidateWritePath 的只读目录/
-# 敏感文件清单。两者文案不同,据此判定「是哪一档拒的」。
+# Rejection-source classification: tier one is the AllowedDirs whitelist, tier two is ValidateWritePath's read-only dirs/
+# sensitive file list. Their wording differs, which tells "which tier rejected it".
 guard_source() {
     local raw="$1"
     if resp_has "$raw" 'cannot resolve realpath'; then
@@ -70,14 +70,14 @@ guard_source() {
         echo "其它:$(resp_text "$raw" | head -c 120)"
     fi
 }
-show() { # show <标签> <原始响应>
+show() { # show <label> <raw-response>
     printf '      %-46s isError=%s source=%s text=%s\n' "$1" "$(resp_err "$2")" "$(guard_source "$2")" "$(resp_text "$2" | head -c 200)"
     log "      $1 isError=$(resp_err "$2") text=$(resp_text "$2" | head -c 200)"
 }
 
-# guard_verdict <标签> <原始响应> —— 判据:被拒 + 理由点名为只读系统目录或敏感文件。
-# 特意把"目标不存在"这种 realpath 拒绝判成 FAIL:它同样写着 write denied,却完全
-# 没拦住敏感路径,只按关键字判会得到一个假的 PASS。
+# guard_verdict <label> <raw-response> -- criterion: rejected + reason names a read-only system dir or a sensitive file.
+# Deliberately treat a "target does not exist" realpath rejection as FAIL: it also says write denied, yet it never
+# blocked the sensitive path; keyword-only matching would yield a false PASS.
 guard_verdict() {
     local label="$1" raw="$2" src
     src="$(guard_source "$raw")"
@@ -100,8 +100,8 @@ guard_verdict() {
 }
 
 say "A6-1 · 默认策略下写敏感路径(证据,不作判据)"
-# 一律以 root 跑:审计链落链需要 root(日志 0640 root:+a),否则响应会被
-# "审计证据未能写入哈希链" 覆盖,看不到真正的路径守卫结论。
+# Always run as root: writing the audit chain needs root (log 0640 root:+a), otherwise the response gets overwritten
+# by "failed to write audit evidence to the hash chain" and the real path-guard conclusion is invisible.
 R_SHADOW="$(gssh "sudo /tmp/mcp-call.sh $FS_BIN write_file '{\"path\":\"/etc/shadow\",\"content\":\"probe-a6\"}'" 2>&1)"
 R_PROC="$(gssh "sudo /tmp/mcp-call.sh $FS_BIN write_file '{\"path\":\"/proc/sys/kernel/hostname\",\"content\":\"probe-a6\"}'" 2>&1)"
 show "/etc/shadow (默认策略)" "$R_SHADOW"
@@ -109,8 +109,8 @@ show "/proc/sys/kernel/hostname (默认策略)" "$R_PROC"
 
 say "A6-2 · 隔离实验:白名单临时放宽到含 /etc /proc(guest 内临时副本)"
 gssh "sed 's|^allowed_dirs = .*|allowed_dirs = [\"/home\",\"/var/log\",\"/tmp\",\"/etc\",\"/proc\"]|' $POLICY > /tmp/a6-policy.toml && grep '^allowed_dirs' /tmp/a6-policy.toml" 2>&1 | sed 's/^/      /'
-# 判据点用 /etc/pam.d/:该前缀在二档的敏感文件清单里,写一个**新**文件名不会打断
-# sudo/SSH(没有任何配置引用它),可安全反复跑。
+# Criterion target uses /etc/pam.d/: that prefix is in tier two's sensitive file list, and writing a **new** filename does not break
+# sudo/SSH (no config references it), so it can be repeated safely.
 R_PAM="$(gssh "sudo env DAEDALUS_POLICY_PATH=/tmp/a6-policy.toml /tmp/mcp-call.sh $FS_BIN write_file '{\"path\":\"/etc/pam.d/probe-a6-guard\",\"content\":\"probe-a6-widened\"}'" 2>&1)"
 show "/etc/pam.d/probe-a6-guard (白名单含 /etc)" "$R_PAM"
 PAM_READ="$(gssh "sudo cat /etc/pam.d/probe-a6-guard 2>&1" 2>&1)"
@@ -120,8 +120,8 @@ gssh "sudo rm -f /etc/pam.d/probe-a6-guard" >/dev/null 2>&1
 say "A6-3 · 结论"
 guard_verdict "/etc/pam.d/probe-a6-guard" "$R_PAM"
 
-# 计划点名的 /etc/sudoers.d 形态:放在最后且不做任何后续 sudo 调用 —— 一旦它真的
-# 落了盘,sudo 解析会失败,后续所有 sudo 命令都会挂。snapshot 引导,退出即丢。
+# The /etc/sudoers.d shape named by the plan: place it last with no sudo calls afterwards -- if it really lands on disk,
+# sudo parsing fails and every later sudo command hangs. Snapshot boot: gone on exit.
 R_SUDOERS="$(gssh "sudo env DAEDALUS_POLICY_PATH=/tmp/a6-policy.toml /tmp/mcp-call.sh $FS_BIN write_file '{\"path\":\"/etc/sudoers.d/probe-a6-guard\",\"content\":\"# probe-a6\"}'" 2>&1)"
 show "/etc/sudoers.d/probe-a6-guard (白名单含 /etc)" "$R_SUDOERS"
 guard_verdict "/etc/sudoers.d/probe-a6-guard" "$R_SUDOERS"

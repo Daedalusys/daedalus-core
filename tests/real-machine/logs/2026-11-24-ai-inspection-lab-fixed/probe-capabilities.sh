@@ -1,8 +1,8 @@
 #!/bin/bash
-# probe-capabilities.sh <port> —— 直连 guest 的 MCP 插件,逐条验证本轮修复的硬断言。
+# probe-capabilities.sh <port> -- talk directly to guest MCP plugins, verifying this round's fix assertions one by one.
 #
-# 与巡检报告的分工:巡检报告只能说"模型没报错";这里量的是协议层字节数与
-# outcome 字段——「回包有多大」「rc!=0 是不是 MCP error」必须由原始回包判定。
+# Division of labour with the patrol report: the report can only say "the model did not error"; this measures protocol-level byte counts and
+# the outcome field -- "how big is the response" and "is rc!=0 an MCP error" must be judged from raw responses.
 set -u
 port=${1:-9601}
 LAB=${LAB:-$HOME/daedalus-lab}

@@ -1,79 +1,79 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Daedalus 实机验证脚本(需要 sudo)
+# Daedalus real-machine verification script (needs sudo)
 # =============================================================================
-# 入库位置:daedalus-core/tests/real-machine/real-machine-verify.sh
-#   (2026-10-29 从 ~/data/backup/code/Daedalus/ 收进版本控制 —— 此前不在任何
-#    git 仓里,产物日志也随工作目录丢失过一次)
-# 用途:补上本地测试覆盖不到的两个真机缺口
+# Location in repo: daedalus-core/tests/real-machine/real-machine-verify.sh
+#   (moved into version control on 2026-10-29 from ~/data/backup/code/Daedalus/ -- it had not been in
+#    any git repo before, and artifact logs were lost with a work dir once)
+# Purpose: fill the two real-machine gaps local tests cannot cover
 #   (1) Plan 2026-10-20-fork-almalinux-bootc-headless Task 4 Step 4.3
-#       —— serial console 真出登录提示符(plan 里唯一还没关掉的 checkbox)
-#   (2) daedalus-core#50 —— build-qcow2 这条交付腿从 2026-10-15 起产不出产物
+#       -- serial console really shows a login prompt (the only open checkbox in the plan)
+#   (2) daedalus-core#50 -- the build-qcow2 delivery leg has produced no artifact since 2026-10-15
 #
-# 背景:
-#   - qcow2 是唯一能真正验串口的产物形态,而 CI 的 build-qcow2 job 一直红
-#     (bootc-image-builder 容器内 osbuild 挂载被拒)。
-#   - 所以本脚本先在本机复现这条腿,顺便就是 #50 的诊断现场;
-#     能产出 qcow2 才进 Phase 3 真机开串口。
+# Background:
+#   - qcow2 is the only artifact form that can really verify serial, and CI's build-qcow2 job stays red
+#     (osbuild mount denied inside the bootc-image-builder container).
+#   - So this script first reproduces that leg locally, which doubles as the diagnostic scene for #50;
+#     only after qcow2 can be produced does it enter Phase 3 to open serial on a real machine.
 #
-# 用法:
-#   ./real-machine-verify.sh                 # 全流程(自动跳过已满足的 phase)
-#   ./real-machine-verify.sh preflight       # 只体检,不需要 sudo
-#   ./real-machine-verify.sh deps            # 只装依赖
-#   ./real-machine-verify.sh qcow2           # 只造 qcow2
-#   ./real-machine-verify.sh boot            # 只开机验串口
+# Usage:
+#   ./real-machine-verify.sh                 # full flow (skips phases already satisfied)
+#   ./real-machine-verify.sh preflight       # preflight only, no sudo needed
+#   ./real-machine-verify.sh deps            # install deps only
+#   ./real-machine-verify.sh qcow2           # build qcow2 only
+#   ./real-machine-verify.sh boot            # boot and verify serial only
 #
-# 环境变量:
-#   VERIFY_SSH_PORT   hostfwd 的宿主端口(默认 2222;多 worker 共用宿主时错开)
+# Environment variables:
+#   VERIFY_SSH_PORT   host port for hostfwd (default 2222; stagger when multiple workers share a host)
 #
-# 退出码:
-#   0  判定通过
-#   1  判定不通过(引导失败等)
-#   2  前置不满足 / VERIFY_SSH_PORT 非法
-#   3  hostfwd 端口冲突(宿主端口已被占;环境问题,与产物无关,未起 qemu)
+# Exit codes:
+#   0  verdict passed
+#   1  verdict failed (boot failed etc.)
+#   2  prerequisite not met / invalid VERIFY_SSH_PORT
+#   3  hostfwd port conflict (host port already taken; environment issue, unrelated to the artifact, qemu not started)
 #
-# 安全约定:
-#   - 只在专用工作目录 $WORK 下作业,不动既有容器/镜像。
-#   - 不执行 bootc install 到宿主盘;qcow2 只落在 $WORK。
-#   - Phase 3 的 qemu 用 -nographic + timeout,到点自动 kill,不碰宿主 sshd。
-#   - 全程日志写 $WORK/verify.log,可直接贴回 issue。
+# Safety conventions:
+#   - Work only under the dedicated work dir $WORK; do not touch existing containers/images.
+#   - Never run bootc install to a host disk; qcow2 lands only under $WORK.
+#   - Phase 3 qemu uses -nographic + timeout, killed on time; host sshd untouched.
+#   - All logs write to $WORK/verify.log, directly pasteable into an issue.
 #
-# 破坏性操作提前说明:
-#   - deps phase 会 dnf install 软件包(可逆)。
-#   - qcow2 phase 会 sudo podman load 一个 OCI archive(占盘,约 2-3 GB)。
-#   - 其余全部只读或只写 $WORK。
+# Destructive operations stated up front:
+#   - deps phase runs dnf install packages (reversible).
+#   - qcow2 phase runs sudo podman load on an OCI archive (uses disk, ~2-3 GB).
+#   - Everything else is read-only or writes only to $WORK.
 # =============================================================================
 
 set -uo pipefail
 
-# 工作目录。用「发起 sudo 的那个用户」的 home,不用 root 的:脚本整体在 sudo 下
-# 跑,而 $HOME=/root 是 dr-xr-x--- —— 产物落进去后只有 root 能读,既没法事后排查
-# 也不用 sudo 再看。改成 SUDO_USER 的 home 后,产物对本人可读。
+# Work dir. Use the home of the user who invoked sudo, not root's: the whole script runs under sudo,
+# and $HOME=/root is dr-xr-x--- -- artifacts landing there are readable only by root, so neither post-mortem debugging
+# nor sudo-free inspection works. Switching to SUDO_USER's home makes artifacts readable by the user.
 _invoker="${SUDO_USER:-$USER}"
 _invoker_home="$(getent passwd "$_invoker" 2>/dev/null | cut -d: -f6)"
 [[ -n "$_invoker_home" ]] || _invoker_home="$HOME"
 WORK="${DAEDALUS_VERIFY_WORK:-$_invoker_home/daedalus-verify}"
 IMAGE="${DAEDALUS_VERIFY_IMAGE:-ghcr.io/daedalusys/daedalus-os:latest}"
 BUILDER="${DAEDALUS_VERIFY_BUILDER:-quay.io/centos-bootc/bootc-image-builder:latest}"
-# 镜像加速前缀。直连 ghcr.io / quay.io 实测 >300 秒未完成(1329 MiB 镜像),
-# 经 gh-proxy.com 同一镜像 35 秒。留空则直连。
+# Image mirror prefix. Direct ghcr.io / quay.io measured >300 s incomplete (1329 MiB image),
+# via gh-proxy.com the same image took 35 s. Empty means direct.
 MIRROR="${DAEDALUS_VERIFY_MIRROR:-gh-proxy.com/docker/}"
-# qcow2 实际文件名。bootc-image-builder 不按镜像名输出,固定叫 disk.qcow2
-# (manifest 里 "filename": "disk.qcow2")。之前硬编码成 daedalus-os.qcow2 导致
-# builder 明明 rc=0 成功,脚本却报「未产出」。故这里默认 disk.qcow2,且 Phase 2.4
-# 会在工作目录里扫 *.qcow2 兼容 builder 改名的情形。
-# ★ 必须定义在 QCOW2= 之前:脚本开头有 set -u,晚定义会报 unbound variable。
+# Actual qcow2 filename. bootc-image-builder does not name output after the image; it is always disk.qcow2
+# ("filename": "disk.qcow2" in the manifest). Previously hard-coding daedalus-os.qcow2 made
+# builder succeed with rc=0 while the script claimed "nothing produced". So default disk.qcow2 here, and Phase 2.4
+# scans *.qcow2 in the work dir to tolerate builder renaming.
+# * Must be defined before QCOW2=: the script starts with set -u, a late definition gives unbound variable.
 QCOW2_NAME="${DAEDALUS_VERIFY_QCOW2_NAME:-disk.qcow2}"
 QCOW2="$WORK/$QCOW2_NAME"
 LOG="$WORK/verify.log"
 QEMU_MEM="${DAEDALUS_VERIFY_MEM:-4096}"
 BOOT_TIMEOUT="${DAEDALUS_VERIFY_BOOT_TIMEOUT:-180}"
-# hostfwd 端口与冲突探测走共享库:端口写死时,宿主 2222 被占会让 qemu 起不来,
-# 而 Phase 3 只能报出「没抓到 login」—— 那是环境问题,不是产物问题。
+# hostfwd port and conflict probe come from the shared lib: with a hard-coded port, host 2222 taken prevents qemu from starting,
+# and Phase 3 can only report "no login captured" -- an environment issue, not an artifact issue.
 # shellcheck source=/dev/null
 . "$(dirname -- "${BASH_SOURCE[0]}")/lib/ssh-port.sh"
-# 镜像拉取/导出经「有界 + 重试」:一次挂住的拉取会一路吃到整腿的 job 时限,
-# 而「慢但会成功」的大镜像拉取(实测 2.25 GB 跑了 42 分钟)不能被短超时砍掉。
+# Image pull/export goes through the bounded+retry helper: one hung pull eats the whole leg's job timeout,
+# while a slow-but-succeeding large image pull (measured: 2.25 GB took 42 minutes) cannot be cut by a short timeout.
 # shellcheck source=/dev/null
 . "$(dirname -- "${BASH_SOURCE[0]}")/lib/net-retry.sh"
 SSH_PORT="$(ssh_port_resolve 2222)" || exit 2
@@ -87,11 +87,11 @@ warn() { printf '\033[1;33m   !! %s\033[0m\n' "$*"; printf '   !! %s\n' "$*" >>"
 ok()   { printf '\033[1;32m   OK %s\033[0m\n' "$*"; printf '   OK %s\n' "$*" >>"$LOG"; }
 die()  { printf '\033[1;31m   XX %s\033[0m\n' "$*" >&2; printf '   XX %s\n' "$*" >>"$LOG"; exit 1; }
 
-# pull_image:优先走加速前缀拉镜像,拉完改回原名并删除代理侧的 tag。
-# 这样脚本后面所有地方都只认 IMAGE / BUILDER 的规范名,不必关心来源。
-# 本地已有该镜像时直接跳过,不做网络请求。
-# 拉取本身经 net_retry:单次预算宽(默认 2400s)、尝试次数少(默认 2 次),
-# podman 自己的 --retry 再兜一层瞬时失败。加速前缀 → 直连的顺序不变。
+# pull_image: try pulling via the mirror prefix first, then retag back to the original name and delete the proxy-side tag.
+# That way the rest of the script only knows IMAGE / BUILDER's canonical names, no need to care about the source.
+# Skip network entirely when the image already exists locally.
+# The pull itself goes through net_retry: wide per-attempt budget (default 2400s), few attempts (default 2),
+# podman's own --retry adds another layer for transient failures. Mirror prefix -> direct order unchanged.
 pull_image() {
   local ref="$1"
   if podman image exists "$ref" 2>/dev/null; then
@@ -126,7 +126,7 @@ need_sudo() {
 }
 
 # ----------------------------------------------------------------------------
-# Phase 0: preflight(不需要 sudo)
+# Phase 0: preflight (no sudo needed)
 # ----------------------------------------------------------------------------
 phase_preflight() {
   say "Phase 0 · preflight"
@@ -167,15 +167,15 @@ if podman image exists "$IMAGE" 2>/dev/null; then
 }
 
 # ----------------------------------------------------------------------------
-# Phase 1: deps(需要 sudo)
+# Phase 1: deps (needs sudo)
 # ----------------------------------------------------------------------------
 phase_deps() {
   need_sudo
   say "Phase 1 · 安装依赖"
   local pkgs=(qemu-kvm qemu-img)
-  # 包名实测(AlmaLinux 9.8 / EL9):提供 /usr/bin/qemu-system-x86_64 的是 `qemu-kvm`;
-  # 并不存在名为 `qemu-system-x86` 的包(`dnf download --resolve qemu-system-x86`
-  # 报「没有可用的软件包」)。保留下面的兜底只为兼容别家发行版,不要把它当成默认。
+  # Package names measured (AlmaLinux 9.8 / EL9): the package providing /usr/bin/qemu-system-x86_64 is `qemu-kvm`;
+  # there is no package named `qemu-system-x86` (`dnf download --resolve qemu-system-x86`
+  # says "No available packages"). The fallback below only exists for other distributions; do not treat it as the default.
   if dnf -q list --available qemu-system-x86 >/dev/null 2>&1; then
     pkgs=(qemu-system-x86 qemu-img)
   fi
@@ -188,7 +188,7 @@ phase_deps() {
   fi
 
   if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
-    # EL 系包名可能是 qemu-system-x86
+    # EL-family package name may be qemu-system-x86
     local alt
     alt=$(ls /usr/bin/qemu-system-* 2>/dev/null | head -1)
     if [ -n "$alt" ]; then
@@ -206,18 +206,18 @@ qemu_bin() {
 }
 
 # ----------------------------------------------------------------------------
-# Phase 2: qcow2(需要 sudo —— bootc-image-builder 强制 rootful)
+# Phase 2: qcow2 (needs sudo -- bootc-image-builder requires rootful)
 # ----------------------------------------------------------------------------
-# 这段复现 daedalus-core .github/workflows/build.yml 的 build-qcow2 job,
-# 也就是 core#50 那条红腿。CI 上失败在 builder 容器内 osbuild 挂载被拒;
-# 在本机跑能拿到完整 stderr,便于定位。
+# This reproduces the build-qcow2 job of daedalus-core .github/workflows/build.yml,
+# i.e. the core#50 red leg. In CI it fails on osbuild mount denied inside the builder container;
+# running it locally gives the full stderr for diagnosis.
 phase_qcow2() {
   need_sudo
   local qemu; qemu=$(qemu_bin); [ -n "$qemu" ] || die "先跑 Phase 1"
 
   say "Phase 2 · 造 qcow2(复现 core#50)"
 
-  # CI 的做法:rootless save → rootful load,再跑 builder
+  # CI's approach: rootless save -> rootful load, then run builder
   say "Phase 2.1 · 取镜像 + 导出 OCI archive"
   pull_image "$IMAGE"
   local archive="$WORK/daedalus-os.oci.tar"
@@ -250,10 +250,10 @@ phase_qcow2() {
   local rc=$?
 
   say "Phase 2.4 · 结果"
-  # builder 的输出名以 manifest 为准。⚠ 不能限制深度:bootc-image-builder 会把产物
-  # 放在 <output>/<type>/ 下面(实测 --type qcow2 → <output>/qcow2/disk.qcow2),
-  # 之前 -maxdepth 1 只扫当前层,正好漏掉子目录,于是 rc=0 + Build complete!
-  # 却被误报成「未产出」。
+  # The builder's output name follows the manifest. Warning: do not limit depth: bootc-image-builder puts artifacts
+  # under <output>/<type>/ (measured: --type qcow2 -> <output>/qcow2/disk.qcow2),
+  # the old -maxdepth 1 only scanned the top level, missed the subdir, and reported rc=0 + Build complete!
+  # as "nothing produced".
   local found
   found=$(find "$WORK" -name '*.qcow2' -type f -printf '%p %s\n' 2>/dev/null | sort -k2 -rn | head -1)
   if [ -z "$found" ]; then
@@ -276,12 +276,12 @@ phase_qcow2() {
 }
 
 # ----------------------------------------------------------------------------
-# Phase 3: 真机开机验串口(Step 4.3)
+# Phase 3: real-machine boot to verify serial (Step 4.3)
 # ----------------------------------------------------------------------------
 phase_boot() {
   local qemu; qemu=$(qemu_bin); [ -n "$qemu" ] || die "先跑 Phase 1"
-  # 优先用 Phase 2 记下的路径,没有就现扫一遍(支持只跑 boot 这一相)。
-  # 同 Phase 2.4:不限制深度,builder 产物在 <output>/<type>/ 下面。
+  # Prefer the path recorded by Phase 2; otherwise scan again (supports running only the boot phase).
+  # Same as Phase 2.4: do not limit depth, builder artifacts live under <output>/<type>/.
   if [ -f "$WORK/qcow2.path" ]; then
     QCOW2=$(cat "$WORK/qcow2.path")
   else
@@ -296,30 +296,30 @@ phase_boot() {
   local console_log="$WORK/serial-console.log"
   rm -f "$console_log"
 
-  # -nographic 把串口接到 stdio;我们重定向到文件。
-  # 镜像的 bootc install 配置已写 console=ttyS0,115200n8(前面 rescue-path.sh
-  # 已验过 20-rhel.toml),所以引导期输出应该出现在串口上。
+  # -nographic connects serial to stdio; we redirect to a file.
+  # The image's bootc install config already sets console=ttyS0,115200n8 (verified earlier by rescue-path.sh
+  # with 20-rhel.toml), so boot-time output should appear on serial.
   #
-  # 凭据:daedalus-core 镜像默认建 daedalus 用户(Root 密码 / 免密 sudo 见 README)。
-  # 这里不自动登录 —— 只验"提示符出不出来"这一件事。
+  # Credentials: the daedalus-core image creates user daedalus by default (root password / passwordless sudo see README).
+  # Do not auto-login here -- verify only the single fact "does the prompt appear".
   say "Phase 3.1 · 启动(最多 ${BOOT_TIMEOUT}s,到点自动 kill)"
   info "磁盘: $QCOW2"
   info "串口日志: $console_log"
   info "内存: ${QEMU_MEM} MiB"
   info "提示:这是 headless 镜像,没有图形。串口就是唯一入口。"
 
-  # ★ 必须 -cpu host:QEMU 默认的 qemu64 模型只向 guest 暴露 x86-64-v1,
-  # 无论宿主多强。而 AlmaLinux 10 的 glibc 要求 v2,于是 guest 的 init 起来就:
+  # * Must use -cpu host: QEMU's default qemu64 model exposes only x86-64-v1 to the guest,
+  # no matter how capable the host is. And AlmaLinux 10's glibc requires v2, so guest init on boot does:
   #   Fatal glibc error: CPU does not support x86-64-v2
   #   Kernel panic - not syncing: Attempted to kill init!
-  # 先前一次误判成「宿主 CPU 太老」,实际宿主(i7-12700H)avx2 齐全 —— 问题在
-  # guest 看不到特性。日志里会给一条警告,别忽略:
+  # A previous run misjudged this as "host CPU too old"; the actual host (i7-12700H) has avx2 -- the problem was
+  # the guest could not see the features. The log gives a warning, do not ignore it:
   #   Warning: Deprecated Hardware is detected: x86_64-v1:GenuineIntel:QEMU Virtual CPU version 2.5+
-  # -cpu host 把宿主全部特性透传给 guest,KVM 下由硬件虚拟化加速。
+  # -cpu host passes all host features to the guest, hardware-accelerated under KVM.
   info "CPU 模型: -cpu host(默认 qemu64 会让 guest 停在 x86-64-v1)"
 
-  # 端口占用必须先于 qemu 报出来:否则 qemu 退出后只会落到「没抓到 login」,
-  # 查的人会先怀疑 qcow2 坏了,而真因是宿主端口被别的进程占了。
+  # Port occupancy must be reported before qemu starts: otherwise after qemu exits it only falls back to "no login captured",
+  # and the investigator suspects a broken qcow2 first while the real cause is a host port taken by another process.
   ssh_port_guard "$SSH_PORT" || exit 3
 
   timeout --foreground "${BOOT_TIMEOUT}" \
@@ -344,10 +344,10 @@ phase_boot() {
     warn "qemu 退出码 $rc(非超时)。日志里应有原因。"
   fi
 
-  # 判读。★ 顺序要紧:panic 优先于一切成功信号。先前把 GRUB 倒计时里的
-  # "reboot: Power down" 当成登录提示符,于是一次 kernel panic 被误报成
-  # LOGIN_PROMPT_SEEN + 「Step 4.3 可以关掉」。判据只认 getty 真正吐给用户的
-  # 两行;GRUB 菜单 / ostree 引导都不算。
+  # Reading the output. * Order matters: panic takes priority over every success signal. Earlier the GRUB countdown's
+  # "reboot: Power down" was taken as a login prompt, so a kernel panic was reported as
+  # LOGIN_PROMPT_SEEN + "Step 4.3 can be closed". The criterion only accepts the two lines getty really prints to the user;
+  # GRUB menu / ostree boot do not count.
   local verdict="UNKNOWN"
   if grep -qiE 'Kernel panic|not syncing|Attempted to kill init|Fatal glibc error|CPU does not support' "$console_log"; then
     verdict="GUEST_PANIC"
@@ -392,7 +392,7 @@ phase_boot() {
 # ----------------------------------------------------------------------------
 summary() {
   say "总结"
-  # 产物属主还给发起者,免得后续排查还得 sudo。
+  # Return artifact ownership to the invoking user so follow-up debugging does not need sudo.
   if [[ -n "${SUDO_USER:-}" && -d "$WORK" ]]; then
     chown -R "$SUDO_USER" "$WORK" 2>/dev/null && info "已把 $WORK 属主还给 $SUDO_USER"
   fi

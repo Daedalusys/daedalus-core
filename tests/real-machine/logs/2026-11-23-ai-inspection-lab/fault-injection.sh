@@ -1,5 +1,5 @@
 #!/bin/bash
-# inject.sh <port> [fault...]   默认注入全部
+# inject.sh <port> [fault...]   inject all by default
 port=$1; shift
 FAULTS=${*:-"F1 F2 F3 F4a F4b F5"}
 run(){ ssh -T -o ProxyCommand='ssh -W %h:%p Masterwet_Server' -o StrictHostKeyChecking=no \

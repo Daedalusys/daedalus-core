@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
-# 从一次 run 的工作目录里挑出「证据」(小文本),把磁盘镜像排除在外。
+# Pick the "evidence" (small text) out of a run's work dir, leaving disk images behind.
 #
-# 为什么需要:实机腿的证据上传曾把**整个 run 工作目录**传上去 ——
+# Why: the real-machine leg's evidence upload once uploaded the **whole run work dir** --
 # switch-target.tar 1.3GB / target-disk.qcow2 2.3GB / a2-source.tar 1.3GB,
-# 每轮各一份、30 天保留 → 2026-11-16 实测 GitHub 上积了 371 GB / 187 个 artifact
-# (core 全量,翻完所有分页)。而证据本身全是 1.5KB–102KB 的日志。
+# each kept 30 days -> measured 2026-11-16: GitHub had accumulated 371 GB across 187 artifacts
+# (whole core, every page checked). The evidence itself is only 1.5KB-102KB of logs.
 #
-# 筛选口径是**大小上限**(默认 8 MiB),不是扩展名白名单:不同腿的日志名各不相同
-# (probe-*.log / serial-*.log / bootc-switch-verify.log),按名字筛必然漏;
-# 磁盘则一定大于上限。被跳过的文件逐条记进 MANIFEST.txt,所以「什么没传、
-# 为什么没传」是可审计的,而不是静默丢。
+# The selection criterion is a **size ceiling** (default 8 MiB), not an extension allowlist: log
+# names differ per leg (probe-*.log / serial-*.log / bootc-switch-verify.log), so filtering by name
+# necessarily misses some, while disks are always above the ceiling. Every skipped file is recorded
+# line by line in MANIFEST.txt, so "what was not uploaded and why" stays auditable instead of silently dropped.
 #
-# 用法:
+# Usage:
 #   stage-evidence.sh <src-dir> <dst-dir> [--max-bytes N]
-# 退出码:
-#   0  至少挑到 1 个文件
-#   1  src 不存在,或一个都没挑到
-#   2  参数错
+# Exit codes:
+#   0  at least one file selected
+#   1  src does not exist, or nothing was selected
+#   2  bad arguments
 set -uo pipefail
 
 MAX_BYTES=8388608
@@ -25,7 +25,7 @@ DST=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --max-bytes)
-            # 值缺失时立刻拒跑:后面的 shift 2 在 $#=1 时会原地打转
+            # A missing value must refuse to run right away: the following shift 2 spins in place when $#=1
             [ -n "${2:-}" ] || { echo "--max-bytes 需要整数" >&2; exit 2; }
             MAX_BYTES="$2"; shift 2 ;;
         --max-bytes=*) MAX_BYTES="${1#*=}"; shift ;;
@@ -56,8 +56,8 @@ copied=0; copied_bytes=0; skipped=0; skipped_bytes=0
     printf '# 格式: <动作>\t<字节>\t<相对路径>\n'
 } >"$MANIFEST"
 
-# -type f 天然排除符号链接;不用 -L,所以不跟链接目录。
-# dst 在 src 里面时(workflow 的真实形态)跳过 dst 子树,否则会把自己的 MANIFEST 再收一遍。
+# -type f excludes symlinks by itself; no -L, so symlinked dirs are not followed.
+# When dst is inside src (the real workflow shape) skip the dst subtree, otherwise our own MANIFEST gets collected again.
 while IFS= read -r -d '' f; do
     case "$f" in "$DST_ABS"/*) continue ;; esac
     rel="${f#"$SRC_ABS"/}"

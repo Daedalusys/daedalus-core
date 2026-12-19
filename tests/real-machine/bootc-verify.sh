@@ -1,45 +1,45 @@
 #!/usr/bin/env bash
 # =============================================================================
-# bootc-verify.sh —— 在 x86-64-v3 宿主上验证 bootc 镜像「真能引导」
+# bootc-verify.sh -- verify on an x86-64-v3 host that a bootc image "really boots"
 # =============================================================================
-# 解决什么问题
-#   CI 只负责产 qcow2(daedalus-core build-qcow2 job),从不引导它;
-#   2026-10-22 有过一次手工引导成功,但日志没留下、脚本也不在版本控制里。
-#   本脚本把「下/拿到 qcow2 → KVM 引导 → 串口抓到 login 提示符 → 留证」固化下来。
+# What it solves
+#   CI only produces qcow2 (daedalus-core build-qcow2 job) and never boots it;
+#   on 2026-10-22 there was one manual boot success, but no log survived and the script was not in version control.
+#   This script freezes "download/get the qcow2 -> boot under KVM -> capture the login prompt on serial -> keep evidence".
 #
-# 为什么必须 x86-64-v3
-#   AlmaLinux 10 的 glibc 硬性要求 x86-64-v3(avx2/bmi1/bmi2/fma/movbe/xsave)。
-#   在没有 avx2 的机器上容器会直接 `Fatal glibc error: CPU does not support
-#   x86-64-v3`,qemu 用默认 qemu64(仅 v1)也会有同样问题 —— 所以必须 -cpu host。
+# Why x86-64-v3 is required
+#   AlmaLinux 10's glibc hard-requires x86-64-v3 (avx2/bmi1/bmi2/fma/movbe/xsave).
+#   On a host without avx2 the container fails with `Fatal glibc error: CPU does not support
+#   x86-64-v3`, and qemu with the default qemu64 model (v1 only) hits the same rule -- so -cpu host is required.
 #
-# 用法(在目标宿主上,需要 root 以便装 qemu + 起 KVM)
-#   sudo ./bootc-verify.sh                     # 全流程
-#   sudo ./bootc-verify.sh --qcow2 /path/disk.qcow2    # 用已有的 qcow2,跳过下载/构建
-#   sudo ./bootc-verify.sh --only-preflight    # 只体检,不装包不动磁盘
-#   ./bootc-verify.sh --only-preflight --no-kvm   # CI 用:无 /dev/kvm 的 runner 只验架构 + v3
+# Usage (on the target host; needs root to install qemu and start KVM)
+#   sudo ./bootc-verify.sh                     # full flow
+#   sudo ./bootc-verify.sh --qcow2 /path/disk.qcow2    # use an existing qcow2, skip download/build
+#   sudo ./bootc-verify.sh --only-preflight    # preflight only, install nothing, touch no disks
+#   ./bootc-verify.sh --only-preflight --no-kvm   # for CI: on a runner without /dev/kvm only check arch + v3
 #   ./bootc-verify.sh --help
 #
-# 环境变量
-#   VERIFY_WORK      工作目录(默认:发起 sudo 那个用户的 ~/daedalus-verify)
-#   VERIFY_IMAGE     用于构建 qcow2 的镜像(默认 ghcr.io/daedalusys/daedalus-os:latest)
-#   VERIFY_RUN_ID    指定 CI run id 去下 artifact(不指定则不下载,改为本地构建)
-#   VERIFY_MEM       引导内存 MiB(默认 4096)
-#   VERIFY_BOOT_TIMEOUT  等 login 提示符的秒数(默认 180)
-#   VERIFY_SSH_PORT      hostfwd 的宿主端口(默认 2222;多 worker 共用宿主时错开)
+# Environment variables
+#   VERIFY_WORK          work dir (default: ~/daedalus-verify of the user who invoked sudo)
+#   VERIFY_IMAGE         image used to build the qcow2 (default ghcr.io/daedalusys/daedalus-os:latest)
+#   VERIFY_RUN_ID        CI run id to download the artifact from (unset = do not download, build locally)
+#   VERIFY_MEM           boot memory MiB (default 4096)
+#   VERIFY_BOOT_TIMEOUT  seconds to wait for the login prompt (default 180)
+#   VERIFY_SSH_PORT      host port for hostfwd (default 2222; stagger when multiple workers share a host)
 #
-# 安全边界
-#   - 只写 $VERIFY_WORK;不碰宿主任何块设备(不执行 bootc install,不 dd 任何盘)。
-#   - qcow2 以 snapshot=on 挂载:guest 的写落临时 overlay,交付产物字节不变,
-#     证据里的 sha256 可复现「交付产物」本身(脚本末尾会断言 digest 未变)。
-#   - 装包仅 dnf install podman qemu-kvm qemu-img(可逆)。
-#   - qemu 以 timeout + 主动 kill 收尾,不残留进程、不占宿主 22 端口(hostfwd 用 2222)。
-#   - 前后各记一次 lsblk,末段对比,证明宿主盘未被写入。
+# Safety boundary
+#   - Writes only to $VERIFY_WORK; touches no host block device (no bootc install, no dd to any disk).
+#   - Mounts the qcow2 with snapshot=on: guest writes go to a temporary overlay, delivered bytes stay
+#     unchanged, so the sha256 in the evidence can reproduce the delivered artifact itself (the script asserts the digest did not change).
+#   - Package installation only runs dnf install podman qemu-kvm qemu-img (reversible).
+#   - qemu ends via timeout + explicit kill; no leftover processes and it never occupies the host's port 22 (hostfwd uses 2222).
+#   - Records lsblk before and after and compares at the end, proving the host disks were not written.
 #
-# 退出码
-#   0  引导成功(串口出现 login 提示符,且无 kernel panic)
-#   1  引导失败(panic / 无输出 / 超时未见 login)
-#   2  前置不满足(非 x86-64-v3、无 /dev/kvm、磁盘不足、缺工具且装不上)
-#   3  hostfwd 端口冲突(宿主端口已被占;环境问题,与产物无关,未起 qemu)
+# Exit codes
+#   0  boot succeeded (login prompt on serial, no kernel panic)
+#   1  boot failed (panic / no output / no login before timeout)
+#   2  prerequisite not met (not x86-64-v3, no /dev/kvm, not enough disk, missing tool that cannot be installed)
+#   3  hostfwd port conflict (host port already taken; environment issue, unrelated to the artifact, qemu not started)
 # =============================================================================
 
 set -uo pipefail
@@ -49,20 +49,20 @@ IMAGE="${VERIFY_IMAGE:-ghcr.io/daedalusys/daedalus-os:latest}"
 RUN_ID="${VERIFY_RUN_ID:-}"
 MEM="${VERIFY_MEM:-4096}"
 BOOT_TIMEOUT="${VERIFY_BOOT_TIMEOUT:-180}"
-# hostfwd 端口可配(默认仍是历史的 2222):多台/多个 worker 在同一宿主上跑 QEMU
-# 时靠它错开,避免抢同一个宿主端口。本脚本只读串口,不依赖 SSH。
-# 端口解析与占用探测走共享库:端口被占时必须在起 qemu 之前报出来,
-# 否则只会退到 QEMU_EXITED,让查的人先怀疑 qcow2 坏了。
+# hostfwd port is configurable (default stays the historical 2222): when several workers run QEMU on one host
+# it staggers them so they do not fight over the same host port. This script reads serial only, no SSH needed.
+# Port resolution and occupancy probing come from the shared lib: a taken port must be reported before qemu starts,
+# otherwise it only falls back to QEMU_EXITED, making the investigator suspect a broken qcow2 first.
 # shellcheck source=/dev/null
 . "$(dirname -- "${BASH_SOURCE[0]}")/lib/ssh-port.sh"
-# 镜像拉取/导出经「有界 + 重试」:一次挂住的拉取会一路吃到整腿的 job 时限,
-# 而「慢但会成功」的大镜像拉取(实测 2.25 GB 跑了 42 分钟)不能被短超时砍掉。
+# Image pull/export goes through the bounded+retry helper: one hung pull can eat the whole leg's job timeout,
+# while a slow-but-succeeding large image pull (measured: 2.25 GB took 42 minutes) cannot be cut by a short timeout.
 # shellcheck source=/dev/null
 . "$(dirname -- "${BASH_SOURCE[0]}")/lib/net-retry.sh"
 SSH_PORT="$(ssh_port_resolve 2222)" || exit 2
 QCOW2=""
-# --qcow2 显式传入的产物是调用方自己给的,不复用判据管辖:它的来源在脚本看来是
-# 未知的,拿本脚本笔下的镜像去校验它只会把好产物判死。
+# A qcow2 explicitly passed with --qcow2 is caller-supplied and outside the reuse criterion: its provenance is
+# unknown to this script, and checking it against the image in this script would only fail a good artifact.
 QCOW2_EXTERNAL=0
 ONLY_PREFLIGHT=0
 NO_KVM=0
@@ -73,9 +73,9 @@ c_ok()   { printf '\033[1;32m   OK %s\033[0m\n' "$*"; }
 c_warn() { printf '\033[1;33m   !! %s\033[0m\n' "$*"; }
 c_bad()  { printf '\033[1;31m   XX %s\033[0m\n' "$*" >&2; }
 
-# EL9 的 QEMU 系统模拟器不叫 qemu-system-x86_64,而是 /usr/libexec/qemu-kvm
-# (qemu-kvm-core 提供,无 /usr/bin 软链)。Debian/Ubuntu 才是 qemu-system-x86_64。
-# 按可用性解析,不要按发行版猜。
+# EL9's QEMU system emulator is not called qemu-system-x86_64 but /usr/libexec/qemu-kvm
+# (provided by qemu-kvm-core, no /usr/bin symlink). Debian/Ubuntu use qemu-system-x86_64.
+# Resolve by availability, do not guess by distribution.
 QEMU_BIN=""
 resolve_qemu() {
     local c
@@ -86,9 +86,9 @@ resolve_qemu() {
     return 1
 }
 
-# 指纹工具与被测镜像绑定:复用 qcow2 前必须先确认它是由**当前**镜像构建的。
-# 脚本可能被单独拷到别处跑(日志里就有 scp 到 /tmp 再 sudo 的用法),那时判定
-# 函数不在 —— 那种情形按「没有复用能力」处理(退化为不复用),绝不按「比对通过」处理。
+# The fingerprint tool is bound to the image under test: before reusing a qcow2 we must confirm it was built
+# from the **current** image. This script may be copied elsewhere and run on its own (the logs even show scp to /tmp then sudo),
+# in which case the decision function is absent -- treat that as "no reuse capability" (fall back to no reuse), never as "comparison passed".
 _here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [ -r "$_here/lib/artifact-fingerprint.sh" ]; then
     # shellcheck source=lib/artifact-fingerprint.sh
@@ -111,8 +111,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# 工作目录落在「发起 sudo 的用户」home 下:root 的 ~ 是 dr-xr-x---,
-# 产物落进去后本人读不到,也没法事后贴日志。
+# Work dir lives under the home of the user who invoked sudo: root's ~ is dr-xr-x---,
+# artifacts landing there cannot be read back by that user, and logs cannot be pasted afterwards.
 _invoker="${SUDO_USER:-$USER}"
 _invoker_home="$(getent passwd "$_invoker" 2>/dev/null | cut -d: -f6)"
 [ -n "${_invoker_home:-}" ] || _invoker_home="$HOME"
@@ -131,8 +131,8 @@ ok()  { c_ok "$*"; log "   OK $*"; }
 warn(){ c_warn "$*"; log "   !! $*"; }
 bad() { c_bad "$*"; log "   XX $*"; }
 
-# --no-kvm 只与 --only-preflight 组合有效:引导腿没有 /dev/kvm 必失败,若允许它被
-# 用来"绕过"引导检查,就等于给假绿开口子(本 plan 要消灭的形态)。
+# --no-kvm only combines with --only-preflight: the boot leg cannot work without /dev/kvm, and allowing it to
+# "bypass" the boot check would open a hole for false greens (the exact shape this plan aims to eliminate).
 if [ "$NO_KVM" = 1 ] && [ "$ONLY_PREFLIGHT" != 1 ]; then
     bad "--no-kvm 只与 --only-preflight 组合有效(引导腿无 KVM 必失败)"
     exit 2
@@ -170,8 +170,8 @@ ok "CPU 支持 x86-64-v3($(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | 
 if [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
     ok "/dev/kvm 可读写(硬加速可用)"
 elif [ "$NO_KVM" = 1 ]; then
-    # 显式降级:只放弃 KVM 一项,架构与 x86-64-v3 两项照验(那才是 AlmaLinux 10 的
-    # 硬要求)。引导验证腿仍需在真机上跑(本脚本无参数模式)。
+    # Explicit degradation: only KVM is dropped; architecture and x86-64-v3 are still checked (those are AlmaLinux 10's
+    # hard requirements). The boot verification leg still has to run on real hardware (this script's no-arg mode).
     warn "/dev/kvm 不可用(--no-kvm 显式降级):引导腿需在真机跑,本模式只验 CPU/架构"
 else
     bad "/dev/kvm 不可用;无 KVM 时 -cpu host 不可用,引导会失败"
@@ -204,8 +204,8 @@ need_pkgs=""
 command -v podman >/dev/null 2>&1 || need_pkgs="$need_pkgs podman"
 resolve_qemu || need_pkgs="$need_pkgs qemu-kvm"
 command -v qemu-img >/dev/null 2>&1 || need_pkgs="$need_pkgs qemu-img"
-# 注意:EL9 里没有名为 qemu-system-x86 的包(实测 dnf download 报「没有可用的软件包」),
-# 提供 QEMU 系统模拟器的是 qemu-kvm,二进制落在 /usr/libexec/qemu-kvm。
+# Note: EL9 has no package named qemu-system-x86 (measured: dnf download says "No available packages"),
+# the QEMU system emulator is provided by qemu-kvm, with the binary at /usr/libexec/qemu-kvm.
 if [ -n "$need_pkgs" ]; then
     info "需要安装:$need_pkgs"
     if command -v dnf >/dev/null 2>&1; then
@@ -237,7 +237,7 @@ fi
 
 # ---------------------------------------------------------------------------
 say "Phase 2 · 取得 qcow2"
-# 产物来源贯穿到 Summary:判定必须能说清「引导的是谁的镜像」。
+# Artifact provenance flows into the Summary: the verdict must state whose image was booted.
 QCOW2_SOURCE=""
 if [ -n "$QCOW2" ]; then
     [ -f "$QCOW2" ] || { bad "--qcow2 指向的文件不存在: $QCOW2"; exit 2; }
@@ -246,8 +246,8 @@ if [ -n "$QCOW2" ]; then
     QCOW2_SOURCE="external"
 else
     QCOW2="$WORK/disk.qcow2"
-    # 复用判据必须包含「这份 qcow2 是由当前 $IMAGE 构建的」:自托管 runner 的
-    # 工作目录跨 run 持久化,只看文件在不在会让上一次 run 的产物冒充本次结果。
+    # The reuse criterion must include "this qcow2 was built from the current $IMAGE": the self-hosted runner's
+    # work dir persists across runs, and checking only file existence lets a previous run's artifact pose as this run's result.
     FP_FILE="$WORK/.qcow2-fingerprint"
     if artifact_fp_available; then
         fp_now="$(artifact_fingerprint "$IMAGE")" || { bad "取不到被测镜像 $IMAGE 的指纹"; exit 2; }
@@ -262,15 +262,15 @@ else
             rm -f "$QCOW2"
         fi
     else
-        # 拿不到指纹工具就退化成「不复用」:绝不能退化成「比对不了就当一致」。
+        # With no fingerprint tool available, degrade to "no reuse": never degrade to "cannot compare means match".
         warn "找不到指纹工具(artifact-fingerprint.sh)→ 本次不复用任何旧产物"
         rm -f "$QCOW2"
     fi
 
     if [ -z "$QCOW2_SOURCE" ] && [ -n "$RUN_ID" ] && command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-        # 只接受调用方显式指定的 run:自动挑「最近一次成功的 run」拿到的 qcow2 与
-        # $IMAGE 没有任何关联,却会被当成 $IMAGE 的引导证据 —— 那正是本次事故的
-        # 错配形态换了个位置。没指定就自己构建,产物的来源才可声明。
+        # Only accept a caller-explicit run: auto-picking the latest successful run's qcow2 has no link to
+        # $IMAGE yet gets treated as boot evidence for $IMAGE -- that is this incident's mismatch shape in another spot.
+        # With no run specified, build locally so provenance can be declared.
         rid="$RUN_ID"
         info "下载 artifact daedalus-os-qcow2-headless(run $rid)"
         rm -rf "$WORK/dl" 2>/dev/null || true
@@ -304,7 +304,7 @@ else
             || { bad "podman save 失败,详见 $LOG"; exit 2; }
         podman load -i "$WORK/daedalus-os.oci.tar" >>"$LOG" 2>&1 \
             || { bad "podman load 失败,详见 $LOG"; exit 2; }
-        # 构建会重新 pull $IMAGE,指纹要按 pull 之后的那份算,否则记下的是旧 digest。
+        # Building pulls $IMAGE again, so the fingerprint must be computed from the post-pull content; otherwise an old digest gets recorded.
         if artifact_fp_available; then
             fp_now="$(artifact_fingerprint "$IMAGE")" \
                 || { bad "取不到被测镜像 $IMAGE 的指纹"; exit 2; }
@@ -316,24 +316,24 @@ else
             quay.io/centos-bootc/bootc-image-builder:latest \
             --type qcow2 --local "$IMAGE" >>"$LOG" 2>&1 \
             || { bad "bootc-image-builder 失败,详见 $LOG"; exit 2; }
-        # 只认 $WORK 下、但不含 dl/ 的产出:旧的下载目录里可能躺着上一次
-        # VERIFY_RUN_ID 留下的 qcow2,被这里捡到就会被盖上当前镜像的指纹 ——
-        # 那正是本次事故的错配形态。(builder 把 /output 挂到 $WORK,产物落在
-        # $WORK/qcow2/… ,所以不能只搜 output/ 子目录。)
+        # Only count artifacts under $WORK excluding dl/: an old download dir may hold a qcow2 from a previous
+        # VERIFY_RUN_ID, and picking it up here stamps it with the current image's fingerprint --
+        # that is exactly this incident's mismatch shape. (builder mounts /output into $WORK, so artifacts land under
+        # $WORK/qcow2/...; do not search only the output/ subdir.)
         rm -rf "$WORK/dl" 2>/dev/null || true
         found="$(find "$WORK" -name '*.qcow2' -type f -not -path "$WORK/dl/*" 2>/dev/null | head -1)"
         [ -n "$found" ] || { bad "builder 报成功但 $WORK 下没有产出 .qcow2"; exit 2; }
         [ "$found" = "$QCOW2" ] || mv "$found" "$QCOW2"
         ok "已构建 $QCOW2($(du -h "$QCOW2" | cut -f1))"
         QCOW2_SOURCE="local-build"
-        # 只有本脚本亲手从 $IMAGE 构建出来的产物才有可声明的来源;下载来的
-        # artifact 来自哪次 run 的哪个镜像无从得知,给它写指纹等于伪造证据。
+        # Only artifacts this script built itself from $IMAGE have a declarable provenance; a downloaded
+        # artifact comes from an unknown run/image, and writing a fingerprint for it would forge evidence.
         artifact_fp_available && artifact_fp_write "$FP_FILE" "$fp_now"
     fi
 fi
 info "qcow2 sha256: $(sha256sum "$QCOW2" | cut -d' ' -f1)"
-# 交付产物的基准 digest:引导前后必须一致(snapshot=on 保证 qemu 不写原文件),
-# 这条断言是证据链的锚——记下的 digest 必须能复现「交付产物」本身。
+# Baseline digest of the delivered artifact: must match before and after boot (snapshot=on guarantees qemu does not write the file),
+# this assertion anchors the evidence chain -- the recorded digest must reproduce the delivered artifact itself.
 QCOW2_SHA_BEFORE="$(sha256sum "$QCOW2" | cut -d' ' -f1)"
 
 # ---------------------------------------------------------------------------
@@ -342,11 +342,11 @@ info "机器: q35 + accel=kvm + -cpu host(必须 host,v1 CPU 会让 guest glibc 
 info "内存 ${MEM} MiB,等待 login 提示符最长 ${BOOT_TIMEOUT}s"
 : > "$SERIAL"
 
-# snapshot=on:guest 的写落到临时 overlay,不碰交付的 qcow2 本身。
-# 不加的话 guest 一启动就把镜像写脏,末尾算出的 digest 不再是交付产物的 digest,
-# 证据链断一环(TMPDIR 指到工作目录,避免临时文件落爆 /tmp)。
-# 端口占用必须先于 qemu 报出来:否则 qemu 退出会落到 QEMU_EXITED,
-# 与「产物引导不起来」混成同一个结论,而真因只是宿主端口被占。
+# snapshot=on: guest writes go to a temporary overlay and never touch the delivered qcow2 itself.
+# Without it the guest dirties the image on first boot, the final digest no longer matches the delivered artifact,
+# breaking the evidence chain (TMPDIR points into the work dir so temp files do not fill /tmp).
+# Port occupancy must be reported before qemu starts: otherwise a qemu exit falls back to QEMU_EXITED,
+# indistinguishable from "the artifact will not boot", while the real cause is just a taken host port.
 ssh_port_guard "$SSH_PORT" || exit 3
 TMPDIR="$WORK" "$QEMU_BIN" \
     -machine q35,accel=kvm \
@@ -415,8 +415,8 @@ else
     sed 's/^/         /' "$WORK/lsblk.diff" | head -20
 fi
 
-# 交付产物 integrity:qcow2 的 digest 引导前后必须一致(snapshot=on 的兑现)。
-# 不一致 = 记下的 digest 无法复现交付产物,证据链无效 → 判失败。
+# Delivered artifact integrity: the qcow2 digest must match before and after boot (snapshot=on honored).
+# A mismatch means the recorded digest cannot reproduce the delivered artifact, breaking the evidence chain -> fail.
 QCOW2_SHA_AFTER="$(sha256sum "$QCOW2" | cut -d' ' -f1)"
 QCOW2_INTACT=yes
 if [ "$QCOW2_SHA_BEFORE" != "$QCOW2_SHA_AFTER" ]; then
@@ -438,8 +438,8 @@ cat <<EOF
    工作目录 : $WORK
 EOF
 
-# 产物来源要跟着判定一起报出去:从 CI artifact 下载的 qcow2 不是本机从 $IMAGE
-# 构建的,它的构建镜像无从得知 —— 把它算作「$IMAGE 可引导」的证据是不成立的。
+# Report artifact provenance alongside the verdict: a qcow2 downloaded from a CI artifact was not built locally from $IMAGE;
+# its source image is unknown, so treating it as evidence that "$IMAGE boots" does not hold.
 case "$QCOW2_SOURCE" in
     local-build) echo "   产物来源: 本机从 $IMAGE 构建(指纹已校验)" ;;
     ci-artifact) echo "   产物来源: CI run $RUN_ID 的 artifact —— **不是**本机从 $IMAGE 构建,"
@@ -452,7 +452,7 @@ cat <<EOF
    即可作为引导证据入库。
 EOF
 
-# 产物被写脏同样算失败:判定不是只关于「能不能引导」,也关于「证据是否可信」。
+# A dirtied artifact also counts as failure: the verdict is not only "can it boot" but also "is the evidence trustworthy".
 if [ "$QCOW2_INTACT" != yes ]; then
     exit 1
 fi
