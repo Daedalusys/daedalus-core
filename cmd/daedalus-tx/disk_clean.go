@@ -1,20 +1,24 @@
 package main
 
-// disk_clean.go —— disk.clean 事务适配器(daedalus.diskclean 插件的写通道)。
+// disk_clean.go -- disk.clean transaction adapter (write channel of the
+// daedalus.diskclean plugin).
 //
-// 三段生命周期(与 adapter.go 的 Adapter 契约对齐):
-//   - Propose: 解析 {paths []string} → 每个 path 经 pathguard.ValidateWritePath
-//     二档校验(拒写只读系统目录 + 敏感文件 + 强制完整 realpath)→ 快照每个
-//     目标的 {path, mode, size, sha256}(只 stat + 读内容算 sha256,零副作用)。
-//   - Apply:   重校验(纵深防御)→ 对每个 path os.Remove(文件)或 os.RemoveAll
-//     (目录,盘面清理场景少见但不排除); 返回 OpResult。
-//   - Rollback: 依据 step.BeforeState 重建 inode(touch + 恢复 mode);
-//     内容不恢复(issue #1 范围排除"内容完整恢复"); 重建失败返 OpResult.Returncode=1。
+// Three lifecycle stages (matching the Adapter contract in adapter.go):
+//   - Propose: parse {paths []string} -> validate each path with tier-2
+//     pathguard.ValidateWritePath (rejects read-only system dirs and sensitive
+//     files, enforces full realpath) -> snapshot {path, mode, size, sha256} per
+//     target (stat plus read for sha256 only, zero side effects).
+//   - Apply: re-validate (defense in depth) -> os.Remove (files) or RemoveAll
+//     (dirs) per path and return OpResult.
+//   - Rollback: rebuild the inode from step.BeforeState (touch + restore mode);
+//     contents are not restored (issue #1 excludes content restoration); rebuild
+//     failure returns OpResult.Returncode=1.
 //
-// 安全约束:
-//   - 写二档校验在任何副作用之前, fail-closed;
-//   - 直 argv(non-exec), 不 spawn shell;
-//   - confirm_token 校验由插件侧完成(在 spawn 本适配器之前), tx 层不感知 token。
+// Security constraints:
+//   - Tier-2 write validation runs before any side effect, fail-closed;
+//   - direct argv, no shell spawn;
+//   - confirm_token validation happens in the plugin before spawning this
+//     adapter; the tx layer does not see tokens.
 
 import (
 	"bytes"
@@ -30,14 +34,16 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/pathguard"
 )
 
-// diskCleanArgs 是步骤 args 的线上形态(v1 单键 schema, 未知键拒绝)。
+// diskCleanArgs is the wire shape of step args (v1 single-key schema, unknown keys rejected).
 type diskCleanArgs struct {
 	Paths []string `json:"paths"`
 }
 
-// diskSnapshot 是单条目标在 Propose 期的现状快照。内容不保存(SHA-256 用于
-// 漂移检测, 不用于内容恢复)。IsDir 记录类型位(目录 vs 常规文件)以让
-// Rollback 重建正确的 inode 类型 — 只记 perm 位会把目录退化为空文件。
+// diskSnapshot is the Propose-time snapshot of one target. Contents are not
+// stored (SHA-256 is for drift detection, not content restoration). IsDir
+// records the type bit (directory vs regular file) so Rollback rebuilds the
+// correct inode type; recording only perm bits would downgrade directories to
+// empty files.
 type diskSnapshot struct {
 	Path   string `json:"path"`
 	Mode   uint32 `json:"mode"`
@@ -46,20 +52,20 @@ type diskSnapshot struct {
 	SHA256 string `json:"sha256,omitempty"`
 }
 
-// diskCleanBefore 是 Propose 期的现状集合(回滚依据)。
+// diskCleanBefore is the Propose-time snapshot collection (rollback basis).
 type diskCleanBefore struct {
 	Snapshots []diskSnapshot `json:"snapshots"`
 }
 
-// diskCleanAfter 提议的目标态视图:被删除的路径列表。
+// diskCleanAfter is the proposed target-state view: the list of deleted paths.
 type diskCleanAfter struct {
 	Deleted []string `json:"deleted"`
 }
 
-// diskCleanAdapter 无状态空壳: 生命周期三段已全部落地; RegisterAdapter 进 registry。
+// diskCleanAdapter is a stateless shell; all three lifecycle stages are implemented here.
 type diskCleanAdapter struct{}
 
-// parseDiskCleanArgs 边界解析(DisallowUnknownFields: 手改注入的多余键即拒)。
+// parseDiskCleanArgs parses the boundary strictly (DisallowUnknownFields rejects injected extra keys).
 func parseDiskCleanArgs(raw json.RawMessage) (diskCleanArgs, error) {
 	var in diskCleanArgs
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -76,7 +82,7 @@ func parseDiskCleanArgs(raw json.RawMessage) (diskCleanArgs, error) {
 	return in, nil
 }
 
-// Propose 校验并快照目标路径, 零副作用。
+// Propose validates and snapshots the target paths with zero side effects.
 func (diskCleanAdapter) Propose(_ context.Context, args json.RawMessage) (json.RawMessage, json.RawMessage, error) {
 	in, err := parseDiskCleanArgs(args)
 	if err != nil {
@@ -122,14 +128,14 @@ func (diskCleanAdapter) Propose(_ context.Context, args json.RawMessage) (json.R
 	return beforeJSON, afterJSON, nil
 }
 
-// Apply 删除目标(文件 os.Remove;目录 os.RemoveAll)。重校验写二档。
+// Apply deletes targets (os.Remove for files; os.RemoveAll for directories) after re-validating tier-2 write rules.
 func (diskCleanAdapter) Apply(_ context.Context, step tx.Step) tx.OpResult {
 	var before diskCleanBefore
 	if err := json.Unmarshal(step.BeforeState, &before); err != nil {
 		return tx.OpResult{Returncode: 1, Error: fmt.Sprintf("disk.clean 解析 before 失败: %v", err)}
 	}
 	for _, snap := range before.Snapshots {
-		// 纵深防御:Apply 再次校验(防 BeforeState 被篡改)。
+		// Defense in depth: re-validate in Apply in case BeforeState was tampered with.
 		if _, err := pathguard.ValidateWritePath(snap.Path); err != nil {
 			return tx.OpResult{Returncode: 1, Error: fmt.Sprintf("disk.clean Apply 写二档拒绝 %q: %v", snap.Path, err)}
 		}
@@ -140,8 +146,9 @@ func (diskCleanAdapter) Apply(_ context.Context, step tx.Step) tx.OpResult {
 	return tx.OpResult{Returncode: 0}
 }
 
-// Rollback 重建 inode(目录 MkdirAll / 文件 OpenFile)并恢复 mode。内容不恢复
-// (见文件头约束)。IsDir 为 true 时重建为目录,否则重建为空文件。
+// Rollback rebuilds the inode (MkdirAll for dirs / OpenFile for files) and
+// restores mode. Contents are not restored (see the file header). IsDir true
+// rebuilds a directory, otherwise an empty file.
 func (diskCleanAdapter) Rollback(_ context.Context, step tx.Step) tx.OpResult {
 	var before diskCleanBefore
 	if err := json.Unmarshal(step.BeforeState, &before); err != nil {
@@ -169,7 +176,7 @@ func (diskCleanAdapter) Rollback(_ context.Context, step tx.Step) tx.OpResult {
 	return tx.OpResult{Returncode: 0}
 }
 
-// sha256File 流式计算文件摘要(用于快照漂移检测,非内容备份)。
+// sha256File streams the file digest (for snapshot drift detection, not content backup).
 func sha256File(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {

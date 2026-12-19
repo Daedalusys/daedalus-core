@@ -1,11 +1,13 @@
 package main
 
-// task_set_exec.go —— task.set 的进程与文件助手层。
+// task_set_exec.go -- process and file helper layer for task.set.
 //
-// task_set.go 负责三段生命周期的编排与校验; 本文件只做 timer 单元名归一化与
-// is-enabled 观测两件机械事; systemctl 直发与文件读写复用 service_set_exec.go 既有助手
-// (readUnitFileSnapshot / restoreUnitFile / systemctlUser / firstNonEmpty)——
-// 守卫与解析继续走 unitguard.go。三个文件各守一摊, 互不越界。
+// task_set.go orchestrates and validates the three lifecycle stages; this file
+// only does timer unit name normalization and is-enabled observation; direct
+// systemctl execution and file I/O reuse existing helpers from
+// service_set_exec.go (readUnitFileSnapshot / restoreUnitFile / systemctlUser /
+// firstNonEmpty) -- guards and parsing stay in unitguard.go. The three files
+// keep separate responsibilities.
 
 import (
 	"context"
@@ -13,9 +15,10 @@ import (
 	"strings"
 )
 
-// normalizeTimerName 名称门(复用 unitguard.go 的 unitNamePattern, 字符类同一)
-// + 隐式 .timer 后缀(已带则不重复追加)。service.set 的 normalizeUnitName 以
-// .service 为默认后缀;本函数镜像其结构, 是 task.set 名称门唯一出口。
+// normalizeTimerName is the name gate (reusing unitNamePattern from
+// unitguard.go, same charset) plus the implicit .timer suffix (not doubled when
+// already present). service.set's normalizeUnitName defaults to .service; this
+// mirrors its structure and is task.set's sole name gate exit.
 func normalizeTimerName(name string) (string, error) {
 	if name == "" || !unitNamePattern.MatchString(name) {
 		return "", fmt.Errorf("invalid unit name: %q (仅允许单元名字符集)", name)
@@ -26,29 +29,32 @@ func normalizeTimerName(name string) (string, error) {
 	return name + ".timer", nil
 }
 
-// observeUnitEnabledState argv 直发 `systemctl --user is-enabled <unit>`, 解析首行输出。
-// service.set 与 task.set 共用: 两个适配器的 enabled 维度都靠它取回滚目标值。
+// observeUnitEnabledState execs `systemctl --user is-enabled <unit>` directly and
+// parses the first output line. Shared by service.set and task.set: both
+// adapters use it to obtain the rollback target for the enabled dimension.
 //
-// rc **不是**判据:`is-enabled` 对 disabled(实机实测 rc=1) / masked 等合法态
-// 返回非 0 且 stdout 有单行值。只有拿不到 stdout(unit 不存在 / 进程无法启动 /
-// 超时)才算观测失败。
+// rc is **not** the criterion: `is-enabled` returns non-zero with a single-line
+// stdout for valid states like disabled (measured on a real machine: rc=1) and
+// masked. Only missing stdout (unit missing / process cannot start / timeout)
+// counts as observation failure.
 func observeUnitEnabledState(ctx context.Context, unit string) (string, error) {
 	res := systemctlUser(ctx, "is-enabled", unit)
 	s := strings.TrimSpace(res.Stdout)
 	if s == "" {
 		return "", fmt.Errorf("is-enabled 观测失败: %s", firstNonEmpty(res.Error, res.Stderr))
 	}
-	// `is-enabled` 单行输出, 截首行去掉尾随空白。
+	// `is-enabled` prints one line; take the first line and trim trailing whitespace.
 	if i := strings.IndexByte(s, '\n'); i >= 0 {
 		s = s[:i]
 	}
 	return s, nil
 }
 
-// observeUnitEnabledStateForObserve 是 observeUnitEnabledState 的观测面变体:
-// 把「进程级故障」与「查不到该单元」分开 —— 前者让调用方 fail-closed 退非零,
-// 后者是合法观测结果(known=false + rc=0)。写入面(task.set / service.set)继续用
-// observeUnitEnabledState: 那里两个错误都当失败。
+// observeUnitEnabledStateForObserve is the observation-side variant of
+// observeUnitEnabledState: it separates process-level failure (caller fails
+// closed with non-zero) from "unit unavailable" (a valid observation result:
+// known=false + rc=0). The write side (task.set / service.set) still uses
+// observeUnitEnabledState, where both errors count as failure.
 func observeUnitEnabledStateForObserve(ctx context.Context, unit string) (state string, procFailed bool, err error) {
 	res := systemctlUser(ctx, "is-enabled", unit)
 	if res.Error != "" {

@@ -1,15 +1,10 @@
 package main
 
-// pending.go —— 第三档的人工闸门: 待办(pending)+ 批准(approve)。
+// pending.go -- the third-tier human gate: pending requests + approval.
 //
-// 待办与批准的线上契约住 SDK 的 pending 包(core 与 plugins 共用一个事实源):
-// 严格解析、id 形状门、argv 指纹都在那里, 本文件只管 core 侧怎么用。
-// 批准目录 0755 root:root 是这道门的全部机制, 代码只做 fail-closed 的二次确认。
-//
-// 批准绑定的是具体 argv 而不是一类操作: 人看过的那份指纹与当前待办的指纹不一致
-// 就拒绝批准, 因为待办文件的属主能在审查之后把整份内容改写。
-//
-// 请求者的权威是待办文件的 stat 属主: 待办 JSON 里的字段都是自报, 谁都能写。
+// Contract lives in the SDK pending package; this file handles core-side
+// usage. Approval binds to a concrete argv because the pending file's owner
+// can rewrite it after review; requester authority is the file's stat owner.
 
 import (
 	"encoding/json"
@@ -27,20 +22,18 @@ import (
 )
 
 const (
-	// defaultPendingDir 是待办的生产位置: tmpfs 意味着待办不跨重启存活。
+	// defaultPendingDir is the production pending location: tmpfs means pending entries do not survive reboot.
 	defaultPendingDir = "/run/daedalus/pending"
-	// defaultApprovalsDir 是批准记录的生产位置: 0755 root:root, 非 root 写不进去。
+	// defaultApprovalsDir is the production approvals location: 0755 root:root, non-root cannot write.
 	defaultApprovalsDir = "/run/daedalus/approvals"
-	// envPendingDir / envApprovalsDir 覆盖目录(测试隔离用); 空值视为未设置。
+	// envPendingDir / envApprovalsDir override the directories (for test isolation); empty means unset.
 	envPendingDir    = "DAEDALUS_PENDING_DIR"
 	envApprovalsDir  = "DAEDALUS_APPROVALS_DIR"
 	approverIdentity = "root"
-	// maxPendingFileBytes 给待办文件设上限: 待办目录属主可写, root 审查时不该被
-	// 一份超大 JSON 拖成内存压力点; 超限的待办一律拒绝而不是截断后猜。
+	// maxPendingFileBytes caps pending files so huge JSON cannot pressure root during review; oversized files are rejected.
 	maxPendingFileBytes = 64 << 10
 )
 
-// pendingListEntry 是待办的人类可读视图(附过期判定、请求者归属与 argv 指纹)。
 type pendingListEntry struct {
 	ID           string   `json:"id"`
 	Kind         string   `json:"kind"`
@@ -53,38 +46,31 @@ type pendingListEntry struct {
 	CreatedAt    string   `json:"created_at"`
 	ExpiresAt    string   `json:"expires_at"`
 	Expired      bool     `json:"expired"`
-	// RequestedByUID 是请求者(待办文件的 stat 属主);RequestedBy 只是账号名, 只作展示。
-	// -1 表示属主不可采信(条目本该进 invalid[]), 0 才是「root 自己请求的」。
+	// RequestedByUID is the stat owner (-1 untrusted, 0 root); RequestedBy is display-only.
 	RequestedByUID int    `json:"requested_by_uid"`
 	RequestedBy    string `json:"requested_by"`
 }
 
-// pendingOwner 是一条待办的请求者归属。权威是文件的 stat 属主: 待办 JSON 里的字段
-// 都是自报, 谁都能写, 只有文件系统属性不可伪造。
+// pendingOwner is the requester; the file stat owner is authoritative (JSON fields are self-reported).
 type pendingOwner struct {
-	// known=false 表示属主不可采信。视图里给 -1 而不是 0: 0 是「root 自己请求的」
-	// 这种确切归属, 不能兼任「不知道」。读侧失败一律进 invalid[], 所以正常路径恒为真。
+	// known=false means untrusted owner; the view uses -1 (0 would mean root).
 	known bool
 	uid   uint32
 	name  string
-	// path 只是报错线索(哪个用户的哪一份), 不参与任何判定。
-	path string
+	path  string
 }
 
-// pendingInvalidEntry 是过不了严格解析的待办文件: 列出来比整条命令失败更有用。
 type pendingInvalidEntry struct {
 	File  string `json:"file"`
 	Error string `json:"error"`
 }
 
-// pendingListDoc 是 pending list 的 stdout 文档。
 type pendingListDoc struct {
 	Pending []pendingListEntry    `json:"pending"`
 	Invalid []pendingInvalidEntry `json:"invalid"`
 }
 
-// approveDoc 是 approve 的 stdout 文档。argv 是**刚刚被批准的那条 argv 原文**:
-// 待办文件属主可随时改写, 人必须从批准输出里看到自己到底批了什么。
+// approveDoc is the stdout document; argv echoes the exact approved argv because the pending file can be rewritten.
 type approveDoc struct {
 	ID         string   `json:"id"`
 	Path       string   `json:"path"`
@@ -94,7 +80,7 @@ type approveDoc struct {
 	ApprovedAt string   `json:"approved_at"`
 }
 
-// cmdPending 分派 pending 子命令。
+// cmdPending dispatches the pending subcommands.
 func cmdPending(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		return failUsage(stdout, stderr, "pending 需要子命令: list / show(见 --help)")
@@ -113,8 +99,7 @@ func cmdPending(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
-// cmdPendingList 列出所有用户的待办(按请求者归属显示); 坏文件单列, 不让一条坏文件
-// 挡住人看其他待办。
+// cmdPendingList lists all users' pending entries (showing requester ownership); bad files are listed separately so one bad file does not block viewing others.
 func cmdPendingList(stdout, stderr io.Writer) int {
 	root := pendingRoot()
 	dirs, err := pendingUserDirs(root)
@@ -147,7 +132,7 @@ func cmdPendingList(stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// cmdPendingShow 显示某条待办的 argv、请求者与待批准的指纹。
+// cmdPendingShow shows one pending entry's argv, requester, and fingerprint to approve.
 func cmdPendingShow(args []string, stdout, stderr io.Writer) int {
 	if len(args) != 1 {
 		return failUsage(stdout, stderr, "pending show 需要恰好一个 <id> 参数")
@@ -164,14 +149,13 @@ func cmdPendingShow(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// approveOptions 是 approve 的旗标集合。
+// approveOptions is the flag set for approve.
 type approveOptions struct {
 	id        string
 	expectSHA string
 }
 
-// parseApproveArgs 解析 approve 的 <pending-id> 与 --expect-sha256; 任何形状错都是用法错误。
-// --expect-sha256 必填: 没有"人看过的指纹"这个锚, 批准就只能绑定 approve 那一刻的文件。
+// parseApproveArgs parses approve's <pending-id> and --expect-sha256; any shape error is a usage error. --expect-sha256 is required: without the anchor of the fingerprint the human saw, approval could bind only to the file at approve time.
 func parseApproveArgs(args []string, stdout, stderr io.Writer) (approveOptions, bool) {
 	var opts approveOptions
 	var positional []string
@@ -213,14 +197,14 @@ func parseApproveArgs(args []string, stdout, stderr io.Writer) (approveOptions, 
 	return opts, true
 }
 
-// cmdApprove 由 root 批准一条待办: 校验存在/未过期/指纹一致 → 在批准目录写不可转让的记录。
+// cmdApprove lets root approve a pending entry: check existence/not expired/fingerprint match, then write a non-transferable record in the approvals directory.
 func cmdApprove(args []string, stdout, stderr io.Writer) int {
 	opts, ok := parseApproveArgs(args, stdout, stderr)
 	if !ok {
 		return exitUsage
 	}
 	id := opts.id
-	// 机制上是批准目录的权限挡住非 root; 这里只做一次显式确认, 让拒绝理由可读。
+	// The approvals directory permissions block non-root; this explicit check only makes the rejection reason readable.
 	if geteuid() != 0 {
 		auditApproveDenied(id, opts.expectSHA, "非 root 不得批准(批准目录 0755 root:root)")
 		return failUsage(stdout, stderr, fmt.Sprintf(
@@ -234,7 +218,7 @@ func cmdApprove(args []string, stdout, stderr io.Writer) int {
 		return failRuntime(stdout, stderr, err.Error())
 	}
 	now := time.Now().UTC()
-	// 到点即作废(含恰好在 expires_at): 已过期的待办不能靠一次迟到的批准复活。
+	// Expiry is exact (including exactly at expires_at): an expired pending entry cannot be revived by a late approval.
 	if !now.Before(pend.ExpiresAt) {
 		msg := fmt.Sprintf("待办 %q 已过期(expires_at=%s), 需要重新申请",
 			id, pend.ExpiresAt.UTC().Format(time.RFC3339))
@@ -242,8 +226,9 @@ func cmdApprove(args []string, stdout, stderr io.Writer) int {
 		return failRuntime(stdout, stderr, msg)
 	}
 
-	// 批准必须绑定人看过的那一份 argv: 待办文件属主可在审查后整份改写, 指纹变了
-	// 就说明"你以为批的 A"已不是"现在要执行的 B" —— 拒绝, 且绝不写批准记录。
+	// Approval must bind to the argv the human reviewed: the pending file owner
+	// can rewrite it after review, and a changed fingerprint means the approved A
+	// is no longer the executable B -- reject and never write an approval record.
 	actualSHA := pending.ArgvSHA256(pend.Argv)
 	if opts.expectSHA != actualSHA {
 		msg := fmt.Sprintf(
@@ -253,8 +238,9 @@ func cmdApprove(args []string, stdout, stderr io.Writer) int {
 		return failRuntime(stdout, stderr, msg)
 	}
 
-	// 请求者取自待办文件的 stat 属主, 不取待办内容里的任何字段: 内容可被写者捏造。
-	// uid 0 时也必须显式写成 0 —— 缺字段与"root 自己请求的"是两种相反的判定。
+	// The requester comes from the pending file's stat owner, not any field in
+	// the content (which the writer can forge). uid 0 must be written explicitly
+	// as 0 -- a missing field and "root requested it" are opposite verdicts.
 	ownerUID := owner.uid
 	rec := pending.Approval{
 		ID:             pend.ID,
@@ -281,8 +267,9 @@ func cmdApprove(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// pendingEntry 把待办投影成视图; 时间按线上的 RFC3339 输出, 视图与文件读写同一口径。
-// 归属取 stat 属主: known=false 时给 -1 而不是 0, 因为 0 是「root 自己请求的」。
+// pendingEntry projects a pending entry into the view; times use wire RFC3339,
+// the same convention as file I/O. Ownership uses the stat owner: known=false
+// yields -1 rather than 0, because 0 means root itself requested it.
 func pendingEntry(pend *pending.Pending, owner pendingOwner, now time.Time) pendingListEntry {
 	entry := pendingListEntry{
 		ID:             pend.ID,
@@ -305,8 +292,9 @@ func pendingEntry(pend *pending.Pending, owner pendingOwner, now time.Time) pend
 	return entry
 }
 
-// readCappedFile 读文件但拒绝超过上限的内容: 待办目录属主可写, 不设上限就等于
-// 让 root 审查时整份读入攻击者指定大小的文件。多读一字节用于判定"超限"。
+// readCappedFile reads a file but rejects content over the limit: the pending
+// directory is user-writable, and without a cap root review would read an
+// attacker-chosen size whole. Reading one extra byte detects "over limit".
 func readCappedFile(path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -323,8 +311,9 @@ func readCappedFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-// fileOwnerUID 取文件的 stat 属主, Lstat 语义: 符号链接与非普通文件一律拒绝 —
-// 属主是请求者的唯一权威, 允许间接层等于允许伪造。
+// fileOwnerUID gets the file's stat owner using Lstat: symlinks and non-regular
+// files are rejected -- ownership is the requester's sole authority, and
+// allowing indirection would allow forgery.
 func fileOwnerUID(path string) (uint32, error) {
 	fi, err := os.Lstat(path)
 	if err != nil {
@@ -343,12 +332,15 @@ func fileOwnerUID(path string) (uint32, error) {
 	return uid, nil
 }
 
-// errPendingNotFound 让跨目录查找能把「这个目录里没有」与「这份文件坏了」分开:
-// 前者继续找下一个用户, 后者立即失败(坏文件不许被跳过)。
+// errPendingNotFound lets cross-directory lookup distinguish "not in this
+// directory" from "this file is corrupt": the former continues to the next user,
+// the latter fails immediately (bad files must not be skipped).
 var errPendingNotFound = errors.New("待办不存在")
 
-// readPendingWithOwner 读并严格解析一条待办, 同时给出文件的 stat 属主(= 请求者)。
-// 文件名与内容 id 必须一致: 路径决定这份文件代表哪条待办, 内容只是它的自述。
+// readPendingWithOwner reads and strictly parses one pending entry and returns
+// the file's stat owner (the requester). The filename and content id must
+// match: the path determines which pending entry this file represents; content
+// is only self-description.
 func readPendingWithOwner(dir, id string) (*pending.Pending, pendingOwner, error) {
 	path, err := pendingFilePath(dir, id)
 	if err != nil {
@@ -377,9 +369,11 @@ func readPendingWithOwner(dir, id string) (*pending.Pending, pendingOwner, error
 	}, nil
 }
 
-// readPendingByID 跨所有用户目录找一份待办: 从 id 反推 uid 等于把归属的解释权交给
-// id 的写法, 所以只能遍历。id 里带执行者 uid ⇒ 它全局唯一, 同一个 id 出现在两个
-// 用户目录里只可能是伪造: 两份都不采信, 而不是挑一份接着用。
+// readPendingByID finds one pending entry across all user directories: deriving
+// uid from the id would hand ownership interpretation to the id's spelling, so
+// it iterates. The id embeds the executor uid and is globally unique, so the
+// same id in two user directories can only be forgery: trust neither rather
+// than picking one.
 func readPendingByID(id string) (*pending.Pending, pendingOwner, error) {
 	if err := pending.ValidateID(id); err != nil {
 		return nil, pendingOwner{}, err
@@ -414,8 +408,9 @@ func readPendingByID(id string) (*pending.Pending, pendingOwner, error) {
 	return foundPending, foundOwner, nil
 }
 
-// pendingRoot 解析待办**根目录**: 每个用户的待办在 <root>/<uid>/(0700) 里,
-// 跨用户读在文件系统层就不可能。env 覆盖优先, 否则生产位置。
+// pendingRoot resolves the pending **root**: each user's pending entries live
+// in <root>/<uid>/ (0700), making cross-user reads impossible at the filesystem
+// layer. Env override wins, else the production location.
 func pendingRoot() string {
 	if v := os.Getenv(envPendingDir); v != "" {
 		return v
@@ -423,8 +418,9 @@ func pendingRoot() string {
 	return defaultPendingDir
 }
 
-// pendingUserDirs 列出根目录下的用户子目录。根目录不存在等价于「还没有人提过待办」,
-// 不是错误; 非目录项(有人往根目录里丢文件)一律跳过。
+// pendingUserDirs lists user subdirectories under the root. A missing root
+// means nobody has filed a pending entry yet, not an error; non-directory
+// entries (files dropped into the root) are skipped.
 func pendingUserDirs(root string) ([]string, error) {
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
@@ -442,7 +438,7 @@ func pendingUserDirs(root string) ([]string, error) {
 	return dirs, nil
 }
 
-// approvalsDir 解析批准目录: env 覆盖优先, 否则生产位置(0755 root:root, 只有 root 能写)。
+// approvalsDir resolves the approvals directory: env override wins, else the production location (0755 root:root, only root can write).
 func approvalsDir() string {
 	if v := os.Getenv(envApprovalsDir); v != "" {
 		return v
@@ -450,7 +446,7 @@ func approvalsDir() string {
 	return defaultApprovalsDir
 }
 
-// pendingFilePath 拼出待办文件路径并复核目录包含: id 来自命令行, 绝不许逃出目录。
+// pendingFilePath builds the pending file path and rechecks containment: id comes from the CLI and must never escape the directory.
 func pendingFilePath(dir, id string) (string, error) {
 	if err := pending.ValidateID(id); err != nil {
 		return "", err
@@ -462,11 +458,12 @@ func pendingFilePath(dir, id string) (string, error) {
 	return path, nil
 }
 
-// approvalsDirUID 读目录属主 uid; 独立成函数是为了让测试能钉住"非 root 属主"分支
-// (非 root 的测试进程造不出 root 属主目录)。ok=false 表示无法判定 ⇒ fail-closed。
+// approvalsDirUID reads a directory's owner uid; a separate var lets tests pin
+// the "non-root owner" branch (a non-root test process cannot create a root-owned
+// directory). ok=false means undeterminable -> fail-closed.
 var approvalsDirUID = statFileUID
 
-// statFileUID 从 Lstat 的 FileInfo 取属主 uid。
+// statFileUID extracts the owner uid from Lstat's FileInfo.
 func statFileUID(fi os.FileInfo) (uint32, bool) {
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {
@@ -475,8 +472,9 @@ func statFileUID(fi os.FileInfo) (uint32, bool) {
 	return st.Uid, true
 }
 
-// checkApprovalsDir 是批准目录的纯判定: 必须是真实目录(非符号链接)、属主 root、
-// 组/其他不可写。任一条不成立, "只有 root 能写"就只是口号, 此时拒绝批准。
+// checkApprovalsDir is the pure approvals-directory check: it must be a real
+// directory (not a symlink), owned by root, and not group/other writable. If any
+// fails, "only root can write" is merely a slogan, so approval is rejected.
 func checkApprovalsDir(path string, fi os.FileInfo) error {
 	if fi.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("批准路径 %s 是符号链接, 拒绝批准(批准目录必须是真实的 0755 root:root 目录)", path)
@@ -497,16 +495,18 @@ func checkApprovalsDir(path string, fi os.FileInfo) error {
 	return nil
 }
 
-// ensureApprovalsDir 确认批准目录可用: 不存在则按生产权限建, 存在则要求它是
-// 真实的 root 属主目录 —— 目录一旦能被非 root 写/拥有, 这道门就等于不存在。
+// ensureApprovalsDir confirms the approvals directory is usable: create it with
+// production permissions if missing; if present, require a real root-owned
+// directory -- once non-root can write/own it, the gate does not exist.
 func ensureApprovalsDir(dir string) error {
 	fi, err := os.Lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("创建批准目录 %s 失败: %v", dir, err)
 		}
-		// MkdirAll 的 mode 会被 umask 削减: umask 077 的 root 会建出 0700, 消费侧
-		// 读不到批准记录, 表现为"批准成功但永远执行不了"。显式 chmod, 失败即拒。
+		// MkdirAll's mode is reduced by umask: root with umask 077 creates 0700,
+		// the consumer cannot read approval records, and "approved but never
+		// executed" results. Explicit chmod, rejecting on failure.
 		if err := os.Chmod(dir, 0o755); err != nil {
 			return fmt.Errorf("设置批准目录 %s 权限失败: %v", dir, err)
 		}
@@ -518,8 +518,9 @@ func ensureApprovalsDir(dir string) error {
 	return checkApprovalsDir(dir, fi)
 }
 
-// writeApproval 原子写入批准记录(临时文件 → fsync → rename): 半份记录永远不会
-// 被消费侧读到。属主天然是调用者(root) —— 非 root 连目录都写不进来。
+// writeApproval atomically writes an approval record (temp file -> fsync ->
+// rename) so a partial record is never read by the consumer. The owner is
+// naturally the caller (root) -- non-root cannot even write into the directory.
 func writeApproval(dir string, rec pending.Approval) (string, error) {
 	if err := ensureApprovalsDir(dir); err != nil {
 		return "", err
@@ -562,7 +563,7 @@ func writeApproval(dir string, rec pending.Approval) (string, error) {
 	return final, nil
 }
 
-// approveAuditArgs 是批准审计的 args 最小集: 被批准的动作、双方指纹与请求者必须可回溯。
+// approveAuditArgs is the minimal audit args: the approved action, both fingerprints, and the requester must be traceable.
 func approveAuditArgs(pend *pending.Pending, rec pending.Approval, expectSHA, errMsg string) map[string]any {
 	args := map[string]any{
 		"pending_id":    pend.ID,
@@ -583,8 +584,9 @@ func approveAuditArgs(pend *pending.Pending, rec pending.Approval, expectSHA, er
 	return args
 }
 
-// auditApproveDenied 记一条拒绝证据: 批准被拒也是这道门的运行事实, 必须留痕。
-// 不写 approved_by —— 拒绝不是批准, 写了会让事后审计误判"root 批过"。
+// auditApproveDenied records denial evidence: a rejected approval is a fact of
+// how the gate ran and must be logged. It omits approved_by -- denial is not
+// approval, and writing it would make later audits think root approved.
 func auditApproveDenied(id, expectSHA, msg string) {
 	args := map[string]any{
 		"pending_id": id,

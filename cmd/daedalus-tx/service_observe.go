@@ -1,11 +1,15 @@
 package main
 
-// service_observe.go —— `service-observe` 子命令: 只读观测用户域 .service 单元状态。
+// service_observe.go -- the `service-observe` subcommand: read-only
+// observation of user-scope .service unit state.
 //
-// 供上层档位判定取机器自动查的属性(enabled / running / 可观测性), 自身零副作用:
-// 只读 systemctl, 不建事务、不动单元文件、不发任何变更动词、不写审计(证据层归消费侧)。
-// 退出码三分(单元级失败 0 + known=false / 进程级故障 1 / 用法错 2)见 usage()。
-// argv 由 service_set_exec.go 的 systemctlUser 直发, 绝不经过 sh -c。
+// Gives the upper-layer tier classifier machine-observable attributes
+// (enabled / running / observability) with zero side effects: systemctl reads
+// only, no transaction, no unit file changes, no mutating verb, no audit entry
+// (evidence belongs to the consumer).
+// Exit-code split (unit-level failure 0 + known=false / process failure 1 /
+// usage error 2) is in usage(). argv is exec'd directly by systemctlUser in
+// service_set_exec.go, never through sh -c.
 
 import (
 	"context"
@@ -14,8 +18,9 @@ import (
 	"strings"
 )
 
-// serviceObserveDoc 是 service-observe 的 stdout 契约(恰一份单行 JSON, 恰六键)。
-// 键名即线上契约, 上层按此解析; known=false 的文档同样完整, 不省略任何键。
+// serviceObserveDoc is the stdout contract of service-observe (exactly one
+// single-line JSON object with six keys). The key names are the wire contract;
+// even known=false documents are complete and omit nothing.
 type serviceObserveDoc struct {
 	Unit          string `json:"unit"`
 	ActiveState   string `json:"active_state"`
@@ -25,22 +30,26 @@ type serviceObserveDoc struct {
 	Known         bool   `json:"known"`
 }
 
-// serviceObserveUnknown 是契约里"查不到该维度"的取值(与 active_state 封闭枚举同源)。
+// serviceObserveUnknown is the contract value for "dimension unavailable" (same source as the closed active_state enum).
 const serviceObserveUnknown = "unknown"
 
-// serviceObserveActiveStates 是 active_state 的封闭枚举: 中间态(activating/deactivating/
-// reloading/…)对档位判定没有意义, 一律折成 unknown —— 契约是封闭枚举, 不逐字透传。
+// serviceObserveActiveStates is the closed active_state enum: intermediate
+// states (activating/deactivating/reloading/...) are meaningless for tier
+// classification and fold to unknown -- the contract is a closed enum, not a
+// verbatim passthrough.
 var serviceObserveActiveStates = map[string]bool{
 	"active":   true,
 	"inactive": true,
 	"failed":   true,
 }
 
-// serviceObserveEnabledStates 是 enabled=true 的口径: 这些 UnitFileState 都表示
-// "单元本就该在场"(static/indirect/generated 没有可 enable 的 [Install] 段,
-// 但也不是被停用), 与 disabled/masked/linked/bad 明确区分。
-// 取值集合 = systemd UnitFileState 词汇表, 与 service.set/task.set 侧 is-enabled
-// 快照同源同词汇(systemd 的两处等价表达); 加新 kind 时勿另立第三套口径。
+// serviceObserveEnabledStates defines enabled=true: these UnitFileStates all
+// mean "the unit is supposed to be present" (static/indirect/generated have no
+// enableable [Install] section but are not disabled), clearly distinct from
+// disabled/masked/linked/bad. The set is systemd's UnitFileState vocabulary,
+// same source and words as the is-enabled snapshots in service.set/task.set
+// (systemd's two equivalent expressions); do not invent a third definition when
+// adding a kind.
 var serviceObserveEnabledStates = map[string]bool{
 	"enabled":         true,
 	"enabled-runtime": true,
@@ -49,10 +58,12 @@ var serviceObserveEnabledStates = map[string]bool{
 	"generated":       true,
 }
 
-// parseObserveUnit 校验 --unit: 字符集沿用既有 unitNamePattern(与 service.set 同一道
-// 名称门, 注入字符/路径分隔在拼 argv 之前即拒), 但**只接受 .service 后缀**。
-// 观测命令绝不静默补后缀或改名 —— 那样调用方以为观测的是 A、实际查的是 B。
-// 故此处不调用 normalizeUnitName(它的隐式 .service 语义属 service.set 的写入面)。
+// parseObserveUnit validates --unit: the charset reuses unitNamePattern (same
+// name gate as service.set, rejecting injected characters/path separators before
+// argv assembly) but **only accepts the .service suffix**. The observe command
+// never silently appends a suffix or renames -- otherwise callers would think
+// they observe A while B is queried. Hence normalizeUnitName is not called here
+// (its implicit .service semantics belong to service.set's write side).
 func parseObserveUnit(name string) (string, error) {
 	if name == "" || !unitNamePattern.MatchString(name) {
 		return "", fmt.Errorf("invalid unit name: %q (仅允许单元名字符集)", name)
@@ -60,10 +71,10 @@ func parseObserveUnit(name string) (string, error) {
 	if !strings.HasSuffix(name, ".service") {
 		return "", fmt.Errorf("service-observe 只观测 .service 单元, 收到 %q", name)
 	}
-	return name, nil // 原样回显: 合法的 .service 单元名不做任何改写
+	return name, nil // echoed verbatim: valid .service unit names are never rewritten
 }
 
-// cmdServiceObserve 解析 --unit, 一次 systemctl 调用取齐两个属性, 打印观测文档。
+// cmdServiceObserve parses --unit, retrieves both properties in one systemctl call, and prints the observation document.
 func cmdServiceObserve(args []string, stdout, stderr io.Writer) int {
 	rest, unitArg, ok := extractFlag(args, "--unit", "--unit 需要跟随非空 <name> 参数", stdout, stderr)
 	if !ok {
@@ -80,7 +91,7 @@ func cmdServiceObserve(args []string, stdout, stderr io.Writer) int {
 
 	res := systemctlUser(context.Background(), "show", unit, "--property=ActiveState,UnitFileState")
 	if res.Error != "" {
-		// 进程级故障(无法启动 126 / 超时 124): 这不是该单元的回答 ⇒ exit 1。
+		// Process-level failure (cannot start 126 / timeout 124): this is not an answer about the unit, so exit 1.
 		return failRuntime(stdout, stderr,
 			fmt.Sprintf("service-observe 观测失败: %s", res.Error))
 	}
@@ -103,9 +114,10 @@ func cmdServiceObserve(args []string, stdout, stderr io.Writer) int {
 		doc.Enabled = serviceObserveEnabledStates[unitFile]
 	}
 
-	// 单元级失败(rc 非 0 或属性不全都算查不到)不是错误: known=false + 退出码 0,
-	// 上层据此 fail-closed 到最严档。半份观测比没有观测更危险(会把"未启用"误读成
-	// "未观测"), 所以 known 要求两个维度都拿到值。
+	// A unit-level failure (non-zero rc or missing properties) is not an error:
+	// known=false with exit 0, letting callers fail closed to the strictest tier.
+	// A partial observation is more dangerous than none (it would read
+	// "not enabled" as "not observed"), so known requires both dimensions.
 	switch {
 	case res.Returncode != 0:
 		fmt.Fprintf(stderr, "daedalus-tx: service-observe: systemctl rc=%d: %s\n",
@@ -120,8 +132,9 @@ func cmdServiceObserve(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// parseSystemctlShowProps 解析 `systemctl show --property=...` 的 KEY=VALUE 行。
-// complete 要求两个键都在且值非空: 空值(transient 单元的 UnitFileState)等同查不到。
+// parseSystemctlShowProps parses KEY=VALUE lines of `systemctl show --property=...`.
+// complete requires both keys present with non-empty values: an empty value
+// (a transient unit's UnitFileState) counts as unavailable.
 func parseSystemctlShowProps(out string) (active, unitFile string, complete bool) {
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
