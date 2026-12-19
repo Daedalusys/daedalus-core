@@ -1,55 +1,58 @@
 #!/usr/bin/env bash
-# 凭据留存面取证:core#60 里"静态读 workflow 到此为止、判定需要跑起来看"的那三项。
-#   A 发布产物里有没有 .git/ 与 token 字样
-#   B Actions cache 条目形状 —— 有没有 refs/pull/* 写入的 setup-go 条目
-#     (cache 按分支作用域共享:基础分支能读 PR 分支写入的条目 = cache 投毒的读侧)
-#   C provenance / SBOM 资产里有没有 token 字样
+# Credential retention surface forensics: the three items from core#60 where "static workflow
+# reading stops and the verdict needs a live run":
+#   A whether release assets contain .git/ or token strings
+#   B Actions cache entry shape -- whether setup-go entries written by refs/pull/* exist
+#     (caches are branch-scoped: the base branch can read entries written by PR branches,
+#     i.e. the read side of cache poisoning)
+#   C whether provenance / SBOM assets contain token strings
 #
-# 只读:仅用 gh 读 API / 下载 release 资产,不写任何仓库状态、不改任何文件。
-# 判定逻辑做成纯函数(吃文本、吐结论),`--selftest` 用合成输入钉住它们 ——
-# 否则"取证脚本"本身也会变成另一种静默失明。
+# Read-only: only uses gh to read APIs / download release assets; writes no repo state and
+# changes no files. Decision logic is pure functions (text in, verdict out) pinned by
+# synthetic input in `--selftest` -- otherwise the forensics script itself becomes another
+# silent blindness.
 #
-# 用法:
-#   credential-surface-check.sh [--repo <owner/name>]…   # 默认查四个仓
+# Usage:
+#   credential-surface-check.sh [--repo <owner/name>]...   # defaults to all four repos
 #   credential-surface-check.sh --selftest
 set -euo pipefail
 
-# ---------------------------------------------------------------- 纯判定函数 ---
-# git_entry_count <文本> —— 命中 `.git/` 路径段的条数(0 才是期望)。
+# ---------------------------------------------------------------- pure predicates -
+# git_entry_count <text> -- count lines matching a `.git/` path segment (0 is expected).
 git_entry_count() {
     printf '%s\n' "$1" | grep -cE '(^|/)\.git/' || true
 }
 
-# cred_hits <文本> —— 命中**凭据载体**形态的字样(真正的泄漏信号)。
-#   x-access-token : checkout 把 token 写进 .git/config 的 http.extraheader,
-#                    解码后的值即此形;
-#   extraheader    : .git/config 里那个键名本身;
-#   .git/config    : 凭据落盘的文件路径。
-# 注意:`GITHUB_TOKEN` 只是**变量名** —— 源码 tarball 天然含本仓 .github/workflows/,
-# 那里出现 `GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}` 是变量引用,不是泄漏;
-# 故它单列一栏(name_hits),不进凭据计数。
+# cred_hits <text> -- matches of **credential carrier** shapes (real leak signal).
+#   x-access-token : checkout writes the token into .git/config http.extraheader;
+#                    the decoded value has this shape;
+#   extraheader    : that key name itself in .git/config;
+#   .git/config    : the file path where credentials land.
+# Note: `GITHUB_TOKEN` is only a **variable name** -- source tarballs naturally contain this
+# repo's .github/workflows/, where `GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}` is a variable
+# reference, not a leak; it is therefore tracked separately (name_hits) and does not count as a credential.
 cred_hits() {
     printf '%s\n' "$1" | grep -aoE 'x-access-token|extraheader|\.git/config' | sort -u | tr '\n' ' ' | sed 's/ $//' || true
 }
 
-# name_hits <文本> —— 命中变量名 `GITHUB_TOKEN`(信息性,不构成泄漏判定)。
+# name_hits <text> -- matches of the variable name `GITHUB_TOKEN` (informational, not a leak verdict).
 name_hits() {
     printf '%s\n' "$1" | grep -aoE 'GITHUB_TOKEN' | sort -u | tr '\n' ' ' | sed 's/ $//' || true
 }
 
-# pull_ref_count <cache TSV:key<TAB>ref<TAB>size> —— `refs/pull/*` 写入的条目数。
+# pull_ref_count <cache TSV:key<TAB>ref<TAB>size> -- number of entries written by `refs/pull/*`.
 pull_ref_count() {
     printf '%s\n' "$1" | awk -F'\t' '$2 ~ /^refs\/pull\// {n++} END {print n+0}'
 }
 
-# cache_verdict <cache TSV> —— 存在 PR 可达 job 写入的条目即 POISONABLE。
+# cache_verdict <cache TSV> -- POISONABLE if any entry was written by a PR-reachable job.
 cache_verdict() {
     if [ "$(pull_ref_count "$1")" -gt 0 ]; then echo POISONABLE; else echo NO_PULL_WRITE; fi
 }
 
-# asset_kind <文件名> —— 资产归类。归档按 zip/tar 列举条目;`json` 覆盖 SBOM
-# (`*.sbom.json`)与 goreleaser 的 SLSA provenance(`*.intoto.jsonl`)—— 只认
-# `*.json` 会把 provenance 整类漏扫,而 banner 仍声称扫过它。
+# asset_kind <filename> -- classify assets. Archives enumerate zip/tar entries; `json` covers
+# SBOM (`*.sbom.json`) and goreleaser SLSA provenance (`*.intoto.jsonl`) -- matching only
+# `*.json` would skip the whole provenance class while the banner still claimed to scan it.
 asset_kind() {
     case "$1" in
         *.zip|*.tar.gz|*.tgz)                  echo archive ;;
@@ -58,10 +61,10 @@ asset_kind() {
     esac
 }
 
-# ---------------------------------------------------------------- 自检 ---------
+# ---------------------------------------------------------------- selftest -----
 if [ "${1:-}" = "--selftest" ]; then
     fail_n=0
-    st() { # st <期望> <实际> <说明>
+    st() { # st <expected> <actual> <label>
         if [ "$1" = "$2" ]; then printf '  PASS  %s\n' "$3"
         else printf '  FAIL  %s (期望 %q,实际 %q)\n' "$3" "$1" "$2"; fail_n=$((fail_n + 1)); fi
     }
@@ -81,21 +84,21 @@ pkg/.git/config'
     st NO_PULL_WRITE "$(cache_verdict "$clean_cache")" "cache 判定:无 PR 写入 → NO_PULL_WRITE"
     st POISONABLE "$(cache_verdict "$poison_cache")" "cache 判定:有 PR 写入 → POISONABLE"
 
-    # 资产分类:I2 —— goreleaser 的 provenance 是 `*.intoto.jsonl`、SBOM 是
-    # `*.sbom.json`;只认 `*.json` 会把 provenance 整类漏掉(banner 却声称扫了它)。
+    # Asset classification I2 -- goreleaser provenance is `*.intoto.jsonl` and SBOM is
+    # `*.sbom.json`; matching only `*.json` misses the whole provenance class (while the banner claims it was scanned).
     st archive "$(asset_kind x.plugin.zip)" "资产分类:plugin.zip → 归档"
     st json "$(asset_kind x.intoto.jsonl)" "资产分类:intoto.jsonl(provenance)→ JSON"
     st json "$(asset_kind x.sbom.json)" "资产分类:sbom.json → JSON"
     st other "$(asset_kind checksums.txt)" "资产分类:其它 → other"
 
-    # 凭据载体 vs 变量名:`GITHUB_TOKEN` 出现在源码 tarball 的 workflow 文件里是
-    # **正常**的(那是变量引用),不是泄漏;真正的信号是 checkout 写进 .git/config
-    # 的凭据载体形态(x-access-token / extraheader / .git/config 本身)。
+    # Credential carrier vs variable name: `GITHUB_TOKEN` in workflow files inside a source
+    # tarball is **normal** (a variable reference), not a leak; the real signal is the
+    # credential carrier shape checkout writes into .git/config (x-access-token / extraheader / .git/config itself).
     st "x-access-token" "$(cred_hits 'a x-access-token b x-access-token')" "凭据载体:x-access-token 去重命中"
     st "" "$(cred_hits 'GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}')" "凭据载体:变量名引用不算命中"
     st "GITHUB_TOKEN" "$(name_hits 'GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}')" "变量名:单列一栏(信息性)"
 
-    # I1:release 资产下载失败 → 必须报 GAP,不得渲染成「0 / 期望 0」的干净结论。
+    # I1: failed release asset download must report GAP, never render as a clean "0 / expected 0" verdict.
     fakebin="$(mktemp -d)"
     cat >"$fakebin/gh" <<'EOG'
 #!/usr/bin/env bash
@@ -133,7 +136,7 @@ command -v gh >/dev/null || { echo "credential-surface-check: 缺 gh(须已登�
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-# list_entries <归档路径> —— 归档内条目清单(zip / tar.gz);非归档输出空。
+# list_entries <archive path> -- archive member listing (zip / tar.gz); empty for non-archives.
 list_entries() {
     case "$1" in
         *.zip)          unzip -Z1 "$1" 2>/dev/null || true ;;
@@ -141,7 +144,7 @@ list_entries() {
     esac
 }
 
-# extract_to <归档路径> <目标目录> —— 解包到目标目录(供内容级 token 扫描)。
+# extract_to <archive path> <target dir> -- unpack into target dir (for content-level token scanning).
 extract_to() {
     case "$1" in
         *.zip)          unzip -qq -o "$1" -d "$2" 2>/dev/null || true ;;
@@ -149,8 +152,8 @@ extract_to() {
     esac
 }
 
-# scan_dir_tokens <目录> —— 打印「相对路径: 凭据载体=[…] 变量名=[…]」;两者皆无则无输出。
-# -a:Go 二进制里若含该字样也要看见(二进制按文本处理)。
+# scan_dir_tokens <dir> -- print "relative path: credential carrier=[...] var name=[...]"; nothing if both empty.
+# -a: also see matches inside Go binaries (binaries treated as text).
 scan_dir_tokens() {
     local dir="$1" f rel c n
     while IFS= read -r f; do
@@ -172,8 +175,8 @@ for repo in "${REPOS[@]}"; do
         continue
     fi
     dir="$tmp/$name"; mkdir -p "$dir"
-    # 下载失败必须显式记 GAP:否则零资产会被渲染成「A) .git/ 条目数 = 0(期望 0)」,
-    # 读起来像 PASS —— 那是把网络故障伪装成"干净"。
+    # A failed download must record GAP explicitly: otherwise zero assets render as
+    # "A) .git/ entries = 0 (expected 0)", which reads like PASS -- disguising a network failure as "clean".
     if ! gh release download "$tag" --repo "$repo" --dir "$dir" --clobber >/dev/null 2>&1; then
         echo "-- $repo @ $tag: 资产下载失败 → GAP(凭据面不可判定,不得读成干净)"
         continue

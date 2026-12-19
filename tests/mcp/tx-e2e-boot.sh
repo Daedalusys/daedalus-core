@@ -21,23 +21,23 @@ else
   say "sudo 不可免密 ⇒ 签发/批准/目录这些 root 侧动作验不了"
 fi
 
-# ---------------------------------------------------------------- 目录与身份
+# ---------------------------------------------------------------- dirs and identity
 step "准备:/run/daedalus 目录与签发者组"
 sudo install -d -m 0755 -o root -g root /run/daedalus
 sudo getent group daedalus-signers >/dev/null 2>&1 || sudo groupadd -f daedalus-signers
 sudo install -d -m 1775 -o root -g daedalus-signers "$GRANTS_DIR"
-# 待办根目录 1777(粘滞位,同 /tmp 语义):每个用户在里面建自己的 <uid> 子目录。
+# Pending root dir 1777 (sticky bit, same semantics as /tmp): each user creates their own <uid> subdir inside.
 sudo install -d -m 1777 -o root -g root "$PENDING_DIR"
 sudo install -d -m 0755 -o root -g root "$APPROVALS_DIR"
-# 消费标记的父目录也必须由部署建出来且对所有用户可写:插件要在里面建自己的
-# <uid> 子目录,父目录缺失时第三档会 fail-closed(状态变成"批准用过但执行不了")。
+# The parent dir of consumed markers must also be created by deployment and be writable by all users: plugins create
+# their own <uid> subdir inside; if the parent is missing, tier 3 fails closed (state becomes "approved but cannot execute").
 sudo install -d -m 1777 -o root -g root "$CONSUMED_DIR"
 sudo usermod -aG daedalus-signers "$(id -un)" 2>/dev/null || true
 
-# ---------------------------------------------------------------- 第二用户
+# ---------------------------------------------------------------- second user
 step "准备:第二个用户(真用户 + 真会话)"
 if ! getent passwd "$SECOND_USER" >/dev/null 2>&1; then
-  # 家目录与 login shell 都要:user manager 要在家目录里读单元文件与写状态。
+  # Home dir and login shell are both required: the user manager reads unit files and writes state from the home dir.
   sudo useradd -m -s /bin/bash "$SECOND_USER" && SECOND_CREATED=1
 fi
 SECOND_UID="$(id -u "$SECOND_USER" 2>/dev/null || true)"
@@ -52,17 +52,17 @@ SECOND_RUNTIME_DIR="/run/user/$SECOND_UID"
 SECOND_BUS="unix:path=$SECOND_RUNTIME_DIR/bus"
 note "第二用户: $SECOND_USER(uid=$SECOND_UID home=$SECOND_HOME_DIR)"
 
-# linger 让 user manager 在没有登录会话时也活着 —— 这是「第二个用户真的有自己
-# 一条 user bus」的前提。只在本次创建的用户上打开,既有用户一律不动。
+# linger keeps the user manager alive without a login session -- the prerequisite for "the second user really has
+# its own user bus". Enabled only for the user created this run; existing users are untouched.
 if [ "$SECOND_CREATED" = 1 ]; then
   run "打开第二用户的 linger" sudo loginctl enable-linger "$SECOND_USER" || true
 fi
-# 既有会话就复用;没有就把 user manager 起起来(不动用户本身)。
+# Reuse an existing session; otherwise start the user manager (does not touch the user itself).
 sudo -n systemctl start "user@$SECOND_UID.service" >/dev/null 2>&1 || true
 SESSION_OK=no
 for _ in $(seq 1 30); do
-  # 判定必须**以第二用户身份**做:/run/user/<uid> 是 0700,调用者连 stat 那个
-  # socket 都会被拒 —— 用调用者的身份探,永远探不到自己刚起的会话。
+  # The check must run **as the second user**: /run/user/<uid> is 0700 and the caller cannot even stat that
+  # socket -- probing as the caller can never find the session it just started.
   if as_second test -S "$SECOND_RUNTIME_DIR/bus" &&
      as_second systemctl --user show-environment >/dev/null 2>&1; then
     SESSION_OK=yes
@@ -82,7 +82,7 @@ if [ "$SESSION_OK" != yes ]; then
   exit 1
 fi
 
-# 目标用户进不了调用者的家目录(0700),所以客户端与二进制要另放一份世界可读的。
+# The target user cannot enter the caller's home dir (0700), so a separate world-readable copy of client and binaries is needed.
 SECOND_STAGE="${TMPDIR:-/tmp}/daedalus-e2e-second-stage"
 rm -rf "$SECOND_STAGE"
 mkdir -p "$SECOND_STAGE"
@@ -90,20 +90,20 @@ cp "$CLIENT" "$SECOND_STAGE/tx-e2e-client.py"
 cp "$MCP_BIN" "$SECOND_STAGE/daedalus-tx-mcp"
 chmod 0644 "$SECOND_STAGE/tx-e2e-client.py"
 chmod 0755 "$SECOND_STAGE/daedalus-tx-mcp" "$SECOND_STAGE"
-# 策略文件也要放到世界可读的位置:目标用户连调用者家目录都进不去,
-# 给它原路径等于让它读不到策略、直接拒启。
+# The policy file must also go to a world-readable location: the target user cannot even enter the caller's home dir,
+# so giving it the original path means it cannot read the policy and refuses to start.
 if [ -n "$POLICY" ]; then
   cp "$POLICY" "$SECOND_STAGE/policy.toml"
   chmod 0644 "$SECOND_STAGE/policy.toml"
 fi
 
-# 上一次跑留下的待办/批准/条子/消费标记会污染本次判定(批准在有效期内仍会被认;
-# 消费标记会让"第一次使用"直接变成已消费)—— 全清,包括其他用户的子目录。
+# Pending/approval/grant/consumed residue from the last run pollutes this run's verdict (grants still valid;
+# consumed markers turn "first use" into already consumed) -- clear all, including other users' subdirs.
 sudo rm -rf "$PENDING_DIR"/* "$CONSUMED_DIR"/* 2>/dev/null || true
 sudo rm -f "$APPROVALS_DIR"/*.json "$GRANTS_DIR"/*.json 2>/dev/null || true
 ls -ld /run/daedalus "$GRANTS_DIR" "$PENDING_DIR" "$APPROVALS_DIR" "$CONSUMED_DIR" >> "$EV"
 
-# ---------------------------------------------------------------- 档位表
+# ---------------------------------------------------------------- autonomy table
 step "准备:档位表 $AUTONOMY_PATH"
 sudo install -d -m 0755 -o root -g root /etc/daedalus
 TMP_AUTO="$(mktemp)"
@@ -138,9 +138,9 @@ sudo install -m 0644 -o root -g root "$TMP_AUTO" "$AUTONOMY_PATH"
 rm -f "$TMP_AUTO"
 note "档位表已装: auto=$UNIT_AUTO / confirm=$UNIT_CONFIRM / human=$UNIT_HUMAN"
 
-# ---------------------------------------------------------------- 测试单元
+# ---------------------------------------------------------------- test units
 step "准备:用户域测试单元(两个用户各自的 user 域)"
-write_unit() { # write_unit <目录> <文件名>
+write_unit() { # write_unit <dir> <filename>
   cat > "$1/$2" <<'EOF'
 [Unit]
 Description=Daedalus tx E2E 测试单元
@@ -165,8 +165,8 @@ for u in "$UNIT_AUTO" "$UNIT_CONFIRM" "$UNIT_HUMAN"; do
 done
 systemctl --user list-unit-files "$UNIT_PREFIX*" --no-pager >> "$EV" 2>&1
 
-# 第二用户同一套单元名:作用域只到单元名,不含用户名,所以两个 user 域里同名单元
-# 走同一条档位规则 —— 这样才验得到「同一意图在两个用户下是两件事」。
+# Same unit names for the second user: scope is only the unit name, no username, so same-named units in two user domains
+# follow the same tier rules -- that is how "the same intent under two users is two different things" gets verified.
 SECOND_UNIT_DIR="$SECOND_HOME_DIR/.config/systemd/user"
 sudo install -d -m 0755 -o "$SECOND_USER" -g "$SECOND_USER" "$SECOND_UNIT_DIR"
 for u in "$UNIT_CONFIRM" "$UNIT_HUMAN"; do

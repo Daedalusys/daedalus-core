@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
 # =============================================================================
-# spike-mcp-config-e2e.sh —— 量「按生成器配置接入」这条路的端到端事实
+# spike-mcp-config-e2e.sh -- measure end-to-end facts for the "connect using generated config" path
 # =============================================================================
 #
-# 与 spike-ai-agent.sh 的分工:
-#   spike-ai-agent.sh   用真实 LLM 客户端(opencode)量「agent 住在节点上」的行为事实
-#                       ——需要模型 provider,慢且花钱;
-#   本脚本              用协议级客户端(纯 MCP stdio,无 LLM)量「配置能不能把人接上」:
-#                       配置从哪来、路径对不对、工具列不列得全、诊断能不能跑、
-#                       带审计的写能不能落链。
+# Division of labor with spike-ai-agent.sh:
+#   spike-ai-agent.sh   uses a real LLM client (opencode) to measure behavioral facts of "agent lives on the node"
+#                       -- needs a model provider, slow and costs money;
+#   this script         uses a protocol-level client (pure MCP stdio, no LLM) to measure "can the config connect a client":
+#                       where config comes from, paths correct, tools all listed, diagnosis runs,
+#                       audited writes land on the chain.
 #
-# 纪律:配置**只**来自 `daedalus-host mcp-config` 的输出,脚本里不出现任何
-# 插件安装路径字面量;env(审计落点)也只取自配置。
+# Discipline: config **only** comes from `daedalus-host mcp-config` output; no plugin install path
+# literals appear in this script; env (audit path) also only comes from the config.
 #
-# 用法(在有 podman + sudo 的构建机上):
+# Usage (on a build machine with podman + sudo):
 #   IMG=ghcr.io/daedalusys/daedalus-os:<tag> bash tests/mcp/spike-mcp-config-e2e.sh
 #
-# 产物: stdout 即逐条结果(每台服务器一行)+ 末尾汇总;退出码非 0 表示有失败。
+# Artifacts: stdout is per-item results (one line per server) + final summary; non-zero exit means any failure.
 # =============================================================================
 set -u
 
@@ -32,7 +32,7 @@ fi
 rm -rf "$WORK"; mkdir -p "$WORK"
 cp "$HOST_BIN" "$WORK/daedalus-host"
 
-# 协议级客户端:读生成器配置 → 逐条 stdio 拉起 → initialize / tools/list / tools/call
+# Protocol-level client: read generated config -> spawn each over stdio -> initialize / tools/list / tools/call
 cat > "$WORK/mcpc.py" <<'PY'
 import json, os, subprocess, sys
 

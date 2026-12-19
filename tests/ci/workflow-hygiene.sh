@@ -1,43 +1,43 @@
 #!/usr/bin/env bash
-# 跨仓 workflow 凭据/缓存不变式守门。集中放 core 仓:只有 core 的 test job 同时
-# 检出四个兄弟仓(同 policy.toml drift 守门的选址理由),故这里是对**四仓** workflow
-# 文件做静态断言的唯一执行点。
+# Cross-repo workflow credential/cache invariant gate. Centralized in the core repo: only core's test job checks out all
+# four sibling repos (same rationale as the policy.toml drift gate location), so this is the single execution point for
+# static assertions over **all four repos'** workflow files.
 #
-# 断言的不变式(每一条都对应一种"默认值漂移回隐式"的回归):
-#   规则1 每个 actions/checkout 步骤必须有显式 persist-credentials:
-#   规则2 每个 actions/setup-go 步骤必须有显式 cache:,取值 ∈ {true,false}
-#   规则3 文件 on: 段含 pull_request: 时,该文件的 cache: 一律不得为 true
-#        (cache 按分支作用域共享,基础分支能读到 PR 分支写入的条目)
-#   规则4 全仓不得出现 pull_request_target
-#   规则5 所有 uses: 的 ref 必须是 40 位十六进制 SHA(拒 @v3 之类浮动标签)
-#   规则8 VERIFY_WORK 与证据上传路径必须带 github.run_id(按 run 隔离;固定路径会
-#        跨 run 串味,且旧目录没人收口)
-#   规则9 四仓 Go 源码必须是 gofmt-clean(`gofmt -l` 为空);与规则6/7 同型 ——
-#        仓目录不存在、gofmt 不在 PATH 一律判红(扫了 0 个文件的"绿"不算绿)
-#   规则10 上传证据的 path 不得指向 run 工作目录根(>8MiB 的磁盘载荷会被当证据传);
-#         必须指向 stage-evidence.sh 生成的 …/evidence 子目录
-#   规则11 每个 actions/upload-artifact 必须显式 retention-days(默认 90 天是隐形陷阱)
+# Invariants asserted (each maps to a regression back to a default drifting implicit):
+#   Rule 1  every actions/checkout step must have explicit persist-credentials:
+#   Rule 2  every actions/setup-go step must have explicit cache: with value in {true,false}
+#   Rule 3  when a file's on: section contains pull_request:, that file's cache: must never be true
+#        (cache is branch-scoped; the base branch can read entries written from a PR branch)
+#   Rule 4  pull_request_target must never appear anywhere
+#   Rule 5  every uses: ref must be a 40-hex SHA (reject floating tags like @v3)
+#   Rule 8  VERIFY_WORK and evidence upload paths must include github.run_id (per-run isolation; a fixed path
+#         leaks across runs and old directories are never cleaned up)
+#   Rule 9  Go source in all four repos must be gofmt-clean (`gofmt -l` empty); same shape as rules 6/7 --
+#         a missing repo directory or gofmt not in PATH always fails ("green" from scanning 0 files is not green)
+#   Rule 10 the evidence upload path must not point at the run workspace root (>8MiB disk payloads would be uploaded as evidence);
+#          it must point at the .../evidence subdirectory produced by stage-evidence.sh
+#   Rule 11 every actions/upload-artifact must explicitly set retention-days (the 90-day default is a hidden trap)
 #
-# 判定必须是 **mapping 解析**,不是全文 grep:注释/文档里出现的 `actions/checkout`
-# 字样不是步骤。`--selftest` 用合成样本把这条负例钉住。
+# Detection must be **mapping parsing**, not full-text grep: `actions/checkout` in comments/docs is not a step.
+# `--selftest` pins this negative case with synthetic samples.
 #
-# 用法:
-#   workflow-hygiene.sh [四仓平级根]      # 默认 = 本脚本上溯三级
+# Usage:
+#   workflow-hygiene.sh [four-repo root]      # default = three levels above this script
 #   workflow-hygiene.sh --selftest
 set -euo pipefail
 
 REPOS="daedalus-core daedalus-sdk daedalus-plugins daedalus-agent"
 
-# 覆盖度下限:站点总数低于它即认为 workflow 被删/改名,守门不得静默变绿。
-# 2026-11-05 实测基线:checkout 17 处 / setup-go 8 处(四仓)。
+# Coverage floor: below this total site count, workflows are assumed deleted/renamed and the gate must not go green silently.
+# Measured baseline 2026-11-05: 17 checkout sites / 8 setup-go sites (four repos).
 COVERAGE_MIN_CHECKOUT=15
 COVERAGE_MIN_SETUPGO=7
 
-# check_coverage <四仓平级根> [<站点计数文件>] —— 守门的覆盖度自证。
-#   规则6 四个仓的 workflow 目录必须都在(缺一个 = 没看那份文件,不能说"全部显式")
-#   规则7 站点总数不得低于基线下限
-# 为什么需要它:scan_root 遇到不存在的目录只会静默跳过 —— 一个"扫了 0 个文件"
-# 的守门若还打印 OK,就与它要消灭的 `|| true` 是同一种假绿。
+# check_coverage <four-repo root> [<site count file>] -- coverage self-proof of the gate.
+#   Rule 6  workflow dirs of all four repos must exist (missing one = that file was not inspected; cannot say "all explicit")
+#   Rule 7  total site count must not fall below the baseline floor
+# Why needed: scan_root silently skips non-existent directories -- a gate that scanned 0 files and still
+# printed OK is the same false green as the `|| true` it exists to kill.
 check_coverage() {
     local root="$1" counts="${2:-}" repo d tc=0 ts=0 missing=0 c s
     for repo in $REPOS; do
@@ -58,12 +58,12 @@ check_coverage() {
     printf 'checkout %d 处 / setup-go %d 处' "$tc" "$ts"
 }
 
-# check_gofmt <四仓平级根> —— 规则9:四仓 Go 源码必须是 gofmt-clean。
-#   缺仓 / 缺工具都**判红**,理由与规则6/7 相同:一个"扫了 0 个文件却打印 OK"的
-#   守门,与它要消灭的 `|| true` 是同一种假绿。
-# 输出约定:成功时 stdout 只有合计 .go 文件数(主流程用命令替换取它拼 OK 行),
-#   失败定位一律走 stderr —— 否则命令替换会把逐条定位吞掉,红得没有信息。
-# GOFMT 可被覆盖(默认 gofmt),供 selftest 构造"工具缺失"负例。
+# check_gofmt <four-repo root> -- rule 9: Go source in all four repos must be gofmt-clean.
+#   Missing repo / missing tool both **fail**, for the same reason as rules 6/7: a gate with
+#   "0 files scanned yet OK" is the same false green as the `|| true` it exists to kill.
+# Output convention: on success stdout contains only the total .go file count (main flow wraps it in an OK line via command substitution);
+#   failure locations always go to stderr -- otherwise command substitution swallows the per-file locations and red has no info.
+# GOFMT can be overridden (default gofmt) so selftest can build the "tool missing" negative case.
 check_gofmt() {
     local root="$1" gfmt out repo rel n=0 total=0 fail=0
     gfmt="${GOFMT:-gofmt}"
@@ -95,18 +95,18 @@ check_gofmt() {
     printf '%d' "$total"
 }
 
-# scan_root <四仓平级根> [<站点计数文件>] —— 逐仓逐 workflow 断言;有违规打印定位并返回 1。
+# scan_root <four-repo root> [<site count file>] -- assert per repo per workflow; print locations and return 1 on violation.
 #
-# 解析方式:按 YAML 的 mapping 结构走 —— 「步骤」= 以 `- <步骤键>:` 开头的列表项,
-# 步骤内只认 `uses:` / `persist-credentials:` / `cache:` 三个键;注释行(去掉 `#`
-# 之后)不参与判定。这是 RF4 的要求:注释里提到 `actions/checkout` 不算步骤。
+# Parsing: walk YAML mapping structure -- a "step" is a list item starting with `- <step key>:`;
+# inside a step only the `uses:` / `persist-credentials:` / `cache:` keys count; comment lines (after dropping `#`)
+# do not participate. This is the RF4 requirement: `actions/checkout` inside a comment is not a step.
 scan_root() {
     local root="$1" counts="${2:-}" repo wf fail=0
     for repo in $REPOS; do
         for wf in "$root/$repo/.github/workflows/"*.yml "$root/$repo/.github/workflows/"*.yaml; do
             [ -f "$wf" ] || continue
-            # 单文件解析:awk 程序从 stdin 读,输入文件是 $wf。
-            # 违规 → stdout(逐条定位);统计 → stderr;站点计数 → $counts。
+            # Single-file parsing: the awk program reads from stdin; the input file is $wf.
+            # Violations -> stdout (with locations); stats -> stderr; site counts -> $counts.
             awk -v counts="$counts" -f - "$wf" <<'AWK' || fail=1
 function report_at(l, msg) {
     printf "%s:%d %s\n", FILENAME, l, msg
@@ -122,7 +122,7 @@ function strip_quotes(s,   n, q1, q2, q) {
     return s
 }
 
-# key_of —— 该行是不是一个 plain mapping 键(`key:` 起头)?返回键名,否则空串。
+# key_of -- is this line a plain mapping key (starts with `key:`)? Return the key name, else empty.
 function key_of(line,   k) {
     if (line !~ /^[ \t]*[A-Za-z0-9_".-]+:/) return ""
     k = line
@@ -131,7 +131,7 @@ function key_of(line,   k) {
     return k
 }
 
-# val —— 取 `key: <value>` 的 value(去掉注释与首尾空白)。
+# val -- take the value of `key: <value>` (strips comments and surrounding whitespace).
 function val(line,   v) {
     v = line
     sub(/^[ \t]*/, "", v)
@@ -140,8 +140,8 @@ function val(line,   v) {
     return v
 }
 
-# check_ref —— 规则5:`uses:` 的 ref 必须是 40 位十六进制 SHA。
-# `docker://` 按 digest/tag 钉,本地 action(`./`)没有 ref 可钉 —— 两者不适用本规则。
+# check_ref -- rule 5: the `uses:` ref must be a 40-hex SHA.
+# `docker://` pins by digest/tag and local actions (`./`) have no ref to pin -- neither is subject to this rule.
 function check_ref(v, l,   at, ref) {
     if (v ~ /^docker:\/\// || v ~ /^\.\.?\//) return
     at = index(v, "@")
@@ -168,28 +168,28 @@ function flush_step() {
         else if (cur_cache != "true" && cur_cache != "false")
             report_at(cache_line, "规则2 cache 取值非 true/false: " cur_cache)
     }
-    # 规则3 是**文件级**的:任何 action 的 `cache: true` 都要在 END 里过一遍 has_pr,
-    # 因为 `on:` 可能写在文件任意位置(YAML 映射序自由)。
+    # Rule 3 is **file-level**: any action's `cache: true` must be checked against has_pr in END,
+    # because `on:` may appear anywhere in the file (YAML mapping order is free).
     if (has_cache && cur_cache == "true") cache_true_line[++n_cache_true] = cache_line
     check_ref(cur_uses, uses_line)
-    # 规则8 的另一半:证据从共享工作区上传时,路径也必须按 run 隔离 ——
-    # 「生产方按 run 写、上传方读固定路径」是最省事的复发形态。
+    # Other half of rule 8: when evidence is uploaded from the shared workspace, the path must also be per-run isolated --
+    # "producer writes per run, uploader reads a fixed path" is the easiest shape to regress to.
     if (cur_uses ~ /^actions\/upload-artifact@/ && cur_path ~ /github\.workspace/ \
         && cur_path !~ /github\.run_id/)
         report_at(path_line, "规则8 上传路径指向共享工作区却未按 run 隔离: " cur_path)
     if (cur_uses ~ /^actions\/upload-artifact@/) {
-        # 规则10:上传路径不得指向 run 工作目录**根** —— 那个目录里躺着磁盘
-        # (switch-target.tar 1.3GB / target-disk.qcow2 2.3GB),整目录上传就是
-        # 把磁盘当证据传(2026-11-16 实测:GitHub 上积了 371 GB / 187 个 artifact)。
-        # 合法形态:落到 stage-evidence.sh 生成的 …/evidence 子目录。
+        # Rule 10: the upload path must not point at the run workspace **root** -- that directory holds disks
+        # (switch-target.tar 1.3GB / target-disk.qcow2 2.3GB), and uploading the whole directory means
+        # uploading the disk as evidence (measured 2026-11-16: 371 GB / 187 artifacts accumulated on GitHub).
+        # Legal shape: point at the .../evidence subdirectory produced by stage-evidence.sh.
         v = cur_path
         sub(/[ \t]+$/, "", v)
         sub(/[ \t]*\}\}[ \t]*$/, "", v)   # 去掉 ${{ … }} 的收尾
         sub(/\/+$/, "", v)
         if (v ~ /github\.run_id$/)
             report_at(path_line, "规则10 上传路径指向 run 工作目录根(会把磁盘镜像当证据上传): " cur_path)
-        # 规则11:每个上传必须显式声明 retention-days —— 默认 90 天是隐形陷阱,
-        # 而 qcow2 这类「只在本次 run 内被下游腿消费」的产物不该留 90 天。
+        # Rule 11: every upload must explicitly declare retention-days -- the 90-day default is a hidden trap,
+        # and artifacts like qcow2 consumed only by downstream legs within this run should not stay for 90 days.
         if (!has_ret)
             report_at(uses_line, "规则11 upload-artifact 未显式声明 retention-days: " cur_uses)
     }
@@ -215,8 +215,8 @@ BEGIN {
     tmp = code
     while (substr(tmp, 1, 1) == " ") { ind++; tmp = substr(tmp, 2) }
 
-    # 块标量(`run: |` / `>`)的内容不是 YAML 结构 —— 整段跳过,
-    # 否则脚本里生成的 workflow 文本会被误判成步骤(RF4 同类假阳性)。
+    # Content of a block scalar (`run: |` / `>`) is not YAML structure -- skip the whole block,
+    # otherwise workflow text generated inside scripts would be misread as steps (same RF4 false positive).
     if (block_indent >= 0) {
         if (code ~ /^[ \t]*$/) next
         if (ind >= block_indent) next
@@ -224,33 +224,33 @@ BEGIN {
     }
     if (code ~ /^[ \t]*$/) next
 
-    # 规则8:VERIFY_WORK 必须按 run 隔离 —— 键形式一律检查(step env / job env 都算)。
-    # 值里没有 github.run_id 就是固定路径:自托管 runner 的工作区跨 run 持久化,
-    # 上一次 run 的产物会冒充这一次的。`run: |` 块里的 VERIFY_WORK=... 不是键
-    # (上方块标量已整段跳过),注释里的字样已在 strip 阶段去掉,故不误报。
-    # 这里不能 `next`:job 级 KEY: 同时是步骤边界,跳过会让 flush_step() 失效。
+    # Rule 8: VERIFY_WORK must be per-run isolated -- checked as a key in every form (step env / job env alike).
+    # A value without github.run_id is a fixed path: the self-hosted runner workspace persists across runs,
+    # so a previous run's artifact impersonates this one's. `VERIFY_WORK=...` inside `run: |` is not a key
+    # (the block scalar is skipped above), and mentions in comments are removed at the strip stage, so no false positives.
+    # Cannot `next` here: job-level KEY: is also a step boundary, skipping would break flush_step().
     if (key_of(code) == "VERIFY_WORK") {
         v = strip_quotes(val(code))
         if (v !~ /github\.run_id/)
             report_at(NR, "规则8 VERIFY_WORK 未按 run 隔离(缺 github.run_id): " v)
     }
 
-    # 规则3 的文件级前提:on: 段含 pull_request。三种合法写法都要认 ——
-    # 块式键 / 流式(`on: [push, pull_request]`)/ 标量 / 块式列表项。
+    # File-level precondition for rule 3: on: section contains pull_request. Three legal spellings are recognized --
+    # block key / flow style (`on: [push, pull_request]`) / scalar / block list item.
     if (code ~ /^[ \t]*pull_request:/)            has_pr = 1
     if (code ~ /^[ \t]*on:[ \t]*.*pull_request/)  has_pr = 1
     if (code ~ /^[ \t]*-[ \t]*pull_request[ \t]*$/) has_pr = 1
 
-    # 规则4:pull_request_target 一律禁止(报告在它自己那一行)。
+    # Rule 4: pull_request_target is always forbidden (reported on its own line).
     if (code ~ /pull_request_target/) report_at(NR, "规则4 出现 pull_request_target")
 
-    # 块标量起始:key: | 或 key: >(带可选 chomping 指示符)。
+    # Block scalar start: key: | or key: > (with optional chomping indicator).
     if (code ~ /^[ \t]*[A-Za-z0-9_".-]+:[ \t]*[|>][-+0-9]*[ \t]*$/) {
         block_indent = ind + 1
         next
     }
 
-    # 步骤起始:`- <步骤键>:` 开头的列表项。
+    # Step start: list item starting with `- <step key>:`.
     if (code ~ /^[ \t]*-[ \t]*(name|uses|id|shell|run|with|env|if|working-directory|continue-on-error|timeout-minutes)[ \t]*:/) {
         flush_step()
         in_step = 1
@@ -274,8 +274,8 @@ BEGIN {
 
     k = key_of(code)
 
-    # job / 顶层边界:结束步骤上下文(用相对缩进判断,不假定 2 空格风格)。
-    # job 级 reusable workflow 的 `uses:` 同样受规则5 约束。
+    # job / top-level boundary: end the step context (by relative indentation, no 2-space style assumed).
+    # job-level reusable workflow `uses:` is also subject to rule 5.
     if (k != "" && (in_step == 0 || ind <= step_indent)) {
         flush_step()
         in_step = 0
@@ -285,7 +285,7 @@ BEGIN {
 
     if (!in_step) next
 
-    # `with:` 作用域:只有它下面的键才算「显式声明」—— 放在 step 级 env: 里不算。
+    # `with:` scope: only keys below it count as "explicitly declared" -- step-level env: does not count.
     if (k == "with" && ind == step_indent + 2) { in_with = 1; with_indent = ind; next }
     if (in_with && ind <= with_indent) in_with = 0
 
@@ -315,12 +315,12 @@ AWK
     return "$fail"
 }
 
-# ---------------------------------------------------------------- 自检 ---------
+# ---------------------------------------------------------------- selftest -----
 if [ "${1:-}" = "--selftest" ]; then
     . "$(dirname "${BASH_SOURCE[0]}")/workflow-hygiene-selftest.sh"
 fi
 
-# ---------------------------------------------------------------- 正式流程 -----
+# ---------------------------------------------------------------- main flow -----
 ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
 COUNTS="$(mktemp)"
 trap 'rm -f "$COUNTS"' EXIT

@@ -1,29 +1,32 @@
 #!/usr/bin/env bash
-# 镜像层内插件目录位门禁:每个插件安装态目录在它**首次出现的那一层**必须已是 0755。
+# Image-layer plugin directory mode gate: every installed plugin directory must already be
+# 0755 in the layer where it **first appears**.
 #
-# 为什么判据是「首层」而不是「合并视图」
-#   ostree 从容器镜像导入时,对每个 OCI 层先各自成一个 commit,再用 union checkout
-#   叠起来;而 union checkout 对**已存在**的目录不施加 fchmod(只在新建时设 mode),
-#   合并 commit 的目录元数据又取自那次 checkout 的磁盘 stat。于是某个目录的最终
-#   mode 由「首次出现那一层」决定,后续层对同一目录的 chmod 一律不生效。
-#   镜像合并视图(podman run / podman export)与部署结果可以不一致 —— 曾出现的缺陷
-#   正是:合并视图 0755、部署 0700,只有 copilot 一个目录异常,因为它是唯一 mode
-#   在层间变过的目录。
+# Why the criterion is "first-seen layer" rather than the merged view:
+#   When ostree imports a container image it commits each OCI layer separately and overlays
+#   them with a union checkout. Union checkout does not fchmod **existing** directories (mode
+#   is only applied on creation), and the merged commit's directory metadata comes from the
+#   disk stat of that checkout. So a directory's final mode is decided by the layer where it
+#   first appears; chmod of the same directory in later layers never takes effect.
+#   The merged image view (podman run / podman export) can disagree with the deployed
+#   result -- the observed defect was 0755 in the merged view but 0700 when deployed, with
+#   only copilot's directory wrong because it was the only one whose mode changed between layers.
 #
-# 因此本门禁逐层扫 tar 条目,取每个插件目录的**首现 mode**,要求 0755。
+# The gate therefore scans tar entries layer by layer, takes each plugin directory's
+# **first-seen mode**, and requires 0755.
 #
-# 用法:
-#   plugin-install-mode-image.sh [IMAGE_REF]             # 需 podman + 已构建镜像
-#   plugin-install-mode-image.sh --selftest              # 只验判定逻辑,不碰镜像
+# Usage:
+#   plugin-install-mode-image.sh [IMAGE_REF]             # needs podman + a built image
+#   plugin-install-mode-image.sh --selftest              # checks decision logic only
 set -euo pipefail
 
 IMAGE="${1:-localhost/daedalus-os:latest}"
 [ "${1:-}" = "--selftest" ] && IMAGE=""
 
-# check_first_seen —— 输入是 `mode<TAB>条目名` 的清单(按层序升序),
-# 对每个插件安装态目录取其首现 mode,非 0755 即判失败。
-# 参数:$1 = 插件父目录(如 opt/daedalus/plugins),$2 = 首现清单。
-# 返回 1 若任一目录首现 mode 不是 755。
+# check_first_seen -- input is a `mode<TAB>entry name` list in ascending layer order;
+# take each installed plugin directory's first-seen mode and fail if it is not 0755.
+# Args: $1 = plugin parent dir (e.g. opt/daedalus/plugins), $2 = first-seen list.
+# Returns 1 if any directory's first-seen mode is not 755.
 check_first_seen() {
     local parent="$1" listing="$2" bad=0
     while IFS=$'\t' read -r mode path; do
@@ -39,7 +42,7 @@ check_first_seen() {
     return "$bad"
 }
 
-# ---------------------------------------------------------------- 自检 ---------
+# ---------------------------------------------------------------- selftest -----
 if [ "${1:-}" = "--selftest" ]; then
     fail_n=0
     st() {
@@ -49,7 +52,8 @@ if [ "${1:-}" = "--selftest" ]; then
     printf '== plugin-install-mode-image.sh --selftest ==\n'
     P=opt/daedalus/plugins
 
-    # 本缺陷的形态:同一目录两层都有,首层 700、次层 755 → 必须红(首层胜出)。
+    # The observed defect shape: same directory in two layers, first 700, next 755 -> must
+    # turn red (first-seen wins).
     L="$(printf '%s\n' \
         "700	$P/daedalus.copilot/" \
         "755	$P/daedalus.copilot/" \
@@ -58,7 +62,7 @@ if [ "${1:-}" = "--selftest" ]; then
     if check_first_seen "$P" "$L" >/dev/null 2>&1; then rc=0; else rc=$?; fi
     st 1 "$rc" "首层 700、次层 755 → 失败(首层决定部署后的 mode)"
 
-    # 修好之后的形态:首层即 755,次层也 755 → 必须绿。
+    # Fixed shape: first-seen is 755 and next is 755 -> must be green.
     L="$(printf '%s\n' \
         "755	$P/daedalus.copilot/" \
         "755	$P/daedalus.copilot/" \
@@ -66,7 +70,8 @@ if [ "${1:-}" = "--selftest" ]; then
     if check_first_seen "$P" "$L" >/dev/null 2>&1; then rc=0; else rc=$?; fi
     st 0 "$rc" "首层即 755 → 通过"
 
-    # 深层子目录(如插件内 i18n/)不属于本判据:只判直接子目录,避免误伤。
+    # Deeper subdirectories (e.g. a plugin's i18n/) are outside this criterion: only direct
+    # subdirectories are checked to avoid false positives.
     L="$(printf '%s\n' "700	$P/daedalus.copilot/i18n/" "755	$P/daedalus.copilot/")"
     if check_first_seen "$P" "$L" >/dev/null 2>&1; then rc=0; else rc=$?; fi
     st 0 "$rc" "只判插件目录本身,不受插件内子目录影响"
@@ -75,7 +80,7 @@ if [ "${1:-}" = "--selftest" ]; then
     echo "RESULT: SELFTEST FAIL ($fail_n)"; exit 1
 fi
 
-# ---------------------------------------------------------------- 正式流程 -----
+# ---------------------------------------------------------------- main flow -----
 command -v podman >/dev/null \
     || { echo "plugin-install-mode-image.sh: 缺 podman,无法在镜像内断言(fail-closed)" >&2; exit 1; }
 
@@ -83,13 +88,15 @@ printf '== 镜像层内插件目录位门禁:%s ==\n' "$IMAGE"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# podman save 出的 OCI 归档:schema 简单(index.json + blobs/sha256/*),不依赖 skopeo。
-# 归档体积可达数 GB,故逐层**流式**扫读,不在磁盘上展开任何一层。
+# OCI archive written by podman save: simple schema (index.json + blobs/sha256/*), no
+# skopeo dependency. The archive can be several GB, so layers are scanned **streaming**
+# and never extracted to disk.
 podman save --format oci-archive -o "$work/img.tar" "$IMAGE" >/dev/null
 
-# 按层序抽出每个插件目录的 mode;同一目录多层出现时由 check_first_seen 只取首条。
-# 归档本身是可寻址的普通 tar,故先按名字定位成员,再把层 blob 以流的方式喂给
-# 嵌套 tarfile 解析 —— 全程不把任何一层落盘。
+# Extract each plugin directory's mode in layer order; when a directory appears in several
+# layers check_first_seen keeps only the first entry. The archive itself is a seekable plain
+# tar, so locate members by name, then feed layer blobs as streams to a nested tarfile
+# parser -- no layer ever touches disk.
 python3 - "$work/img.tar" >"$work/dirs.tsv" <<'PY'
 import json, sys, tarfile
 

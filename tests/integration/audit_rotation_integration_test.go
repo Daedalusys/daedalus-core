@@ -1,6 +1,6 @@
-// Package integration 是 issue #37 端到端集成测试:在同一进程里跑 SDK
-// 轮转/归档/跨归档验证 + core tx 跨轮转 + state 跨代读,证明 spec §7
-// 验收映射的可观测性。
+// Package integration_test is the issue #37 end-to-end integration test: in one process it exercises SDK
+// rotation/archival/cross-archive verification + core tx across rotation + state cross-generation reads,
+// proving the spec §7 acceptance mapping is observable.
 package integration_test
 
 import (
@@ -14,15 +14,15 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/state"
 )
 
-// noopAttrs 免 root 注入 audit 轮转所需 attrs。
+// noopAttrs avoids needing root to inject the attrs required by audit rotation.
 type noopAttrs struct{}
 
 func (noopAttrs) HasAppend(string) (bool, error) { return false, nil }
 func (noopAttrs) ClearAppend(string) error       { return nil }
 func (noopAttrs) SetAppend(string) error         { return nil }
 
-// TestE2E_AuditChainIntactAcrossRotation:写入 → 强制轮转 → 再写入 → 跨归档
-// 校验,期望全链计数正确且 prev_hash 续接。
+// TestE2E_AuditChainIntactAcrossRotation: write -> force rotation -> write -> verify across archives,
+// expecting the full-chain count to be right and prev_hash to continue.
 func TestE2E_AuditChainIntactAcrossRotation(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "audit.jsonl")
@@ -61,9 +61,9 @@ func TestE2E_AuditChainIntactAcrossRotation(t *testing.T) {
 	}
 }
 
-// TestE2E_TxChainCrossesRotation:事务跨轮转(begin 进归档,apply 写活跃),
-// daedalus-tx 通过 audit.OpenLog 仍能正确续链;模拟扫描拿到的 prev_hash
-// 必须是 begin 的 entry_hash,而不是 GenesisHash。
+// TestE2E_TxChainCrossesRotation: a transaction crosses rotation (begin archived, apply active);
+// daedalus-tx via audit.OpenLog still links the chain correctly; the prev_hash obtained by the simulated scan
+// must be begin's entry_hash, not GenesisHash.
 func TestE2E_TxChainCrossesRotation(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "audit.jsonl")
@@ -105,8 +105,8 @@ func TestE2E_TxChainCrossesRotation(t *testing.T) {
 	if prevHash != beginRec.EntryHash {
 		t.Fatalf("跨归档应找到 begin 尾哈希, got %s want %s", prevHash, beginRec.EntryHash)
 	}
-	// 用此尾哈希写 apply:若漏了归档,apply 的 tx_prev_hash 会接非 tx 记录,
-	// Verify 会断链。
+	// Write apply using this tail hash: if archiving is missed, apply's tx_prev_hash links a non-tx record
+	// and Verify breaks the chain.
 	applyRec, err := audit.LogAudit(audit.Entry{
 		Identity: "daedalus-tx", Tool: "daedalus_tx_apply",
 		TxID: txID, TxStep: 1, TxPrevHash: prevHash, LogPath: logPath,
@@ -120,13 +120,13 @@ func TestE2E_TxChainCrossesRotation(t *testing.T) {
 	_ = applyRec
 }
 
-// TestE2E_StateCrossGeneration:用大阈值写 5 条,SetMaxSizeBytes(1) 触发一次
-// 轮转,再写 1 条;Read 跨 .1 + 活跃应得 6 条(无 drift 假阳性窗口)。
+// TestE2E_StateCrossGeneration: write 5 entries with a large threshold, SetMaxSizeBytes(1) triggers one
+// rotation, then write 1 more; Read across .1 + active should return 6 entries (no drift false-positive window).
 func TestE2E_StateCrossGeneration(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.jsonl")
 	t.Setenv("DAEDALUS_STATE_PATH", path)
-	state.SetMaxSizeBytes(0) // 默认大阈值
+	state.SetMaxSizeBytes(0) // default large threshold
 	t.Cleanup(func() { state.SetMaxSizeBytes(0) })
 	for i := 0; i < 5; i++ {
 		if err := state.Log(state.StateEntry{
@@ -136,7 +136,7 @@ func TestE2E_StateCrossGeneration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	state.SetMaxSizeBytes(1) // 下一次写触发轮转
+	state.SetMaxSizeBytes(1) // next write triggers rotation
 	if err := state.Log(state.StateEntry{
 		Kind: "k", Name: nameN(5), ObservedAt: time.Now(),
 		Payload: json.RawMessage(`{"x":"y"}`),
@@ -165,7 +165,7 @@ func itoa(i int) string {
 	return s
 }
 
-// 触发 SetMaxSizeBytes 测试前先确保 state 路径归属(避免与其它包测试串扰)。
+// Ensure the state path ownership before triggering SetMaxSizeBytes tests (avoid cross-talk with other package tests).
 func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }

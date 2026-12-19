@@ -1,33 +1,33 @@
 #!/bin/bash
-# daedalus-os 无头部署验证 harness:在 rootless podman + systemd-in-container
-# 运行时里跑 A1–F1 行为探针(单元产物/生命周期/drift/ownership/审计链/smoke)。
+# daedalus-os headless deployment verification harness: runs A1-F1 behavioral probes
+# inside rootless podman + systemd-in-container runtime (unit artifacts / lifecycle / drift / ownership / audit chain / smoke).
 #
-# 用法:
-#   ./headless-test.sh [image-ref]                # 默认远端 Mastwet_Server
-#   REMOTE_HOST=local ./headless-test.sh <image>   # 本地执行(CI 的 P0 门禁用)
-#   ./headless-test.sh --selftest                 # 只跑判定函数自检
-#   默认 image-ref: ghcr.io/daedalusys/daedalus-os:latest
+# Usage:
+#   ./headless-test.sh [image-ref]                # defaults to remote Mastwet_Server
+#   REMOTE_HOST=local ./headless-test.sh <image>   # local run (CI P0 gate)
+#   ./headless-test.sh --selftest                 # run predicate selftest only
+#   default image-ref: ghcr.io/daedalusys/daedalus-os:latest
 #
-# 本环境能诚实验证的范围:
-#   - 镜像拉取 + 以 systemd 作 PID1 的无头容器启动
-#   - A1/A2 单元产物、B1-B3 生命周期、D1/D2 只读 drift/ownership、
-#     E1 审计链、F1 daedalus-smoke
-#   - C1-C3(真实 tx 驱动 / 服务 / 包)仅当镜像是 P4+
-#   - C3 另外还需要 /usr 可写,rootless overlay 可能挡住
+# What this environment can honestly verify:
+#   - image pull + booting a headless container with systemd as PID 1
+#   - A1/A2 unit artifacts, B1-B3 lifecycle, D1/D2 read-only drift/ownership,
+#     E1 audit chain, F1 daedalus-smoke
+#   - C1-C3 (real tx drive / service / package) only when the image is P4+
+#   - C3 additionally needs /usr writable, which the rootless overlay may block
 #
-# 退出码:
-#   0  探针全过(FAIL 计数为 0)
-#   1  有探针 FAIL —— 门禁据此判红,不得静默放过
-#   2  连不上执行目标(远端 ssh 不通 / 本地 podman 不可用)
-#   3  systemd 未到 running/degraded
+# Exit codes:
+#   0  all probes pass (FAIL count is 0)
+#   1  a probe FAILed -- the gate turns red, never silently pass
+#   2  cannot reach the execution target (remote ssh unreachable / local podman unavailable)
+#   3  systemd did not reach running/degraded
 #
-# 结果全部写进 RESULTS 关联数组并在末尾打印。
+# All results go into the RESULTS associative array and are printed at the end.
 
 set -uo pipefail
 
-# REMOTE_HOST 未设置时默认走远端 Mastwet_Server(既有用法不变);
-# 显式置空或取 local 则在本地执行 —— CI 的 P0 门禁跑在托管 runner 上,
-# 没有可 ssh 的目标机,而探针本身只需要 podman。
+# When REMOTE_HOST is unset it defaults to remote Mastwet_Server (existing usage unchanged);
+# explicitly empty or local runs locally -- CI's P0 gate runs on hosted runners
+# with no ssh target, and the probes themselves only need podman.
 REMOTE_HOST="${REMOTE_HOST-Mastwet_Server}"
 IMAGE_REF="${1:-ghcr.io/daedalusys/daedalus-os:latest}"
 CONTAINER_NAME="daedalus-headless-$$"
@@ -41,8 +41,8 @@ declare -A DETAIL  # key -> short detail
 for k in "${ORDER[@]}"; do RESULT[$k]="N/A"; DETAIL[$k]=""; done
 
 rsh() {
-    # local 模式:在 CI 托管 runner 上直接跑,无需(也无处)ssh。
-    # 现有调用点全部只传单个命令字符串,故本地走 bash -c "$*" 即可。
+    # local mode: run directly on the CI hosted runner; no (and nowhere for) ssh.
+    # All existing callers pass a single command string, so local just runs bash -c "$*".
     if [ -z "$REMOTE_HOST" ] || [ "$REMOTE_HOST" = local ]; then
         bash -c "$*"
     else
@@ -57,8 +57,8 @@ nt()   { printf '  NOTE  %s\n' "$*"; }
 
 set_r() { RESULT[$1]="$2"; DETAIL[$1]="${3:-}"; }
 
-# ---- 探针判定函数(纯函数,供正式流程与 --selftest 共用)--------------------
-# A1 探针输出形态:`link-><target> exists=<yes|no>` / `regular-file (not a link)` / `MISSING`
+# ---- probe predicates (pure functions shared by main flow and --selftest) ---
+# A1 probe output shape: `link-><target> exists=<yes|no>` / `regular-file (not a link)` / `MISSING`
 a1_verdict() {
     case "$1" in
         "link->"*"exists=yes") echo PASS ;;
@@ -66,8 +66,8 @@ a1_verdict() {
     esac
 }
 
-# F1 探针:present=yes/no(二进制是否在镜像里) + rc(执行退出码,缺失时为空)。
-# 二进制已随镜像交付 → 不再有"未安装所以跳过"这一态:只有 PASS / FAIL。
+# F1 probe: present=yes/no (whether the binary is in the image) + rc (exec exit code, empty when missing).
+# The binary now ships with the image -> the "not installed so skip" state is gone: only PASS / FAIL.
 f1_verdict() {
     if [ "$1" = "yes" ] && [ "$2" = "0" ]; then echo PASS
     else                                          echo FAIL
@@ -76,7 +76,7 @@ f1_verdict() {
 
 if [ "${1:-}" = "--selftest" ]; then
     fail_n=0
-    st() { # st <期望> <实际> <说明>
+    st() { # st <expected> <actual> <label>
         if [ "$1" = "$2" ]; then printf '  PASS  %s\n' "$3"
         else printf '  FAIL  %s (期望 %s,实际 %s)\n' "$3" "$1" "$2"; fail_n=$((fail_n+1)); fi
     }
@@ -104,10 +104,10 @@ rsh "podman pull '$IMAGE_REF' 2>&1 | tail -6"
 
 # ------------------------------------------------------------------- boot -----
 log "Launch headless container $CONTAINER_NAME (systemd as PID 1)"
-# 不加 --network=host:host 网络会和宿主自己的 sshd 抢 22 端口,且镜像 postprocess
-# 会 enable NetworkManager,在宿主 netns 里起来有动宿主网卡的风险(同项目
-# almalinux-bootc/tests/rescue-path.sh 已踩过并修掉)。本探针全走 podman exec,
-# 不需要宿主网络。
+# Do not add --network=host: host networking would fight the host's own sshd for port 22, and the image postprocess
+# enables NetworkManager, which when started in the host netns risks touching host NICs (the same project's
+# almalinux-bootc/tests/rescue-path.sh already hit and fixed this). This probe uses only podman exec
+# and needs no host network.
 rsh "podman rm -f $CONTAINER_NAME >/dev/null 2>&1 || true
      podman run -d \
        --name $CONTAINER_NAME \
@@ -147,10 +147,10 @@ elif echo "$A1_LINK" | grep -q MISSING; then
 else
     bad "A1 symlink exists but target missing (dangling)"; set_r A1 FAIL "$A1_LINK"
 fi
-# A2 断言控制器单元的形态:[Unit] 段 + ExecStart 指向 daedalus-host + [Install] 里
-# WantedBy=multi-user.target(A1 的 enable symlink 由它派生)。
-# 旧实现还要求 `Wants=daedalus-host.service`,但那个单元在镜像里根本不存在——它是
-# 悬空弱依赖(core#63 第 4 条),PR #65 已把它删掉。要求它 = 要求缺陷存在,故去掉。
+# A2 asserts the controller unit shape: [Unit] section + ExecStart pointing at daedalus-host + [Install]
+# WantedBy=multi-user.target (the A1 enable symlink derives from it).
+# The old implementation also required `Wants=daedalus-host.service`, but that unit never existed in the image -- it was a
+# dangling weak dependency (core#63 item 4) removed by PR #65. Requiring it meant requiring the defect, so it is gone.
 if echo "$A2_PATH" | grep -q '^\[Unit\]' \
    && echo "$A2_PATH" | grep -q 'ExecStart=.*daedalus-host' \
    && echo "$A2_PATH" | grep -q 'WantedBy=multi-user.target'; then
@@ -273,9 +273,9 @@ if [ "$HAS_CTRL" = yes ]; then
         if echo "$C3" | grep -qiE 'Complete!|Installed:'; then
             ok "C3 dnf install works"; set_r C3 PASS "$(echo "$C3"|tail -1)"
         elif echo "$C3" | grep -qiE 'Failed to download metadata|Status code: 404|Cannot download|Cannot prepare internal mirrorlist|repomd\.xml'; then
-            # 仓库元数据取不到是**环境问题**(容器网络,或镜像继承的 kitten 仓库镜像
-            # 本身 404),不是 Daedalus 镜像的缺陷。记 SKIP = 「这一项未验证」,
-            # 既不是 PASS(好)也不是 FAIL(坏)——与 /usr 只读时的既有处理同一口径。
+            # Failure to fetch repo metadata is an **environment problem** (container network, or the image-inherited kitten repo mirror
+            # itself returning 404), not a Daedalus image defect. Record SKIP = "this item was not verified",
+            # neither PASS (good) nor FAIL (bad) -- same convention as when /usr is read-only.
             skp "C3 仓库元数据不可达(容器环境问题),本项未验证"
             set_r C3 SKIP "$(echo "$C3" | tail -1)"
         else
@@ -293,11 +293,11 @@ fi
 
 # ---------------------------------------------------------------- F: smoke ----
 log "F1: daedalus-smoke"
-# 假阳性修复(2026-10-29):原实现裸 exec + `grep -qiE 'ok|pass|smoke'`,而 podman 的
-# "executable file not found" 报错文本里就含二进制名 `daedalus-smoke` —— 于是二进制
-# 缺失也会被判 PASS。改为:先探测存在性,再以退出码为准。
-# 现在 CI 的 Install core binaries 步骤已把 daedalus-smoke 装进镜像,故"未安装所以
-# 跳过"这一态作废:缺失 = 镜像坏(FAIL),不再 SKIP。
+# False-positive fix (2026-10-29): the old implementation ran bare exec + `grep -qiE 'ok|pass|smoke'`, and podman's
+# "executable file not found" error text contains the binary name `daedalus-smoke` -- so a missing binary
+# was judged PASS. Changed to: probe presence first, then trust the exit code.
+# CI's Install core binaries step now installs daedalus-smoke into the image, so the "not installed so
+# skip" state is void: missing = broken image (FAIL), never SKIP.
 if ! rsh "podman exec $CONTAINER_NAME sh -c 'command -v daedalus-smoke >/dev/null 2>&1 || test -x /usr/local/bin/daedalus-smoke'" >/dev/null 2>&1; then
     F1_PRESENT=no
 else
@@ -322,8 +322,8 @@ for k in "${ORDER[@]}"; do
     printf '%-4s %-6s %s\n' "$k" "${RESULT[$k]}" "${DETAIL[$k]:0:100}"
 done
 
-# 退出码契约:此前本脚本恒 exit 0,CI 里成了「跑过就算过」的假绿。
-# 只有 FAIL 计入(多点探测下 SKIP/NOTE/N/A 是正常态,不代表坏)。
+# Exit-code contract: this script previously always exited 0, a false green in CI where "ran" meant "passed".
+# Only FAIL counts (under multi-point probing SKIP/NOTE/N/A are normal and not bad).
 fail_n=0
 for k in "${ORDER[@]}"; do
     [ "${RESULT[$k]}" = FAIL ] && fail_n=$((fail_n + 1))
