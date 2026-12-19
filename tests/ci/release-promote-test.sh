@@ -11,7 +11,8 @@
 #     `!cancelled()` 会让"验证判红"的产物照样被发布,而发布步骤本身显示绿 —— 假绿。
 #   动态 —— 把 run 块抽出来用假 gh 驱动,钉住:产物缺失 / 超 2GiB / create 带 --target /
 #     Release 已存在时的身份核对(绝不覆盖指向别的 commit 的 Release) / 并发的另一条腿
-#     抢先建好 Release / 上传的文件名必须恰好是资产名 / 临时落位被清理 / 版本漂开即拦。
+#     抢先建好 Release / 上传的文件名必须恰好是资产名 / 临时落位被清理 / 版本漂开即拦 /
+#     gh 瞬断(EOF)后有界重试仍能走完,重试次数用尽仍判红(不改判据)。
 #
 # 用法: bash tests/ci/release-promote-test.sh
 set -uo pipefail
@@ -92,18 +93,46 @@ mkdir -p "$FAKEBIN"
 cat >"$FAKEBIN/gh" <<'FAKEGH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_LOG"
+
+# --- 瞬断注入 ---------------------------------------------------------------
+# <子命令>_TRANSIENT_FAILS=N:该子命令的前 N 次调用以 rc=1 失败(诊断打到 stderr,
+# 模拟传输层 EOF),第 N+1 次起按正常语义走。
+# 与「Release 存不存在」正交:真实世界里两者都让 gh 返回非零,但前者重试会好、
+# 后者重试也不会好 —— 不分开建模就测不出「重试只救瞬断,不救不存在」。
+tf="${GH_TRANSIENT_FAILS:-0}"
+case "$1 $2" in
+  "release upload")   tf="${GH_UPLOAD_TRANSIENT_FAILS:-$tf}" ;;
+  "release view")     tf="${GH_VIEW_TRANSIENT_FAILS:-$tf}" ;;
+  "release create")   tf="${GH_CREATE_TRANSIENT_FAILS:-$tf}" ;;
+  "release download") tf="${GH_DOWNLOAD_TRANSIENT_FAILS:-$tf}" ;;
+  "api "*)            tf="${GH_API_TRANSIENT_FAILS:-$tf}" ;;
+esac
+if [ "$tf" != "0" ]; then
+  key="$GH_LOG.tf.$(printf '%s %s' "$1" "$2" | tr ' /' '__' | tr -cd '[:alnum:]._-')"
+  n="$(cat "$key" 2>/dev/null || echo 0)"
+  if [ "$n" -lt "$tf" ]; then
+    printf '%s' "$((n + 1))" >"$key"
+    printf 'gh %s: Get "https://api.github.com/...": EOF (模拟瞬断)\n' "$1 $2" >&2
+    exit 1
+  fi
+fi
+
+# --- 正常语义 ---------------------------------------------------------------
 case "$1" in
   api) printf '%s\n' "${GH_API_SHA:-}"; exit "${GH_API_RC:-0}" ;;
   release)
     case "$2" in
       view)
-        # 第一次调用决定"Release 存在与否";之后的调用模拟"另一条腿抢先建好了"
-        n="$(cat "$GH_VIEW_N" 2>/dev/null || echo 0)"
-        n=$((n + 1))
-        printf '%s' "$n" >"$GH_VIEW_N"
-        [ "$n" -ge 2 ] && exit "${GH_VIEW_RC2:-${GH_VIEW_RC:-1}}"
+        # Release 存不存在由**状态**决定,不由「view 被调了几次」决定:发布腿给
+        # view 套了有界重试,按次数驱动会让重试把「不存在」误判成「存在」,
+        # 把要测的分支整个测错。存在 = 本腿已经尝试过 release create
+        # (并发的另一条腿在同一瞬间建好了它 —— create 撞车那个用例的竞态)。
+        if [ -f "$GH_LOG.created" ]; then exit "${GH_VIEW_RC2:-${GH_VIEW_RC:-1}}"; fi
         exit "${GH_VIEW_RC:-1}" ;;
-      create) exit "${GH_CREATE_RC:-0}" ;;
+      create)
+        # 无论成败都记一笔:撞车(另一条腿已建好)之后 view 必须看得到它。
+        : >"$GH_LOG.created"
+        exit "${GH_CREATE_RC:-0}" ;;
       upload)
         # 把被上传的文件各留一份副本:校验和的核心断言是「SHA256SUMS 能校验
         # 住被上传的那份字节」,所以必须真的看到文件内容,而不是数 argv。
@@ -137,7 +166,8 @@ SHORT="${SHA:0:12}"
 run_leg() {
     local leg="$1" tag="${2:-}" script
     if [ "$leg" = qcow2 ]; then script="$QC_SH"; else script="$ISO_SH"; fi
-    rm -rf "$TMP/ws" "$TMP/iso-verify" "$TMP/runner-temp" "$TMP/gh.viewn" "$TMP/uploads"
+    rm -rf "$TMP/ws" "$TMP/iso-verify" "$TMP/runner-temp" "$TMP/uploads" \
+           "$TMP/gh.log.created" "$TMP"/gh.log.tf.*
     mkdir -p "$TMP/ws/output/qcow2" "$TMP/iso-verify/output" "$TMP/runner-temp" "$TMP/uploads"
     : >"$TMP/gh.log"
     # ISO 发布腿先读判定文件(iso-verify.sh 写的):只有 INSTALLED_LOGIN 才晋级。
@@ -150,7 +180,7 @@ run_leg() {
       *) if [ "$leg" = qcow2 ]; then truncate -s "$SIZE" "$TMP/ws/output/qcow2/disk.qcow2"
          else truncate -s "$SIZE" "$TMP/iso-verify/output/bootc-almalinux-10-generic-iso-x86_64.iso"; fi ;;
     esac
-    ( cd "$ROOT" && PATH="$FAKEBIN:$PATH" GH_LOG="$TMP/gh.log" GH_VIEW_N="$TMP/gh.viewn" \
+    ( cd "$ROOT" && PATH="$FAKEBIN:$PATH" GH_LOG="$TMP/gh.log" \
       GITHUB_WORKSPACE="$TMP/ws" GITHUB_REPOSITORY="Daedalusys/daedalus-core" \
       GITHUB_SHA="${OVERRIDE_SHA:-$SHA}" RELEASE_TAG="$tag" VERIFY_WORK="$TMP/iso-verify" \
       RUNNER_TEMP="$TMP/runner-temp" GH_UPLOAD_DIR="$TMP/uploads" \
@@ -169,7 +199,11 @@ st 1 "$(GH_VIEW_RC=1 rc_of run_leg iso)" "ISO 缺失 → 退出码 1(不静默�
 st 0 "$(SIZE=1300000000 GH_VIEW_RC=1 rc_of run_leg qcow2)" "qcow2 正常路径 → 退出码 0"
 st 1 "$(grep -c "^release create $SHORT --target $SHA " "$TMP/gh.log")" "Release 不存在 → create 且 --target 钉本 run commit"
 st "qcow2-$SHORT.qcow2" "$(upload_name)" "上传的文件名 = 目标资产名(不是 disk.qcow2)"
-st 1 "$(grep -c -- '--clobber --repo Daedalusys/daedalus-core' "$TMP/gh.log")" "upload 带 --clobber(同一 ref 重跑幂等)"
+st 1 "$(grep -c '^release upload .*--clobber --repo Daedalusys/daedalus-core' "$TMP/gh.log")" "upload 带 --clobber(同一 ref 重跑幂等)"
+# download 也必须带 --clobber:重试时上一次可能写了一半,不给它 gh 会报
+# already exists 直接失败(重试白做),半截内容也不会被截断重下。
+st 1 "$([ "$(grep -c '^release download .*--clobber' "$TMP/gh.log")" -ge 1 ] && echo 1 || echo 0)" \
+    "download 带 --clobber(重试时能覆盖半截文件)"
 st 0 "$(find "$TMP/runner-temp" -type f | wc -l | tr -d ' ')" "上传后清理临时落位"
 st 1 "$(find "$TMP/ws/output/qcow2" -name '*.qcow2' | wc -l | tr -d ' ')" "产物目录未被污染(仍是 1 个原件)"
 # 校验和必须随资产同源产出:内容真能校验住被上传的那份字节,而不是一张空表
@@ -223,6 +257,45 @@ st 0 "$(gh_calls)" "qcow2 超 2GiB → gh 零调用"
 # --- I 版本漂开(GITHUB_SHA ≠ 检出 commit)→ 守卫拦 ---
 st 1 "$(SIZE=1300000000 GH_VIEW_RC=1 OVERRIDE_SHA=0000000000000000000000000000000000000000 \
     rc_of run_leg qcow2)" "短 sha 与检出 commit 不一致 → 退出码 1"
+
+# --- J gh 瞬断:元数据类调用(view)第一次撞上 EOF → 有界重试后照常走完 ---
+# 关键断言是「不再 create」:重试成功的那一次 view 看清了 Release 已存在,
+# 于是走「只补同名资产」分支。若没有重试,第一次 view 撞上 EOF 就会被当成
+# 「不存在」→ 误走 create 分支(create 白跑一趟,还可能撞车)。
+st 0 "$(SIZE=1300000000 GH_VIEW_RC=0 GH_API_SHA="$SHA" GH_VIEW_TRANSIENT_FAILS=1 rc_of run_leg qcow2)" \
+    "view 第一次瞬断(EOF) → 重试后退出码 0"
+st 2 "$(grep -c '^release view ' "$TMP/gh.log")" "view 瞬断 → gh release view 被调用 2 次(至少一次重试)"
+st 0 "$(grep -c '^release create ' "$TMP/gh.log")" "view 重试成功后看清「Release 已存在」→ 不再 create"
+st 1 "$( ( cd "$TMP/uploads" && sha256sum -c --strict SHA256SUMS >/dev/null 2>&1 ) && echo 1 || echo 0 )" \
+    "view 瞬断后 SHA256SUMS 仍校验得住被上传的资产字节"
+
+# --- K 2026-12-18 实故:ISO 晋级步的 upload 撞上 `...: EOF` → 重传一次成功 ---
+# 事故形状是 gh release upload 自己的前置 GET 报 EOF(不是参数/权限问题),
+# 所以这里按「upload 子命令第一次 rc=1」建模,而不是按「Release 不存在」。
+st 0 "$(SIZE=1300000000 GH_VIEW_RC=1 GH_UPLOAD_TRANSIENT_FAILS=1 rc_of run_leg qcow2)" \
+    "upload 第一次瞬断(EOF) → 重试后退出码 0"
+st 2 "$(grep -c '^release upload ' "$TMP/gh.log")" "upload 瞬断 → gh release upload 被调用 2 次"
+st "qcow2-$SHORT.qcow2" \
+    "$(grep '^release upload ' "$TMP/gh.log" | tail -1 | awk '{print $4}' | xargs -r basename)" \
+    "重传后上传的资产名仍是目标资产名"
+st 1 "$( ( cd "$TMP/uploads" && sha256sum -c --strict SHA256SUMS >/dev/null 2>&1 ) && echo 1 || echo 0 )" \
+    "重传后 SHA256SUMS 仍校验得住资产字节"
+st 2 "$(grep -c '^release upload .*--clobber --repo Daedalusys/daedalus-core' "$TMP/gh.log")" "重传的两次 upload 都带 --clobber(重试幂等)"
+
+# --- K2 ISO 腿同型:2026-12-18 那次 EOF 就发生在这一条腿上 ---
+st 0 "$(SIZE=1200000000 GH_VIEW_RC=1 GH_UPLOAD_TRANSIENT_FAILS=1 rc_of run_leg iso v0.4.0)" \
+    "ISO upload 第一次瞬断(EOF,2026-12-18 实故同型) → 重试后退出码 0"
+st 2 "$(grep -c '^release upload ' "$TMP/gh.log")" "ISO upload 瞬断 → gh release upload 被调用 2 次"
+st "iso-verify-v0.4.0.iso" \
+    "$(grep '^release upload ' "$TMP/gh.log" | tail -1 | awk '{print $4}' | xargs -r basename)" \
+    "ISO 重传后上传的资产名仍是目标资产名"
+
+# --- L 重试是有界的:连续失败用尽次数仍判红(重试不掩盖真失败) ---
+st 1 "$(SIZE=1300000000 GH_VIEW_RC=1 GH_UPLOAD_TRANSIENT_FAILS=2 rc_of run_leg qcow2)" \
+    "upload 连续 2 次失败(用尽重试) → 退出码 1(不改判据)"
+st 2 "$(grep -c '^release upload ' "$TMP/gh.log")" "upload 重试次数有界(最多 2 次)"
+st 0 "$(find "$TMP/uploads" -type f | wc -l | tr -d ' ')" \
+    "两次都失败 → 没有任何资产落盘(不产出半截发布)"
 
 if [ "$FAIL_N" -eq 0 ]; then
     printf 'RESULT: PROMOTE-TEST PASS\n'
