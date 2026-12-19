@@ -1,10 +1,11 @@
 //go:build demo
 
-// paths_demo.go: 仅在 `-tags demo` 时编译,接管 paths.go 的同名路径变量。
-// 从 $DAEDALUS_DEV_PATHS 指向的绝对路径文件,或从当前工作目录逐级向上
-// 查找的 daedalus-dev.toml 读取 dev 路径配置(Prefix 必填,Deno 可选,
-// 留空时回退到 PATH 上的 deno)。init() 读取失败立即 exit 2 拒绝启动:
-// demo 构建绝不静默退化为 prod 行为(refuse-or-die)。
+// paths_demo.go: compiled only with `-tags demo`, taking over the same path
+// variables as paths.go. It reads dev path config from the absolute-path file
+// pointed to by $DAEDALUS_DEV_PATHS, or from daedalus-dev.toml found by walking up
+// from the current working directory (Prefix required, Deno optional and falling
+// back to deno on PATH). If init() fails to read it, exit 2 refuses to start:
+// a demo build never silently degrades to prod behavior (refuse-or-die).
 package main
 
 import (
@@ -18,22 +19,23 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// devPathsConfig 对应 daedalus-dev.toml 的 schema:
-// Prefix 是 dev 安装根(如 /home/user/.local);Deno 可选,缺省在 PATH 找 deno。
+// devPathsConfig matches the daedalus-dev.toml schema:
+// Prefix is the dev install root (e.g. /home/user/.local); Deno is optional and defaults to deno on PATH.
 type devPathsConfig struct {
 	Prefix string
 	Deno   string `toml:"deno,omitempty"`
 }
 
-// devPathsFileName 是向上搜索的 dev 配置文件名。
+// devPathsFileName is the dev config file name searched upwards.
 const devPathsFileName = "daedalus-dev.toml"
 
-// devPathsEnv 是显式指定 dev 配置文件绝对路径的环境变量(优先级最高)。
+// devPathsEnv is the environment variable pointing at an explicit absolute dev config file (highest priority).
 const devPathsEnv = "DAEDALUS_DEV_PATHS"
 
-// denoBinary/devPrefix 先以 prod 镜像位作为缺省值(main_test.go 的
-// prod 断言在 -tags demo 下也编译运行),init() 随后用 dev 配置覆盖;
-// devMode 恒为 true,buildStartTokens 的镜像路径重写分支不会被折叠掉。
+// denoBinary/devPrefix default to prod image paths (main_test.go's prod
+// assertions compile and run under -tags demo too); init() then overrides them
+// from the dev config. devMode is always true, so the image-path rewrite branch
+// in buildStartTokens is not folded away.
 var (
 	denoBinary = "/usr/local/bin/deno"
 	devPrefix  = ""
@@ -41,8 +43,9 @@ var (
 
 const devMode = true
 
-// loadDevPaths 解析 dev 路径配置:优先 $DAEDALUS_DEV_PATHS(须为绝对路径);
-// 否则从 cwd 逐级向上查找 daedalus-dev.toml 直到根目录;都没有则报错。
+// loadDevPaths resolves dev path config: prefer $DAEDALUS_DEV_PATHS (must be
+// absolute); otherwise search upwards from cwd for daedalus-dev.toml to the root;
+// error if neither exists.
 func loadDevPaths() (devPathsConfig, error) {
 	if env := os.Getenv(devPathsEnv); env != "" {
 		if !filepath.IsAbs(env) {
@@ -71,8 +74,8 @@ func loadDevPaths() (devPathsConfig, error) {
 	}
 }
 
-// readDevPathsConfig 用 BurntSushi/toml 解析 path 处的 dev 配置;
-// 文件不存在、损坏或 Prefix 为空都返回 error(fail-closed)。
+// readDevPathsConfig decodes dev config at path with BurntSushi/toml;
+// missing file, corrupt TOML, or empty Prefix all return an error (fail-closed).
 func readDevPathsConfig(path string) (devPathsConfig, error) {
 	var cfg devPathsConfig
 	if _, err := toml.DecodeFile(path, &cfg); err != nil {
@@ -84,9 +87,9 @@ func readDevPathsConfig(path string) (devPathsConfig, error) {
 	return cfg, nil
 }
 
-// init 在 demo 构建启动时强制加载 dev 路径配置;失败 exit 2
-// (与 main.go 的 exitUsage 同值),错误消息含 "demo build" 便于排查。
-// go test 运行时跳过强校验,允许测试用例自行注入路径变量。
+// init forces loading dev path config at startup of a demo build; failure exits 2
+// (same value as exitUsage in main.go), and the error message includes "demo build"
+// for diagnosis. Under go test it skips hard validation so tests can inject path variables.
 func init() {
 	if testing.Testing() {
 		return

@@ -1,12 +1,15 @@
-// Command daedalus-smoke 是 Daedalus Go 工作区的构建冒烟验证程序。
+// Command daedalus-smoke is the build smoke verifier for the Daedalus Go workspace.
 //
-// 它的唯一目的,是在当前工具链下"真实编译并执行"本工作区的两个关键依赖:
-//  1. github.com/modelcontextprotocol/go-sdk v1.7.0 —— 构造 MCP 服务器、注册
-//     demo 工具,并通过内存内传输完成一次真实的 initialize + tools/call 往返;
-//  2. github.com/BurntSushi/toml —— 解析一段内嵌 TOML 配置,证明 policy.toml
-//     所需的配置解析能力可用。
+// Its sole purpose is to really compile and execute the workspace's two key
+// dependencies under the current toolchain:
+//  1. github.com/modelcontextprotocol/go-sdk v1.7.0 -- construct an MCP server,
+//     register a demo tool, and complete a real initialize + tools/call round
+//     trip over an in-memory transport;
+//  2. github.com/BurntSushi/toml -- decode an embedded TOML config to prove the
+//     config-parsing capability required by policy.toml is available.
 //
-// 本程序不包含任何产品逻辑;服务器/审计等真实实现不在本程序范围内。
+// This program contains no product logic; real servers/audit and the like are
+// out of scope here.
 package main
 
 import (
@@ -22,18 +25,18 @@ import (
 	sdkversion "github.com/Daedalusys/daedalus-sdk/version"
 )
 
-// smokeConfig 是冒烟测试的 TOML 配置模式:证明 BurntSushi/toml 可以解析
-// policy.toml 等所需形式的键值配置。
+// smokeConfig is the TOML schema for the smoke test: proves BurntSushi/toml can
+// parse the key-value configuration shapes needed by policy.toml.
 type smokeConfig struct {
 	Name     string `toml:"name"`
 	ReadOnly bool   `toml:"read_only"`
 }
 
-// embeddedTOML 是内嵌的示例配置:一行 Go 字符串承载的合法 TOML
-// (TOML 规范要求每个键值对独占一行,故用转义换行符编码两条配置)。
+// embeddedTOML is the embedded sample config: legal TOML carried in one Go string
+// (TOML requires one key-value pair per line, so escaped newlines encode two entries).
 const embeddedTOML = "name = \"daedalus-smoke\"\nread_only = true\n"
 
-// pingIn / pingOut 分别是 demo 工具的输入与输出 JSON Schema 载体类型。
+// pingIn / pingOut are the input and output JSON Schema carrier types for the demo tool.
 type (
 	pingIn struct {
 		Message string `json:"message"`
@@ -50,24 +53,26 @@ func main() {
 	}
 }
 
-// run 按"解析配置 → 注册工具 → 内存内往返调用 → 校验回包"的顺序执行冒烟流程,
-// 任何一步失败都以 error 返回并由 main 转为非零退出码。
+// run executes the smoke flow in order: parse config -> register tool -> in-memory
+// round trip -> verify reply; any step failure is returned as an error and main
+// turns it into a non-zero exit code.
 func run() error {
-	// —— 第 1 步:BurntSushi/toml 解析 ——
+	// Step 1: BurntSushi/toml parsing.
 	var cfg smokeConfig
 	if _, err := toml.Decode(embeddedTOML, &cfg); err != nil {
 		return fmt.Errorf("解析内嵌 TOML 失败: %w", err)
 	}
 	fmt.Printf("toml : name=%s read_only=%v\n", cfg.Name, cfg.ReadOnly)
 
-	// —— 第 2 步:go-sdk 构造 MCP 服务器并注册 demo 工具 ——
+	// Step 2: construct the MCP server with go-sdk and register the demo tool.
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "daedalus-smoke",
 		Version: sdkversion.Version,
 	}, nil)
 
-	// v1.7.0 的 ToolAnnotations.DestructiveHint 是 *bool 且 SDK 未导出
-	// 取地址助手,这里用一个显式局部变量取地址(只读工具必然非破坏性)。
+	// In v1.7.0 ToolAnnotations.DestructiveHint is *bool and the SDK exports no
+	// address helper, so take the address of an explicit local variable (a read-only
+	// tool is necessarily non-destructive).
 	nonDestructive := false
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "smoke_ping",
@@ -85,11 +90,11 @@ func run() error {
 		}, pingOut{Echo: echo}, nil
 	})
 
-	// —— 第 3 步:内存内客户端真实往返(initialize + tools/call)——
+	// Step 3: real in-memory client round trip (initialize + tools/call).
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// 一次调用产生互联的客户端/服务器两端传输(基于 net.Pipe,零网络依赖)。
+	// One call creates paired client/server transports backed by net.Pipe, with zero network dependency.
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 
 	serverDone := make(chan error, 1)
@@ -126,7 +131,7 @@ func run() error {
 	}
 	fmt.Printf("mcp  : tool=smoke_ping echo=%q (server %s v%s)\n", text.Text, version.ModulePath, sdkversion.Version)
 
-	// —— 第 4 步:确定性收尾(关闭会话 → 服务器随连接断开而退出)——
+	// Step 4: deterministic shutdown (close the session -> server exits as the connection closes).
 	if err := session.Close(); err != nil {
 		return fmt.Errorf("关闭 MCP 客户端会话失败: %w", err)
 	}

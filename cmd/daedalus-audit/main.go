@@ -1,14 +1,15 @@
-// Command daedalus-audit 是哈希链审计日志的 Go CLI, 与 audit-log.py 的
-// 命令行契约(旗标名/默认值/stdout 形态/退出码语义)保持一致, 并额外提供
-// `verify` 子命令做全链重算校验、`rotate` 子命令做归档轮转与保留清理。
+// Command daedalus-audit is the Go CLI for the hash-chained audit log. It
+// preserves the command-line contract of audit-log.py (flag names, defaults,
+// stdout shape, exit-code semantics) and adds `verify` for full-chain
+// recomputation plus `rotate` for archive rotation and retention cleanup.
 //
-// 用法:
+// Usage:
 //
-//	daedalus-audit --tool <名称> [--identity cli] [--args JSON或原始文本]
+//	daedalus-audit --tool <name> [--identity cli] [--args JSON or raw text]
 //	               [--outcome success|denied|error] [--policy-version 1.0]
-//	               [--log-path 路径]
-//	daedalus-audit verify [--log-path 路径] [--archive-dir 路径]
-//	daedalus-audit rotate [--log-path 路径] [--archive-dir 路径] [--force]
+//	               [--log-path path]
+//	daedalus-audit verify [--log-path path] [--archive-dir path]
+//	daedalus-audit rotate [--log-path path] [--archive-dir path] [--force]
 package main
 
 import (
@@ -25,21 +26,21 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/version"
 )
 
-// 退出码与 Python 侧对齐: argparse 用法错误 = 2, 运行期失败 = 1, 成功 = 0。
+// Exit codes match the Python side: argparse usage error = 2, runtime failure = 1, success = 0.
 const (
 	exitOK      = 0
 	exitRuntime = 1
 	exitUsage   = 2
 )
 
-// outcomeChoices 对应 argparse 的 choices=["success", "denied", "error"]。
+// outcomeChoices mirrors argparse's choices=["success", "denied", "error"].
 var outcomeChoices = []string{"success", "denied", "error"}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-// run 是测试可驱动的 dispatch:优先识别子命令 `verify` / `rotate`,缺省走写入。
+// run is the test-drivable dispatch: recognize `verify` / `rotate` first and fall back to logging.
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch args[0] {
@@ -52,7 +53,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return runLog(args, stdout, stderr)
 }
 
-// runLog 复刻 audit-log.py main() 的写入口径。
+// runLog reproduces the write path of audit-log.py main().
 func runLog(argv []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("daedalus-audit", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -114,8 +115,9 @@ func runLog(argv []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// runVerify 校验"活跃 + archive 目录 + prune 账本"的整链。archive 目录缺省
-// 取 <dir(log_path)>/archive;若该目录不存在或为空,退化为单文件 Verify(兼容旧日志)。
+// runVerify verifies the whole chain across the active log, archive dir and
+// prune ledger. The archive dir defaults to <dir(log_path)>/archive; if it is
+// absent or empty, fall back to single-file Verify for legacy logs.
 func runVerify(argv []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("daedalus-audit verify", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -131,7 +133,7 @@ func runVerify(argv []string, stdout, stderr io.Writer) int {
 	if ad == "" {
 		ad = filepath.Join(filepath.Dir(*logPath), "archive")
 	}
-	// 判定是否走 VerifyChain:目录存在且至少有 prune 账本或一个段。
+	// Use VerifyChain only when the archive dir exists and holds at least a prune ledger or one segment.
 	useChain := false
 	if fi, err := os.Stat(ad); err == nil && fi.IsDir() {
 		entries, _ := os.ReadDir(ad)
@@ -160,7 +162,7 @@ func runVerify(argv []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// runRotate 从 policy 读阈值,执行 Rotate(归档)+ Prune(保留清理)。
+// runRotate reads thresholds from policy and runs Rotate (archive) plus Prune (retention cleanup).
 func runRotate(argv []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("daedalus-audit rotate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -173,7 +175,7 @@ func runRotate(argv []string, stdout, stderr io.Writer) int {
 		}
 		return exitUsage
 	}
-	// 阈值必来自 policy(fail-closed):缺失拒启。
+	// Thresholds must come from policy (fail-closed): a missing policy refuses to start.
 	pol, err := policy.Load("")
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -213,7 +215,7 @@ func containsChoice(choices []string, v string) bool {
 	return false
 }
 
-// quoteChoices 输出 argparse 风格 "'success', 'denied', 'error'"。
+// quoteChoices formats argparse-style "'success', 'denied', 'error'".
 func quoteChoices(choices []string) string {
 	out := ""
 	for i, c := range choices {

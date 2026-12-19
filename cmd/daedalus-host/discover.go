@@ -1,9 +1,10 @@
-// discover.go: 插件目录扫描与 list/inspect 子命令。
+// discover.go: plugin directory scanning and the list/inspect subcommands.
 //
-// 目录契约(构建期内建):<pluginDir>/<id>/daedalus.plugin.json,
-// 一层扫描,id = 目录名。扫描是幂等的,单个损坏插件绝不拖垮整体:
-// 任何缺 manifest / 解析失败 / id 与目录名不一致 / sha256 校验失败的目录
-// 都被标记 degraded 并附带原因,其余条目照常输出。
+// Directory contract (built at image build): <pluginDir>/<id>/daedalus.plugin.json,
+// one-level scan, id = directory name. Scanning is idempotent and one corrupt plugin
+// never takes down the whole: any directory with a missing manifest / parse failure /
+// id-directory mismatch / sha256 failure is marked degraded with a reason, while
+// remaining entries are still output.
 package main
 
 import (
@@ -20,23 +21,24 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/plugin"
 )
 
-// 插件状态枚举(list 的 STATUS 列)。
+// Plugin status enum (the STATUS column of list).
 const (
 	statusOK       = "ok"
 	statusDegraded = "degraded"
 )
 
-// pluginState 是单个已安装插件目录的发现结果。
+// pluginState is the discovery result for one installed plugin directory.
 type pluginState struct {
-	id       string           // 目录名(= 期望的插件 id)
-	dir      string           // 插件目录绝对路径
-	manifest *plugin.Manifest // nil 表示 manifest 缺失或不可解析
+	id       string           // directory name (= expected plugin id)
+	dir      string           // absolute plugin directory path
+	manifest *plugin.Manifest // nil means manifest missing or unparseable
 	status   string           // statusOK / statusDegraded
-	reason   string           // degraded 的具体原因(ok 时为空)
+	reason   string           // specific degraded reason (empty when ok)
 }
 
-// scanPlugins 扫描 root 下的一层子目录并逐一评估。仅当 root 本身不可读
-// (不存在/不是目录)时返回错误;单插件损坏不报错,只标 degraded。
+// scanPlugins scans one level of subdirectories under root and evaluates each.
+// It returns an error only when root itself is unreadable (missing/not a dir);
+// a single corrupt plugin is not an error, just marked degraded.
 func scanPlugins(root string) ([]pluginState, error) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -45,7 +47,7 @@ func scanPlugins(root string) ([]pluginState, error) {
 	var out []pluginState
 	for _, e := range entries {
 		if !e.IsDir() {
-			continue // 游离文件不是插件,忽略。
+			continue // stray file is not a plugin; ignore.
 		}
 		out = append(out, loadPlugin(root, e.Name()))
 	}
@@ -53,8 +55,9 @@ func scanPlugins(root string) ([]pluginState, error) {
 	return out, nil
 }
 
-// loadPlugin 评估单个插件目录:目录名文法 → manifest 存在/可解析/字段合法
-// → manifest id 与目录名一致 → sha256 完整性(复用 plugin.VerifyDir,不放宽)。
+// loadPlugin evaluates one plugin directory: dir name grammar -> manifest
+// present/parseable/fields valid -> manifest id matches dir name -> sha256 integrity
+// (reuses plugin.VerifyDir without relaxation).
 func loadPlugin(root, dirName string) pluginState {
 	st := pluginState{id: dirName, dir: filepath.Join(root, dirName), status: statusDegraded}
 	if !plugin.ValidID(dirName) {
@@ -74,7 +77,7 @@ func loadPlugin(root, dirName string) pluginState {
 		st.reason = fmt.Sprintf("manifest id %q 与目录名 %q 不一致", m.ID, dirName)
 		return st
 	}
-	st.manifest = m // 字段展示不依赖摘要校验:即便降级也先给出 manifest 列。
+	st.manifest = m // field display does not depend on digest verification: show manifest columns even when degraded.
 	if _, err := plugin.VerifyDir(st.dir); err != nil {
 		st.reason = err.Error()
 		return st
@@ -84,9 +87,9 @@ func loadPlugin(root, dirName string) pluginState {
 	return st
 }
 
-// cmdList 打印全部插件的 id/name/version/type/runtime + 状态列。
-// 表头 + 每插件一行;degraded 的完整原因在表格之后单独列出
-// (tabwriter 的列对齐会被行内长文本破坏,故不混排)。
+// cmdList prints id/name/version/type/runtime + status column for all plugins.
+// Header + one row per plugin; full degraded reasons are listed separately after
+// the table (long inline text breaks tabwriter alignment, so they are not mixed in).
 func cmdList(stdout, stderr io.Writer, root string) int {
 	states, err := scanPlugins(root)
 	if err != nil {
@@ -95,7 +98,7 @@ func cmdList(stdout, stderr io.Writer, root string) int {
 	}
 	var reasons []string
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	// 表头 7 列经 i18n.T(en_US 英文 / zh_CN 中文),I18N 列为新增。
+	// 7 header columns come from i18n.T (en_US English / zh_CN Chinese).
 	fmt.Fprintln(tw, strings.Join([]string{
 		i18n.T("host.table.id"), i18n.T("host.table.name"), i18n.T("host.table.version"),
 		i18n.T("host.table.type"), i18n.T("host.table.runtime"), i18n.T("host.table.i18n"),
@@ -122,8 +125,9 @@ func cmdList(stdout, stderr io.Writer, root string) int {
 	return exitOK
 }
 
-// i18nColumn 计算 list 表格的 I18N 列:manifest 缺失或未声明 i18n 字段
-// 返回 "-",否则返回支持 locale 的逗号列表(如 "en_US, zh_CN")。
+// i18nColumn computes the I18N column of the list table: missing manifest or no
+// declared i18n field returns "-", otherwise a comma-separated list of supported
+// locales (e.g. "en_US, zh_CN").
 func i18nColumn(st pluginState) string {
 	if st.manifest == nil || len(st.manifest.I18N) == 0 {
 		return "-"
@@ -131,16 +135,17 @@ func i18nColumn(st pluginState) string {
 	return strings.Join(st.manifest.I18N, ", ")
 }
 
-// cmdInspect 打印单个插件的 manifest 详情(checksums 摘要、tools、permissions)
-// 与完整性结论。manifest 不可读或完整性失败都以退出码 1 结束——
-// inspect 的 0 退出必须意味着"该插件当前可通过校验",不给误导性成功。
+// cmdInspect prints one plugin's manifest details (checksums digest, tools,
+// permissions) and integrity conclusion. Unreadable manifest or integrity failure
+// exits 1 -- inspect exit 0 must mean "this plugin currently passes verification",
+// with no misleading success.
 func cmdInspect(stdout, stderr io.Writer, st pluginState) int {
 	if st.manifest == nil {
 		fmt.Fprintf(stderr, "daedalus-host: inspect: %s: %s\n", st.id, inspectNoManifestReason(st))
 		return exitRuntime
 	}
 	m := st.manifest
-	// 段头标签经 i18n.T;标签本身含冒号与对齐空格,en_US 维持原固定宽度。
+	// Section header labels go through i18n.T; labels include a colon and alignment spaces, and en_US keeps the original fixed widths.
 	fmt.Fprintf(stdout, "%s          %s\n", i18n.T("host.inspect.id"), m.ID)
 	fmt.Fprintf(stdout, "%s        %s\n", i18n.T("host.inspect.name"), m.Name)
 	fmt.Fprintf(stdout, "%s     %s\n", i18n.T("host.inspect.version"), m.Version)
@@ -155,7 +160,7 @@ func cmdInspect(stdout, stderr io.Writer, st pluginState) int {
 	for _, name := range sortedKeys(m.Checksums) {
 		fmt.Fprintf(stdout, "  %s  %s\n", name, m.Checksums[name])
 	}
-	// i18n 段:manifest 声明了多语言支持时列出受支持 locale,空则整段省略。
+	// i18n section: when the manifest declares multilingual support, list supported locales; omit the whole section when empty.
 	if len(m.I18N) > 0 {
 		fmt.Fprintf(stdout, "i18n:\n")
 		fmt.Fprintf(stdout, "  %s  %s\n", i18n.T("host.inspect.i18n_supported"), strings.Join(m.I18N, ", "))
@@ -168,7 +173,7 @@ func cmdInspect(stdout, stderr io.Writer, st pluginState) int {
 	return exitOK
 }
 
-// inspectNoManifestReason 给出"为什么拿不到 manifest"的可读原因。
+// inspectNoManifestReason gives a readable reason why the manifest could not be obtained.
 func inspectNoManifestReason(st pluginState) string {
 	if st.reason != "" {
 		return st.reason
@@ -176,7 +181,7 @@ func inspectNoManifestReason(st pluginState) string {
 	return i18n.T("host.error.manifest_unavailable")
 }
 
-// renderPermissions 把声明式权限渲染为可读块(nil = 未声明)。
+// renderPermissions renders declarative permissions as a readable block (nil = undeclared).
 func renderPermissions(p *plugin.Permissions) string {
 	if p == nil {
 		return "permissions: (未声明)\n"
@@ -196,7 +201,7 @@ func joinOrNone(list []string) string {
 	return strings.Join(list, " ")
 }
 
-// sortedKeys 返回 map 键的升序切片(与 Python sort_keys 的展示习惯一致)。
+// sortedKeys returns an ascending slice of map keys (consistent with Python sort_keys display habit).
 func sortedKeys[V any](m map[string]V) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
@@ -206,10 +211,10 @@ func sortedKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-// marshalArgs 把审计 args 载荷序列化为 JSON 文本(键序由 Go map 排序保证确定)。
+// marshalArgs serializes the audit args payload to JSON text (key order deterministic thanks to Go map sorting).
 func marshalArgs(fields map[string]string) json.RawMessage {
 	data, err := json.Marshal(fields)
-	if err != nil { // map[string]string 不可能失败,兜底为空对象。
+	if err != nil { // map[string]string cannot fail; fall back to an empty object.
 		return json.RawMessage("{}")
 	}
 	return data

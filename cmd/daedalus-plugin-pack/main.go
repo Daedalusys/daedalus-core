@@ -1,15 +1,17 @@
-// Command daedalus-plugin-pack 是 daedalus-plugin 插件包的打包/校验 CLI。
+// Command daedalus-plugin-pack is the pack/verify CLI for daedalus-plugin bundles.
 //
-// 用法:
+// Usage:
 //
-//	daedalus-plugin-pack -in <插件目录> -out <输出.zip>   # 打包
-//	daedalus-plugin-pack -verify <插件包.zip> [--keep <解压目录>]  # 校验
+//	daedalus-plugin-pack -in <plugin dir> -out <out.zip>           # pack
+//	daedalus-plugin-pack -verify <plugin.zip> [--keep <dir>]       # verify
 //
-// 打包:读取目录内 daedalus.plugin.json,校验后把全部文件写入 zip,
-// 并自动注入逐条目 sha256 checksums(manifest 自身按规范化 JSON 摘要)。
-// 校验:带 zip-slip 防护地解压到临时目录(或 --keep 指定目录),
-// 逐条核对 manifest 字段、checksums 与实际字节、executable 可执行位,
-// 通过后打印 manifest 摘要。退出码:0 成功,1 运行期失败,2 用法错误。
+// Pack: read daedalus.plugin.json from the directory, validate it, write all
+// files into a zip, and inject per-entry sha256 checksums automatically (the
+// manifest itself is hashed as canonical JSON).
+// Verify: extract to a temp dir (or the --keep dir) with zip-slip protection,
+// check manifest fields, checksums against actual bytes, and the executable bit
+// entry by entry, then print the manifest summary. Exit codes: 0 success,
+// 1 runtime failure, 2 usage error.
 package main
 
 import (
@@ -32,10 +34,10 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout))
 }
 
-// run 解析旗标并分派到打包/校验两条路径,返回进程退出码。
+// run parses flags, dispatches to the pack/verify path, and returns the process exit code.
 func run(argv []string, stdout *os.File) int {
 	fs := flag.NewFlagSet("daedalus-plugin-pack", flag.ContinueOnError)
-	fs.SetOutput(stdout) // 用法/错误信息统一走 stdout 由调用方观察,行为与 flag 默认一致。
+	fs.SetOutput(stdout) // Usage/error output goes to stdout so callers can observe it, matching flag's default.
 	fs.Usage = func() {
 		fmt.Fprintf(stdout, "usage: daedalus-plugin-pack -in <dir> -out <zip>\n"+
 			"       daedalus-plugin-pack -verify <zip> [--keep <dir>]\n\n"+
@@ -74,7 +76,7 @@ func run(argv []string, stdout *os.File) int {
 	}
 }
 
-// doPack 执行打包并打印结果摘要。
+// doPack packs the plugin and prints the result summary.
 func doPack(stdout *os.File, inDir, outZip string) int {
 	m, err := plugin.Pack(inDir, outZip)
 	if err != nil {
@@ -86,7 +88,7 @@ func doPack(stdout *os.File, inDir, outZip string) int {
 	return exitOK
 }
 
-// doVerify 执行校验:未指定 --keep 时解压到临时目录并在结束后清理。
+// doVerify verifies the bundle: without --keep it extracts to a temp dir and cleans up afterwards.
 func doVerify(stdout *os.File, zipPath, keepDir string) int {
 	dest := keepDir
 	cleanup := false
@@ -121,7 +123,7 @@ func doVerify(stdout *os.File, zipPath, keepDir string) int {
 	return exitOK
 }
 
-// fileSize 返回文件大小(仅用于摘要展示,失败时显示 0)。
+// fileSize returns the file size (summary display only; 0 on failure).
 func fileSize(path string) int64 {
 	if fi, err := os.Stat(path); err == nil {
 		return fi.Size()
@@ -129,7 +131,7 @@ func fileSize(path string) int64 {
 	return 0
 }
 
-// printSummary 打印 manifest 的人读摘要(任务 7 的 host inspect 是正式界面)。
+// printSummary prints a human-readable manifest summary.
 func printSummary(stdout *os.File, m *plugin.Manifest) {
 	fmt.Fprintf(stdout, "  id:         %s\n", m.ID)
 	fmt.Fprintf(stdout, "  name:       %s\n", m.Name)

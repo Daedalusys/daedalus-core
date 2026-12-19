@@ -1,7 +1,7 @@
 package main
 
-// 控制面子命令(plan / node)测试的共享夹具:fleet 根与 policy 隔离、Plan JSON
-// 造件、运行记录落盘、stdout JSON 解析。
+// Shared fixtures for control-plane subcommand (plan / node) tests: fleet root
+// and policy isolation, Plan JSON fixtures, run record persistence, stdout JSON parsing.
 
 import (
 	"encoding/json"
@@ -15,9 +15,10 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// setupFleetCLI 隔离控制面的两个根:DAEDALUS_FLEET_DIR 指向临时目录;
-// policy 走 development 回退(与开发机是否装了生产 policy.toml 无关);
-// 清掉 mTLS 凭证环境变量,使下发在建连前就失败——测试不打真实网络。
+// setupFleetCLI isolates the control plane's two roots: DAEDALUS_FLEET_DIR points
+// to a temp dir; policy uses the development fallback (independent of whether the dev
+// machine has a production policy.toml); mTLS credential env vars are cleared so
+// dispatch fails before connecting -- tests never touch the real network.
 func setupFleetCLI(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
@@ -30,7 +31,7 @@ func setupFleetCLI(t *testing.T) string {
 	return root
 }
 
-// testMachine 造一台目标机。
+// testMachine builds one target machine.
 func testMachine(nodeID string) objectmodel.Machine {
 	return objectmodel.Machine{
 		MachineID:    nodeID,
@@ -39,7 +40,7 @@ func testMachine(nodeID string) objectmodel.Machine {
 	}
 }
 
-// testNodeRow 造一行节点名单记录。
+// testNodeRow builds one node membership row.
 func testNodeRow(nodeID string, level objectmodel.SupportLevel) fleet.Node {
 	return fleet.Node{
 		NodeID:           nodeID,
@@ -55,7 +56,7 @@ func testNodeRow(nodeID string, level objectmodel.SupportLevel) fleet.Node {
 	}
 }
 
-// lowIntent 是判定表判低危的 intent(package.set + 非内核包)。
+// lowIntent is an intent judged low-risk by the decision table (package.set + non-kernel package).
 func lowIntent() objectmodel.Intent {
 	return objectmodel.Intent{
 		Kind:      objectmodel.KindPackage,
@@ -64,7 +65,7 @@ func lowIntent() objectmodel.Intent {
 	}
 }
 
-// testPlan 造一份能过 Validate 的 Plan。
+// testPlan builds a Plan that passes Validate.
 func testPlan(t *testing.T, planID string, machines []objectmodel.Machine, intents []objectmodel.Intent, size int) objectmodel.Plan {
 	t.Helper()
 	plan := objectmodel.Plan{
@@ -84,7 +85,7 @@ func testPlan(t *testing.T, planID string, machines []objectmodel.Machine, inten
 	return plan
 }
 
-// writeTempFile 落一个临时文件,返回路径。
+// writeTempFile writes a temp file and returns its path.
 func writeTempFile(t *testing.T, name string, body []byte) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), name)
@@ -94,7 +95,7 @@ func writeTempFile(t *testing.T, name string, body []byte) string {
 	return p
 }
 
-// planFile 把 Plan 序列化到临时文件,返回路径。
+// planFile serializes the Plan to a temp file and returns its path.
 func planFile(t *testing.T, plan objectmodel.Plan) string {
 	t.Helper()
 	b, err := json.Marshal(plan)
@@ -104,7 +105,7 @@ func planFile(t *testing.T, plan objectmodel.Plan) string {
 	return writeTempFile(t, "plan.json", b)
 }
 
-// seedNode 把一行节点写进 fleet 根。
+// seedNode writes one node row into the fleet root.
 func seedNode(t *testing.T, node fleet.Node) {
 	t.Helper()
 	reg, err := fleet.OpenRegistry()
@@ -116,7 +117,7 @@ func seedNode(t *testing.T, node fleet.Node) {
 	}
 }
 
-// seedPlanRecord 按 plans.jsonl 的线上形状追加一行运行记录。
+// seedPlanRecord appends one run record line in the plans.jsonl wire shape.
 func seedPlanRecord(t *testing.T, root string, rec planRecord) {
 	t.Helper()
 	b, err := json.Marshal(rec)
@@ -133,7 +134,7 @@ func seedPlanRecord(t *testing.T, root string, rec planRecord) {
 	}
 }
 
-// decodePlanStatus 解析 stdout 的单行 JSON。
+// decodePlanStatus parses the single-line JSON from stdout.
 func decodePlanStatus(t *testing.T, out string) planStatusOutput {
 	t.Helper()
 	var got planStatusOutput

@@ -1,7 +1,7 @@
 package main
 
-// node 子命令的测试:单行 JSON 契约、support_level 分级诚实度、node add 的
-// 节点形态校验。
+// Tests for the node subcommand: single-line JSON contract, support_level grading
+// honesty, and node add node-shape validation.
 
 import (
 	"context"
@@ -13,7 +13,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// TestNodeList_EmptyRegistryRendersEmptyArray 钉住空名单是 [] 而非 null。
+// TestNodeList_EmptyRegistryRendersEmptyArray pins that an empty list is [] rather than null.
 func TestNodeList_EmptyRegistryRendersEmptyArray(t *testing.T) {
 	setupFleetCLI(t)
 	code, out, errOut := runCapture(t, "node", "list")
@@ -25,8 +25,8 @@ func TestNodeList_EmptyRegistryRendersEmptyArray(t *testing.T) {
 	}
 }
 
-// TestNodeList_RendersSupportLevel 钉住 node list 必须带 support_level 且取值
-// 落在 {supported, experimental}(分级诚实度)。
+// TestNodeList_RendersSupportLevel pins that node list must carry support_level with
+// a value in {supported, experimental} (grading honesty).
 func TestNodeList_RendersSupportLevel(t *testing.T) {
 	setupFleetCLI(t)
 	seedNode(t, testNodeRow("n-b", objectmodel.SupportLevelExperimental))
@@ -55,8 +55,9 @@ func TestNodeList_RendersSupportLevel(t *testing.T) {
 	}
 }
 
-// TestNodeList_ShowsFoldedLastSeen 钉住渲染侧:node list 的 last_seen_unix 必须是
-// 观测侧车折叠后的最新值 —— 只读身份表会让刷新过的节点显示登记时的旧值。
+// TestNodeList_ShowsFoldedLastSeen pins the render side: node list's last_seen_unix
+// must be the folded latest value from the observation sidecar -- reading the identity
+// table alone shows a refreshed node's stale registration value.
 func TestNodeList_ShowsFoldedLastSeen(t *testing.T) {
 	setupFleetCLI(t)
 	seedNode(t, testNodeRow("n1", objectmodel.SupportLevelSupported))
@@ -88,8 +89,8 @@ func TestNodeList_ShowsFoldedLastSeen(t *testing.T) {
 	}
 }
 
-// TestNodeAdd_WritesRegistryAndSupportLevel 证明 node add 把登记结果落进
-// registry,并把支持分级一并算好(缺失发行版不得打 supported)。
+// TestNodeAdd_WritesRegistryAndSupportLevel proves node add persists the registration
+// into the registry and computes the support level too (missing distro must not be marked supported).
 func TestNodeAdd_WritesRegistryAndSupportLevel(t *testing.T) {
 	root := setupFleetCLI(t)
 	orig := addNode
@@ -132,7 +133,7 @@ func TestNodeAdd_WritesRegistryAndSupportLevel(t *testing.T) {
 		t.Errorf("snapshot_capability = %q, want BTRFS_SUBVOLUME", got.Node.SnapshotCap)
 	}
 
-	// 同一行必须已经落进 registry(同根,list 能读到)。
+	// The same row must already be in the registry (same root, list can read it).
 	code, listOut, _ := runCapture(t, "node", "list")
 	if code != exitOK {
 		t.Fatalf("node list 退出码 = %d", code)
@@ -142,7 +143,7 @@ func TestNodeAdd_WritesRegistryAndSupportLevel(t *testing.T) {
 	}
 }
 
-// TestNodeAdd_RejectsUnknownKind 证明节点形态表外值被拒在用法层(不下发 RPC)。
+// TestNodeAdd_RejectsUnknownKind proves out-of-table node shapes are rejected at the usage layer (no RPC dispatched).
 func TestNodeAdd_RejectsUnknownKind(t *testing.T) {
 	setupFleetCLI(t)
 	called := false

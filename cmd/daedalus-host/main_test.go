@@ -1,6 +1,7 @@
-// daedalus-host CLI 的端到端测试:直接调用 run(),断言退出码与输出。
-// 夹具走真实安装链(源目录 → plugin.Pack → plugin.ExtractZip 落盘),
-// 与镜像构建期把 .daedalus 包装入 /opt/daedalus/plugins/<id>/ 的路径同构。
+// End-to-end tests for the daedalus-host CLI: call run() directly and assert exit
+// codes and output. Fixtures go through the real install chain (source dir ->
+// plugin.Pack -> plugin.ExtractZip to disk), isomorphic to how the image build
+// installs .daedalus bundles into /opt/daedalus/plugins/<id>/.
 package main
 
 import (
@@ -17,10 +18,11 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/plugin"
 )
 
-// TestMain 在全部测试前把 locale 锁到 en_US:防止开发者本机 zh 环境
-// 泄漏进断言(与 tests/deno/main.test.ts 的既有先例一致)。
-// i18n.Init 幂等且包级状态一次定死,这里最先执行即生效于整个测试进程。
-// 个别中英切换测试用 t.Setenv + 重置包级状态自行接管。
+// TestMain locks the locale to en_US before all tests: prevents a developer's local
+// zh environment from leaking into assertions (consistent with the existing precedent
+// in tests/deno/main.test.ts). i18n.Init is idempotent and the package state is fixed
+// once, so running first here applies to the whole test process. Individual
+// locale-switch tests use t.Setenv + reset package state to take over.
 func TestMain(m *testing.M) {
 	os.Setenv("LC_ALL", "en_US.UTF-8")
 	i18n.ResetForTest()
@@ -28,22 +30,22 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// switchLocaleForTest 把 i18n 切到指定 locale 并注册恢复:
-// 先重置包级状态(t.Setenv 保证测试结束后 env 还原,再恢复状态),
-// 供中英表头切换等 locale 敏感测试使用。
+// switchLocaleForTest switches i18n to the given locale and registers restoration:
+// reset package state first (t.Setenv restores env after the test, then state is
+// restored), for locale-sensitive tests such as bilingual table header switching.
 func switchLocaleForTest(t *testing.T, lcAll string) {
 	t.Helper()
 	t.Setenv("LC_ALL", lcAll)
 	i18n.ResetForTest()
 	t.Cleanup(func() {
 		i18n.ResetForTest()
-		i18n.Init() // 回到 TestMain 锁定的 en_US 基线
+		i18n.Init() // back to the en_US baseline locked by TestMain
 	})
 	i18n.Init()
 }
 
-// writePluginSource 搭出最小 native 插件源目录(manifest 无 checksums,
-// 由 Pack 注入),返回源目录路径。
+// writePluginSource builds a minimal native plugin source dir (manifest without
+// checksums, injected by Pack) and returns the source dir path.
 func writePluginSource(t *testing.T, m *plugin.Manifest) string {
 	t.Helper()
 	root := t.TempDir()
@@ -63,7 +65,7 @@ func writePluginSource(t *testing.T, m *plugin.Manifest) string {
 	return root
 }
 
-// nativeManifest 是标准测试 manifest(带权限/工具,覆盖 inspect 展示面)。
+// nativeManifest is the standard test manifest (with permissions/tools, covering inspect display).
 func nativeManifest() *plugin.Manifest {
 	return &plugin.Manifest{
 		ID:          "daedalus.smoke",
@@ -81,8 +83,8 @@ func nativeManifest() *plugin.Manifest {
 	}
 }
 
-// i18nManifest 是带 i18n 声明的 manifest 变体(覆盖 list 的 I18N 列与
-// inspect 的 i18n 段展示)。
+// i18nManifest is a manifest variant with i18n declared (covers the list I18N column
+// and inspect i18n section display).
 func i18nManifest() *plugin.Manifest {
 	m := *nativeManifest()
 	m.ID = "daedalus.i18n"
@@ -91,7 +93,7 @@ func i18nManifest() *plugin.Manifest {
 	return &m
 }
 
-// installPlugin 把源目录打包并解压进 <pluginsRoot>/<id>/(模拟镜像安装)。
+// installPlugin packs the source dir and extracts it into <pluginsRoot>/<id>/ (simulating image install).
 func installPlugin(t *testing.T, pluginsRoot string, m *plugin.Manifest) string {
 	t.Helper()
 	src := writePluginSource(t, m)
@@ -109,7 +111,7 @@ func installPlugin(t *testing.T, pluginsRoot string, m *plugin.Manifest) string 
 	return dest
 }
 
-// runCapture 执行 CLI 并返回 (退出码, stdout, stderr)。
+// runCapture runs the CLI and returns (exit code, stdout, stderr).
 func runCapture(t *testing.T, argv ...string) (int, string, string) {
 	t.Helper()
 	var out, errBuf bytes.Buffer
@@ -120,7 +122,7 @@ func runCapture(t *testing.T, argv ...string) (int, string, string) {
 // ---------------------------------------------------------------- list ----
 
 func TestList_MixedHealthyAndDegraded(t *testing.T) {
-	// Given: 一个正常插件 + 缺 manifest 的目录 + 文件被篡改的插件 + 目录名非法的目录。
+	// Given: one healthy plugin + a dir missing manifest + a tampered plugin + a dir with invalid name.
 	root := t.TempDir()
 	good := installPlugin(t, root, nativeManifest())
 
@@ -129,22 +131,22 @@ func TestList_MixedHealthyAndDegraded(t *testing.T) {
 	tamperedDir := installPlugin(t, root, &tampered)
 	if err := os.Chmod(filepath.Join(tamperedDir, "bin", "main"), 0o644); err != nil {
 		t.Fatal(err)
-	} // 抹掉可执行位 → 校验失败
+	} // remove executable bit -> verification fails
 
 	if err := os.MkdirAll(filepath.Join(root, "daedalus.ghost"), 0o755); err != nil {
 		t.Fatal(err)
-	} // 无 manifest
+	} // no manifest
 	if err := os.MkdirAll(filepath.Join(root, "Bad Name"), 0o755); err != nil {
 		t.Fatal(err)
-	} // 目录名不合文法
+	} // directory name violates grammar
 
 	code, out, errOut := runCapture(t, "list", "-dir", root)
 
-	// Then: 整体成功,损坏项标 degraded 且各带原因,健康项字段齐全。
+	// Then: overall success, corrupt entries marked degraded with reasons, healthy entries complete.
 	if code != exitOK {
 		t.Fatalf("list 退出码 = %d, want 0; stderr:\n%s", code, errOut)
 	}
-	// 表头经 i18n.T 取期望值(与生产同源),7 列制含 I18N。
+	// Table headers expected via i18n.T (same source as production); 7 columns including I18N.
 	for _, want := range []string{
 		i18n.T("host.table.id"), i18n.T("host.table.status"), i18n.T("host.table.i18n"),
 		"daedalus.smoke", "Smoke Plugin", "0.1.0", "capability", "native",
@@ -153,7 +155,7 @@ func TestList_MixedHealthyAndDegraded(t *testing.T) {
 			t.Errorf("list 输出缺少 %q:\n%s", want, out)
 		}
 	}
-	// 无 i18n 声明的插件,I18N 列显示 "-"(按空白归一化匹配,免疫 tabwriter 补格)。
+	// Plugin without i18n declaration shows "-" in I18N column (whitespace-normalized match, immune to tabwriter padding).
 	if !normalizeRow(out, "daedalus.smoke", "Smoke Plugin\t0.1.0\tcapability\tnative\t-\tok") {
 		t.Errorf("smoke 行 I18N 列应为 -:\n%s", out)
 	}
@@ -169,15 +171,16 @@ func TestList_MixedHealthyAndDegraded(t *testing.T) {
 	if !strings.Contains(out, "Bad Name") || !strings.Contains(out, "文法") {
 		t.Errorf("非法目录名应 degraded 并给出文法原因:\n%s", out)
 	}
-	// 健康行状态必须是 ok(且 good 路径确实被安装)。
+	// Healthy row status must be ok (and the good path is indeed installed).
 	if good == "" || !normalizeRow(out, "daedalus.smoke", "ok") {
 		t.Error("健康插件状态列缺失")
 	}
 }
 
-// normalizeRow 断言输出中存在"以 first 开头、以 rest 字段序列结尾"的行:
-// 字段间空白任意(免疫 tabwriter 补格),行内其他列(如 I18N 列)不参与匹配。
-// rest 里的 \t 表示字段边界;first 作为行首锚点(插件 id)。
+// normalizeRow asserts that stdout has a line starting with first and ending with the
+// rest field sequence: any whitespace between fields (immune to tabwriter padding),
+// other columns (such as I18N) do not participate in the match. \t in rest marks a
+// field boundary; first anchors the line start (plugin id).
 func normalizeRow(out, first, rest string) bool {
 	parts := strings.Split(rest, "\t")
 	quoted := make([]string, len(parts))
@@ -192,9 +195,9 @@ func normalizeRow(out, first, rest string) bool {
 	return re.MatchString(out)
 }
 
-// TestList_I18NColumn 显示 locale 列表;无声明的插件显示 "-"。
+// TestList_I18NColumn lists locale list; plugins without declaration show "-".
 func TestList_I18NColumn(t *testing.T) {
-	// Given: 一个带 i18n 声明的插件 + 一个无声明的插件。
+	// Given: one plugin with i18n declaration + one without.
 	root := t.TempDir()
 	installPlugin(t, root, i18nManifest())
 	installPlugin(t, root, nativeManifest())
@@ -204,7 +207,7 @@ func TestList_I18NColumn(t *testing.T) {
 		t.Fatalf("list 退出码 = %d, want 0; stderr: %s", code, errOut)
 	}
 
-	// Then: 有声明行显示逗号列表,无声明行显示 "-";表头列存在。
+	// Then: declared row shows comma list, undeclared row shows "-"; header column exists.
 	if !strings.Contains(out, i18n.T("host.table.i18n")) {
 		t.Errorf("表头缺少 I18N 列:\n%s", out)
 	}
@@ -216,12 +219,12 @@ func TestList_I18NColumn(t *testing.T) {
 	}
 }
 
-// TestList_LocaleSwitchHeader 验证 LC_ALL 切换时表头跟随中英切换。
+// TestList_LocaleSwitchHeader verifies headers follow the LC_ALL switch between Chinese and English.
 func TestList_LocaleSwitchHeader(t *testing.T) {
 	root := t.TempDir()
 	installPlugin(t, root, nativeManifest())
 
-	// zh_CN:表头为中文译名(标识/名称/…/多语言/状态)。
+	// zh_CN: headers use localized Chinese names (id/name/version/type/runtime/i18n/status).
 	switchLocaleForTest(t, "zh_CN.UTF-8")
 	code, out, errOut := runCapture(t, "list", "-dir", root)
 	if code != exitOK {
@@ -236,7 +239,7 @@ func TestList_LocaleSwitchHeader(t *testing.T) {
 		t.Errorf("zh 表头不应再含英文列名:\n%s", out)
 	}
 
-	// en_US:表头为英文列名。
+	// en_US: headers use English column names.
 	switchLocaleForTest(t, "en_US.UTF-8")
 	code, out, _ = runCapture(t, "list", "-dir", root)
 	if code != exitOK {
@@ -264,7 +267,7 @@ func TestList_DirMissingAndEnvOverride(t *testing.T) {
 		t.Fatalf("env 覆盖未生效: %d / %s / %s", code2, out2, errOut2)
 	}
 
-	// Then: -dir 旗标优先级高于环境变量(env 指向有效目录、旗标指向缺失目录 → 失败)。
+	// Then: -dir flag takes precedence over env (env points to valid dir, flag points to missing dir -> failure).
 	code3, out3, _ := runCapture(t, "list", "-dir", missing)
 	if code3 == exitOK || strings.Contains(out3, "daedalus.smoke") {
 		t.Errorf("-dir 应压过环境变量: %d / %s", code3, out3)
@@ -298,13 +301,13 @@ func TestInspect_Details(t *testing.T) {
 	}
 }
 
-// TestInspect_I18NSection:manifest 声明了 i18n 时输出 i18n 段,无声明的整段省略。
+// TestInspect_I18NSection: output i18n section when manifest declares i18n, omit the whole section when not.
 func TestInspect_I18NSection(t *testing.T) {
 	root := t.TempDir()
 	installPlugin(t, root, i18nManifest())
 	installPlugin(t, root, nativeManifest())
 
-	// 有声明:列出 supported locale。
+	// Declared: list supported locales.
 	code, out, errOut := runCapture(t, "inspect", "daedalus.i18n", "-dir", root)
 	if code != exitOK {
 		t.Fatalf("inspect i18n 插件退出码 = %d; stderr: %s", code, errOut)
@@ -313,7 +316,7 @@ func TestInspect_I18NSection(t *testing.T) {
 		t.Errorf("应含 i18n 段与 supported 列表:\n%s", out)
 	}
 
-	// 无声明:整段省略。
+	// Undeclared: omit the whole section.
 	code, out, errOut = runCapture(t, "inspect", "daedalus.smoke", "-dir", root)
 	if code != exitOK {
 		t.Fatalf("inspect smoke 退出码 = %d; stderr: %s", code, errOut)
@@ -324,7 +327,7 @@ func TestInspect_I18NSection(t *testing.T) {
 }
 
 func TestInspect_DegradedExitsNonZero(t *testing.T) {
-	// Given: manifest 缺失的目录。
+	// Given: a dir with manifest missing.
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "daedalus.ghost"), 0o755); err != nil {
 		t.Fatal(err)
@@ -385,7 +388,7 @@ func TestRunPlugin_NativePrintsOnly(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("run-plugin 退出码 = %d, want 0; stderr: %s", code, errOut)
 	}
-	// stdout 是纯一行命令:绝对可执行路径 + entrypoint + 追加参数。
+	// stdout is a single plain command line: absolute executable path + entrypoint + extra args.
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	if len(lines) != 1 {
 		t.Fatalf("stdout 应只有一行命令,得 %q", lines)
@@ -394,7 +397,7 @@ func TestRunPlugin_NativePrintsOnly(t *testing.T) {
 	if lines[0] != want {
 		t.Errorf("启动命令 =\n%q\nwant\n%q", lines[0], want)
 	}
-	// 非父进程语义必须在 stderr 说明。
+	// Non-parent semantics must be stated on stderr.
 	if !strings.Contains(errOut, i18n.T("host.run_plugin.note")) {
 		t.Errorf("run-plugin 应声明宿主非父进程: %q", errOut)
 	}
@@ -458,7 +461,7 @@ func TestRunPlugin_RejectsDegraded(t *testing.T) {
 	if !strings.Contains(errOut, "degraded") {
 		t.Errorf("拒绝原因应写明 degraded: %q", errOut)
 	}
-	// 拒绝文案经 i18n.T 与生产同源。
+	// Rejection wording comes from i18n.T (same source as production).
 	if !strings.Contains(errOut, i18n.T("host.verify.degraded_run_plugin")) {
 		t.Errorf("拒绝原因应含 degraded 文案: %q", errOut)
 	}
@@ -481,15 +484,15 @@ func TestRenderUnit_ExecStartShape(t *testing.T) {
 	if !strings.Contains(out, "不是进程父") {
 		t.Errorf("片段注释应声明宿主非父进程:\n%s", out)
 	}
-	// 注释行与 systemd 协议行经 i18n.T 与生产同源;ExecStart 行保持纯协议文本。
+	// Comment lines and systemd protocol lines come from i18n.T (same source as production); ExecStart line stays pure protocol text.
 	if !strings.Contains(out, i18n.T("host.render_unit.note2")) {
 		t.Errorf("片段注释应含 render_unit.note2:\n%s", out)
 	}
 }
 
-// ------------------------------------------------------------- 审计 ----
+// ------------------------------------------------------------- Audit ----
 
-// readAuditLines 读取审计日志全部行(要求恰好条数)。
+// readAuditLines reads all audit log lines (requiring an exact count).
 func readAuditLines(t *testing.T, path string, want int) []map[string]any {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -523,7 +526,7 @@ func TestAudit_EverySubcommand(t *testing.T) {
 		{"verify", "daedalus.smoke", "-dir", root},
 		{"run-plugin", "daedalus.smoke", "-dir", root},
 		{"render-unit", "daedalus.smoke", "-dir", root},
-		{"verify", "daedalus.absent", "-dir", root}, // 失败路径也要落审计(outcome=error)
+		{"verify", "daedalus.absent", "-dir", root}, // failure paths must also land in audit (outcome=error)
 	} {
 		runCapture(t, argv...)
 	}
@@ -542,19 +545,19 @@ func TestAudit_EverySubcommand(t *testing.T) {
 			t.Errorf("记录 %d outcome = %v, want %s", i, rec["outcome"], wantOutcomes[i])
 		}
 	}
-	// 哈希链必须完整(宿主追加的条目也要守链)。
+	// The hash chain must be intact (host-appended entries also keep the chain).
 	if n, err := audit.Verify(logPath); err != nil || n != 6 {
 		t.Fatalf("审计链校验失败: %d %v", n, err)
 	}
 }
 
 func TestAudit_MissingIDIsAudited(t *testing.T) {
-	// Given: 子命令缺 <id> 位置参数(空 id 分支)。
+	// Given: subcommand missing the <id> positional arg (empty-id branch).
 	root := t.TempDir()
 	logPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	t.Setenv(audit.EnvLogPath, logPath)
 
-	// When: 四个 id 型子命令各跑一次缺 id。
+	// When: run each of the four id-type subcommands once without an id.
 	for _, cmd := range []string{"inspect", "verify", "run-plugin", "render-unit"} {
 		code, _, _ := runCapture(t, cmd, "-dir", root)
 		if code != exitUsage {
@@ -562,8 +565,9 @@ func TestAudit_MissingIDIsAudited(t *testing.T) {
 		}
 	}
 
-	// Then: 空 id 也是被拒的调用,必须逐条落 denied 审计(修复前此分支静默
-	// 返回 exit 2 不落任何记录——拒绝无痕即证据边界漏记)。
+	// Then: an empty id is also a denied call and must write a denied audit entry
+	// each time (before the fix this branch returned exit 2 silently with no record --
+	// a denial with no trace is a missed evidence-boundary record).
 	recs := readAuditLines(t, logPath, 4)
 	wantTools := []string{"host_inspect", "host_verify", "host_run_plugin", "host_render_unit"}
 	for i, rec := range recs {
@@ -574,7 +578,7 @@ func TestAudit_MissingIDIsAudited(t *testing.T) {
 }
 
 func TestAudit_BrokenLogPathIsSilent(t *testing.T) {
-	// Given: 审计日志写到不可能成功的路径(父组件是已存在的普通文件)。
+	// Given: audit log path that cannot possibly succeed (parent component is an existing regular file).
 	blocker := filepath.Join(t.TempDir(), "blocker")
 	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
@@ -585,13 +589,13 @@ func TestAudit_BrokenLogPathIsSilent(t *testing.T) {
 	installPlugin(t, root, nativeManifest())
 	code, out, errOut := runCapture(t, "list", "-dir", root)
 
-	// Then: 写审计失败静默,子命令输出与退出码不受影响。
+	// Then: audit write failure is silent; subcommand output and exit code are unaffected.
 	if code != exitOK || !strings.Contains(out, "daedalus.smoke") || strings.Contains(errOut, "audit") {
 		t.Fatalf("审计失败不得影响 list: %d / %q / %q", code, out, errOut)
 	}
 }
 
-// --------------------------------------------------------- 畸形输入 ----
+// --------------------------------------------------------- Malformed input ----
 
 func TestMalformed_InvalidIDsAndArgs(t *testing.T) {
 	root := t.TempDir()
@@ -619,8 +623,9 @@ func TestMalformed_InvalidIDsAndArgs(t *testing.T) {
 		}
 	}
 
-	// Then: 合法的审计行为照常,且没有为畸形 id 拼出目录路径去读盘
-	// (../etc 等被文法拦截,不产生对 root 之外的访问)。
+	// Then: normal audit behavior works as usual, and no directory path is built from
+	// malformed ids to read disk (../etc etc. are blocked by grammar, producing no access
+	// outside root).
 	if _, err := os.Stat(filepath.Join(root, "etc")); !os.IsNotExist(err) {
 		t.Fatal("宿主不应因 '../' 注入而在插件目录外解析路径")
 	}
@@ -638,17 +643,18 @@ func TestHelp_ListsAllSubcommands(t *testing.T) {
 			}
 		}
 	}
-	// 无参数 → usage 错误但同样打印帮助。
+	// No args -> usage error but still prints help.
 	code, _, errOut := runCapture(t)
 	if code != exitUsage || !strings.Contains(errOut, "Commands:") {
 		t.Fatalf("无参数应 exit 2 + 帮助: %d / %s", code, errOut)
 	}
 }
 
-// ------------------------------------------------------- plan / node 接线 ----
+// ------------------------------------------------------- plan / node wiring ----
 
-// TestUsage_ListsPlanAndNodeSubcommands 钉住帮助文本列出了控制面的 plan/node
-// 子命令(命令语法在两种 locale 下同形,故本断言与当前 locale 无关)。
+// TestUsage_ListsPlanAndNodeSubcommands pins that help text lists control-plane
+// plan/node subcommands (command syntax is identical across both locales, so the
+// assertion is locale-independent).
 func TestUsage_ListsPlanAndNodeSubcommands(t *testing.T) {
 	code, out, _ := runCapture(t, "help")
 	if code != exitOK {
@@ -661,7 +667,7 @@ func TestUsage_ListsPlanAndNodeSubcommands(t *testing.T) {
 	}
 }
 
-// TestUnknownPlanSubcommandIsUsageError 证明 plan 的未知子命令是用法错误(2)。
+// TestUnknownPlanSubcommandIsUsageError proves an unknown plan subcommand is a usage error (2).
 func TestUnknownPlanSubcommandIsUsageError(t *testing.T) {
 	code, _, errOut := runCapture(t, "plan", "bogus")
 	if code != exitUsage {
@@ -672,7 +678,7 @@ func TestUnknownPlanSubcommandIsUsageError(t *testing.T) {
 	}
 }
 
-// TestNodeListNeedsSubcommand 证明 node 缺子命令是用法错误(2)并给出用法。
+// TestNodeListNeedsSubcommand proves node without a subcommand is a usage error (2) and prints usage.
 func TestNodeListNeedsSubcommand(t *testing.T) {
 	code, _, errOut := runCapture(t, "node")
 	if code != exitUsage {

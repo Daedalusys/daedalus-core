@@ -9,7 +9,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/audit"
 )
 
-// runCLI 直接驱动 run(args, stdout, stderr) 并回传退出码与两个输出流。
+// runCLI drives run(args, stdout, stderr) directly and returns the exit code and both output streams.
 func runCLI(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
 	var out, errb bytes.Buffer
@@ -17,7 +17,7 @@ func runCLI(t *testing.T, args ...string) (int, string, string) {
 	return code, out.String(), errb.String()
 }
 
-// TestAuditCLIRotate_NoPolicy_FailsClosed:缺 policy 时 rotate 必须 rc=1(fail-closed)。
+// TestAuditCLIRotate_NoPolicy_FailsClosed: rotate must exit 1 when policy is missing (fail-closed).
 func TestAuditCLIRotate_NoPolicy_FailsClosed(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("DAEDALUS_POLICY_PATH", filepath.Join(dir, "missing.toml"))
@@ -30,7 +30,7 @@ func TestAuditCLIRotate_NoPolicy_FailsClosed(t *testing.T) {
 	}
 }
 
-// TestAuditCLIVerify_AutoChain:活跃 + 归档段并存时 verify 自动走 VerifyChain。
+// TestAuditCLIVerify_AutoChain: verify automatically uses VerifyChain when active and archived segments coexist.
 func TestAuditCLIVerify_AutoChain(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "audit.jsonl")

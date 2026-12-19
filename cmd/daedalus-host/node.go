@@ -1,10 +1,10 @@
 package main
 
-// cmdNode 实现 node list / node add:控制面的被控节点名单维护。
-// 与 daedalus-tx 的 stdout 纪律一致——机器可读的单行 JSON 是唯一契约。
+// cmdNode implements node list / node add: control-plane managed node registry maintenance.
+// Same stdout discipline as daedalus-tx -- single-line machine-readable JSON is the sole contract.
 //
-// 控制面 P0.5 不引入常驻监听:名单由 node add 主动向 agent 发起 Register 填充
-// (spec §4.4 控制面 outbound、agent inbound)。
+// There is no resident listener: the list is populated by node add actively issuing
+// Register to the agent (spec §4.4 control plane outbound, agent inbound).
 
 import (
 	"context"
@@ -17,14 +17,14 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// nodeRegisterTimeout 是 node add 单次 Register 的超时。
+// nodeRegisterTimeout is the timeout for a single Register call in node add.
 const nodeRegisterTimeout = 30 * time.Second
 
-// addNode 是 node add 的登记注入缝:生产经 fleet.RegisterNode 主动 Register,
-// 测试替换为构造好的节点行(不碰网络)。
+// addNode is the registration injection seam for node add: production calls
+// fleet.RegisterNode actively; tests substitute a constructed node row (no network).
 var addNode = fleet.RegisterNode
 
-// cmdNode 分派 node 子命令。
+// cmdNode dispatches node subcommands.
 func cmdNode(stdout, stderr io.Writer, args []string) int {
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, "usage: daedalus-host node list | node add <addr> --agent-id <id> [--kind agent|atomic]")
@@ -45,7 +45,7 @@ func cmdNode(stdout, stderr io.Writer, args []string) int {
 	}
 }
 
-// cmdNodeList 渲染 `{"nodes":[...]}`;空名单是 [] 而非 null(下游按数组消费)。
+// cmdNodeList renders {"nodes":[...]}; an empty list is [] rather than null (downstream consumes it as an array).
 func cmdNodeList(stdout, stderr io.Writer) int {
 	reg, err := fleet.OpenRegistry()
 	if err != nil {
@@ -72,7 +72,7 @@ func cmdNodeList(stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// cmdNodeAdd 向 <addr> 的 agent 发起 Register,把节点行写进 registry。
+// cmdNodeAdd issues Register to the agent at <addr> and writes the node row into the registry.
 func cmdNodeAdd(stdout, stderr io.Writer, args []string) int {
 	f, err := parseFleetFlags(args, []string{"agent-id", "kind", "distro", "distro-version", "hostname"}, nil)
 	if err != nil {

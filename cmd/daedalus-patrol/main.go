@@ -1,10 +1,12 @@
-// Command daedalus-patrol 是巡检的 oneshot 入口:读清单、跑一轮、把变化交给通知。
+// Command daedalus-patrol is the oneshot patrol entry point: load the checklist,
+// run one round, and hand changes to notifications.
 //
-//	daedalus-patrol run --node <id>          跑一轮
-//	daedalus-patrol checklist [--node <id>]  打印合并后的清单(调试口)
-//	daedalus-patrol version                  打印版本
+//	daedalus-patrol run --node <id>          run one round
+//	daedalus-patrol checklist [--node <id>]  print the merged checklist (debug view)
+//	daedalus-patrol version                  print the version
 //
-// 退出码与 daedalus 家族 CLI 对齐:0 成功、1 运行期失败、2 用法;巡检只报告不动手。
+// Exit codes match the daedalus CLI family: 0 success, 1 runtime failure, 2 usage;
+// patrol only reports and never mutates.
 package main
 
 import (
@@ -27,7 +29,7 @@ import (
 	"github.com/Daedalusys/daedalus-core/internal/patrol"
 )
 
-// 退出码(与 daedalus-host / daedalus-tx 家族一致)。
+// Exit codes (consistent with the daedalus-host / daedalus-tx family).
 const (
 	exitOK      = 0
 	exitRuntime = 1
@@ -35,30 +37,30 @@ const (
 )
 
 const (
-	// defaultConfigPath 是镜像内的清单与运行参数单一事实源。
+	// defaultConfigPath is the single source of truth for the checklist and run parameters in the image.
 	defaultConfigPath = "/etc/daedalus/patrol.toml"
-	// defaultStateDir / defaultRoundRoot 与单元的 StateDirectory 同根。
+	// defaultStateDir / defaultRoundRoot share the root with the unit's StateDirectory.
 	defaultStateDir  = "/var/lib/daedalus-patrol/state"
 	defaultRoundRoot = "/var/lib/daedalus-patrol/round"
-	// defaultNodeTimeout 是 AI 客户端的兜底执行时限(不含网关起停与投递)。
+	// defaultNodeTimeout is the fallback execution limit for the AI client (excluding gateway start/stop and delivery).
 	defaultNodeTimeout = 10 * time.Minute
-	// unitStartTimeout 与 daedalus-patrol.service 的 TimeoutStartSec 对齐。
-	// systemd 到点会 SIGTERM 整轮,所以 node_timeout 必须留出收尾余量。
+	// unitStartTimeout matches TimeoutStartSec in daedalus-patrol.service.
+	// systemd SIGTERMs the whole round on timeout, so node_timeout must leave wrap-up headroom.
 	unitStartTimeout = 15 * time.Minute
-	// SMTP 凭据来自 systemd 凭据目录;文件可为空(免密投递是合法形态)。
+	// SMTP credentials come from the systemd credentials dir; files may be empty (passwordless delivery is valid).
 	credentialsDirEnv      = "CREDENTIALS_DIRECTORY"
 	smtpUsernameCredential = "smtp-username"
 	smtpPasswordCredential = "smtp-password"
 )
 
-// 装配缝的编译期钉子:fleet.ToolCaller 直接满足巡检的节点调用面,不需要适配层。
+// Compile-time pin for the wiring seam: fleet.ToolCaller satisfies patrol's node-call surface directly with no adapter.
 var _ patrol.Fleet = (*fleet.ToolCaller)(nil)
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-// run 分派子命令,返回退出码。stdout/stderr 注入以便表驱动测试。
+// run dispatches subcommands and returns the exit code. stdout/stderr are injected for table-driven tests.
 func run(argv []string, stdout, stderr io.Writer) int {
 	if len(argv) == 0 {
 		fmt.Fprint(stderr, usage())
@@ -81,10 +83,11 @@ func run(argv []string, stdout, stderr io.Writer) int {
 	}
 }
 
-// cmdRun 跑一轮:读配置 → 装配 Runner → 跑 → 按结果给退出码。
+// cmdRun runs one round: load config -> wire Runner -> run -> map result to an exit code.
 //
-// 「本轮失败」与「本轮成功但没变化」都要区分开:失败时退出码非 0,由 systemd
-// 记录失败状态;没有变化的成功轮次是常态,退出码 0。
+// "Round failed" and "round succeeded with no changes" stay distinct: on failure the
+// exit code is non-zero so systemd records a failed state; a successful no-change round
+// is normal and exits 0.
 func cmdRun(argv []string, stdout, stderr io.Writer) int {
 	fs, config, node := newFlagSet("run")
 	stateDir := fs.String("state-dir", defaultStateDir, "跨轮状态目录(每节点一个 <node>.json)")
@@ -125,7 +128,7 @@ func cmdRun(argv []string, stdout, stderr io.Writer) int {
 		Mail:  &mailer.Sender{Config: smtpConfig(cfg.Patrol.SMTP)},
 	}
 
-	// oneshot 单元被 stop 时让本轮尽快收尾,而不是等 AI 客户端的时限到点。
+	// Let a stopped oneshot unit wrap up the round quickly instead of waiting for the AI client timeout.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -139,8 +142,9 @@ func cmdRun(argv []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// cmdChecklist 打印合并后的清单。停用项也印出来 —— 这个子命令是排配置用的,
-// 「为什么这一项没跑」通常就因为它在这里标着停用。
+// cmdChecklist prints the merged checklist. Disabled items are printed too -- this
+// subcommand exists for debugging configuration, and "why did this item not run"
+// is usually because it is marked disabled here.
 func cmdChecklist(argv []string, stdout, stderr io.Writer) int {
 	fs, config, node := newFlagSet("checklist")
 	if code, ok := parseFlags(fs, argv, stdout, stderr); !ok {
@@ -172,7 +176,7 @@ func cmdChecklist(argv []string, stdout, stderr io.Writer) int {
 		}
 		tools := "全部可远程调用的工具"
 		if it.Tools != nil {
-			// 显式写 tools = [] 与省略不同:前者是「这一项不建议用任何工具」。
+			// Explicitly writing tools = [] differs from omitting it: the former means "no tools are suggested for this item".
 			tools = fmt.Sprintf("%v", it.Tools)
 		}
 		fmt.Fprintf(stdout, "- %s [%s] %s\n    prompt: %s\n    建议工具: %s\n", it.ID, it.Severity, state, it.Prompt, tools)
@@ -180,13 +184,13 @@ func cmdChecklist(argv []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// printSummary 把一轮结果打成一行,进 journald 供人对照邮件。
+// printSummary prints the round result as one line for journald cross-checking against the email.
 func printSummary(stdout io.Writer, changes patrol.Changes) {
 	fmt.Fprintf(stdout, "本轮变化:新增 %d · 恶化 %d · 恢复 %d · 持续 %d\n",
 		len(changes.Added), len(changes.Worsened), len(changes.Recovered), len(changes.Ongoing))
 }
 
-// nodeTimeout 解析 [patrol].node_timeout;省略用兜底值,写错一律拒。
+// nodeTimeout parses [patrol].node_timeout; omitted uses the fallback, anything invalid is rejected.
 func nodeTimeout(raw string) (time.Duration, error) {
 	if strings.TrimSpace(raw) == "" {
 		return defaultNodeTimeout, nil
@@ -198,7 +202,7 @@ func nodeTimeout(raw string) (time.Duration, error) {
 	if d <= 0 {
 		return 0, fmt.Errorf("巡检配置的 node_timeout %q 必须为正", raw)
 	}
-	// 留 3 分钟给网关起停、发信与落状态:systemd 的 TimeoutStartSec 才是硬边界。
+	// Leave 3 minutes for gateway start/stop, sending mail, and persisting state: systemd's TimeoutStartSec is the hard boundary.
 	if d > unitStartTimeout-3*time.Minute {
 		return 0, fmt.Errorf(
 			"巡检配置的 node_timeout %q 过大:单元的 TimeoutStartSec 是 %s,超时会被 systemd 提前终止本轮(要更长轮次请同时改单元)",
@@ -207,8 +211,8 @@ func nodeTimeout(raw string) (time.Duration, error) {
 	return d, nil
 }
 
-// smtpConfig 把配置段的投递参数与凭据目录里的凭据拼成投递配置。
-// 凭据不进 patrol.toml,也不进单元文件。
+// smtpConfig combines the delivery config section with credentials from the credentials dir.
+// Credentials never go into patrol.toml or unit files.
 func smtpConfig(c patrol.SMTPConfig) mailer.Config {
 	return mailer.Config{
 		Host:     c.Host,
@@ -221,8 +225,9 @@ func smtpConfig(c patrol.SMTPConfig) mailer.Config {
 	}
 }
 
-// readCredential 从 systemd 凭据目录读一份凭据;目录未设或文件缺失返回空串
-// (免密投递),存在则去掉尾部换行。
+// readCredential reads one credential from the systemd credentials dir; an unset dir
+// or missing file returns the empty string (passwordless delivery), and trailing
+// newlines are stripped when present.
 func readCredential(name string) string {
 	dir := os.Getenv(credentialsDirEnv)
 	if dir == "" {
@@ -235,8 +240,8 @@ func readCredential(name string) string {
 	return strings.TrimSpace(string(data))
 }
 
-// newFlagSet 建一份各子命令共用的旗标集。输出丢弃:用法错误由本文件统一措辞,
-// 不让 flag 包自己印一遍。
+// newFlagSet builds the shared flag set for each subcommand. Output is discarded so
+// usage errors use this file's wording instead of the flag package printing its own copy.
 func newFlagSet(name string) (*flag.FlagSet, *string, *string) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -245,9 +250,10 @@ func newFlagSet(name string) (*flag.FlagSet, *string, *string) {
 	return fs, config, node
 }
 
-// checkNodeID 校验 --node。run 必须有节点(没有节点就定位不到状态文件与本机清单),
-// checklist 可省(省略即只看全局基线);非空则必须是合法节点 id —— 它会被拼进
-// 状态文件路径,含路径分隔符或 .. 的形状在这里就按用法错误拒掉。
+// checkNodeID validates --node. run requires a node (without one the state file and
+// local checklist cannot be located); checklist may omit it (meaning global baseline
+// only). A non-empty value must be a valid node id -- it is joined into the state file
+// path, so shapes containing path separators or .. are rejected as usage errors here.
 func checkNodeID(node string, required bool, stderr io.Writer) (int, bool) {
 	if node == "" {
 		if required {
@@ -263,7 +269,7 @@ func checkNodeID(node string, required bool, stderr io.Writer) (int, bool) {
 	return exitOK, true
 }
 
-// parseFlags 解析旗标并归并用法错误。-h/--help 是成功路径(打印用法到 stdout,退出 0)。
+// parseFlags parses flags and normalizes usage errors. -h/--help is a success path (print usage to stdout, exit 0).
 func parseFlags(fs *flag.FlagSet, argv []string, stdout, stderr io.Writer) (int, bool) {
 	if err := fs.Parse(argv); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

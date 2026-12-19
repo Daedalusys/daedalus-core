@@ -1,9 +1,11 @@
 package main
 
-// bootc 子命令的测试。全部用**假 bootc 可执行文件 + PATH 注入**驱动:
-// 本机与 CI 都不保证装了 bootc,而且真实 bootc switch/rollback 会改系统,
-// 绝不能出现在测试里。假实现把每次调用的参数追加一行到 marker 文件 ——
-// "闸门生效"的证据不是 mock 计数,而是"那条命令在生产里会留下的痕迹不存在"。
+// Tests for the bootc subcommand. All driven by a **fake bootc executable +
+// PATH injection**: neither the dev machine nor CI is guaranteed to have bootc,
+// and real bootc switch/rollback changes the system, so it must never appear in
+// tests. The fake appends one line per call's args to a marker file --
+// "the gate worked" is evidenced not by a mock count but by the absence of the
+// trace that command would have left in production.
 
 import (
 	"bytes"
@@ -19,8 +21,9 @@ import (
 
 const testDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
-// writeFakeBootc 写一个假 bootc 到临时目录,把它排到 PATH 最前面,返回
-// 调用记录文件路径。body 是该脚本除记录动作外的附加行为(stdout/stderr/退出码)。
+// writeFakeBootc writes a fake bootc into a temp dir, puts it first on PATH, and
+// returns the call record file path. body is extra behavior of the script beyond
+// recording (stdout/stderr/exit code).
 func writeFakeBootc(t *testing.T, body string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -33,7 +36,7 @@ func writeFakeBootc(t *testing.T, body string) string {
 	return marker
 }
 
-// bootcCalls 读假 bootc 的调用记录;文件不存在 = 一次都没跑,返回 nil。
+// bootcCalls reads the fake bootc call record; missing file = never ran, returns nil.
 func bootcCalls(t *testing.T, marker string) []string {
 	t.Helper()
 	data, err := os.ReadFile(marker)
@@ -46,7 +49,7 @@ func bootcCalls(t *testing.T, marker string) []string {
 	return strings.Split(strings.TrimRight(string(data), "\n"), "\n")
 }
 
-// assertBootcNotExecuted 断言假 bootc 一次都没被调用(marker 文件未生成或零行)。
+// assertBootcNotExecuted asserts the fake bootc was called zero times (marker file absent or zero lines).
 func assertBootcNotExecuted(t *testing.T, marker string) {
 	t.Helper()
 	if calls := bootcCalls(t, marker); len(calls) > 0 {
@@ -54,7 +57,7 @@ func assertBootcNotExecuted(t *testing.T, marker string) {
 	}
 }
 
-// stubBootcTimeout 把写操作/只读操作的超时缩短,供超时用例使用。
+// stubBootcTimeout shortens write/read timeouts for timeout cases.
 func stubBootcTimeout(t *testing.T, status, write time.Duration) {
 	t.Helper()
 	origStatus, origWrite := bootcStatusTimeout, bootcWriteTimeout
@@ -64,7 +67,7 @@ func stubBootcTimeout(t *testing.T, status, write time.Duration) {
 
 // ---------------------------------------------------------------- status ----
 
-// TestBootcStatusPassthrough:status 是只读,把 bootc 的 json 原样透传。
+// TestBootcStatusPassthrough: status is read-only and passes bootc's json through verbatim.
 func TestBootcStatusPassthrough(t *testing.T) {
 	writeFakeBootc(t, `echo '{"status":"ok","deployments":[{"id":"dep-1","booted":true}]}'
 `)
@@ -77,8 +80,9 @@ func TestBootcStatusPassthrough(t *testing.T) {
 	}
 }
 
-// TestBootcStatusAlwaysJSON:v1 只支持 json。用户不带 --json 时也必须按
-// `status --json` 调用 —— 否则输出格式随 bootc 版本漂移,前端无法依赖。
+// TestBootcStatusAlwaysJSON: v1 supports only json. Even without --json the user
+// must get a `status --json` call -- otherwise output format drifts with bootc
+// versions and frontends cannot depend on it.
 func TestBootcStatusAlwaysJSON(t *testing.T) {
 	marker := writeFakeBootc(t, `echo '{}'
 `)
@@ -92,8 +96,9 @@ func TestBootcStatusAlwaysJSON(t *testing.T) {
 	}
 }
 
-// TestBootcStatusPermissionHint:非 root 跑 status 时 bootc 可能报权限错误。
-// 这时必须给出可操作的 sudo 提示,而不是把 stderr 吞掉或静默退化成空结果。
+// TestBootcStatusPermissionHint: running status as non-root may make bootc report
+// a permission error. It must give an actionable sudo hint instead of swallowing
+// stderr or silently degrading to an empty result.
 func TestBootcStatusPermissionHint(t *testing.T) {
 	writeFakeBootc(t, `echo 'must be root' >&2
 exit 1
@@ -111,9 +116,9 @@ exit 1
 	}
 }
 
-// TestBootcStatusMissingBinary:bootc 不存在时报明确错误,不是静默成功。
+// TestBootcStatusMissingBinary: missing bootc reports a clear error, not silent success.
 func TestBootcStatusMissingBinary(t *testing.T) {
-	t.Setenv("PATH", t.TempDir()) // 空 PATH:bootc 一定找不到
+	t.Setenv("PATH", t.TempDir()) // empty PATH: bootc is definitely not found
 	var out, errb bytes.Buffer
 	if rc := cmdBootc(&out, &errb, []string{"status"}); rc == 0 {
 		t.Fatalf("bootc 缺失时应非零退出, got 0; stdout=%q", out.String())
@@ -123,8 +128,8 @@ func TestBootcStatusMissingBinary(t *testing.T) {
 	}
 }
 
-// TestBootcTimeouts:超时是硬约束(status 60s、switch/rollback 900s),不许被
-// `--yes` 或参数解析绕过。
+// TestBootcTimeouts: timeouts are hard constraints (status 60s, switch/rollback
+// 900s) and must not be bypassed by `--yes` or argument parsing.
 func TestBootcTimeouts(t *testing.T) {
 	if bootcStatusTimeout != 60*time.Second {
 		t.Errorf("status 超时 = %v, want 60s", bootcStatusTimeout)
@@ -134,8 +139,8 @@ func TestBootcTimeouts(t *testing.T) {
 	}
 }
 
-// TestBootcStatusTimeoutEnforced:超时必须真生效(exec.CommandContext),
-// 不能只是写在常量里当装饰。
+// TestBootcStatusTimeoutEnforced: the timeout must really take effect
+// (exec.CommandContext), not just sit in constants as decoration.
 func TestBootcStatusTimeoutEnforced(t *testing.T) {
 	stubBootcTimeout(t, 50*time.Millisecond, time.Second)
 	writeFakeBootc(t, `exec sleep 2
@@ -156,8 +161,8 @@ func TestBootcStatusTimeoutEnforced(t *testing.T) {
 
 // ---------------------------------------------------------------- switch ----
 
-// TestBootcSwitchWithoutYesDoesNothing:无 --yes 时只打印将执行什么,退出码 2,
-// 一条写命令都不执行(marker 证明)。
+// TestBootcSwitchWithoutYesDoesNothing: without --yes it only prints what would
+// run, exits 2, and executes no write command (marker proves it).
 func TestBootcSwitchWithoutYesDoesNothing(t *testing.T) {
 	marker := writeFakeBootc(t, "")
 	ref := "quay.io/daedalusys/daedalus-os:latest"
@@ -173,8 +178,8 @@ func TestBootcSwitchWithoutYesDoesNothing(t *testing.T) {
 	}
 }
 
-// TestBootcSwitchMissingDigest:digest 必填 —— 只给 tag 的切换等于"你看过 A、
-// 装的是 B"。缺 digest 直接拒绝,且不执行。
+// TestBootcSwitchMissingDigest: digest is required -- a tag-only switch means
+// "you inspected A, installed B". Missing digest is rejected outright without running.
 func TestBootcSwitchMissingDigest(t *testing.T) {
 	marker := writeFakeBootc(t, "")
 	var out, errb bytes.Buffer
@@ -190,15 +195,15 @@ func TestBootcSwitchMissingDigest(t *testing.T) {
 	}
 }
 
-// TestBootcSwitchInvalidDigest:digest 格式不对一律拒绝(仅接受
-// sha256:<64 位小写 hex>),不执行。
+// TestBootcSwitchInvalidDigest: any malformed digest is rejected (only
+// sha256:<64 lowercase hex> accepted), without running.
 func TestBootcSwitchInvalidDigest(t *testing.T) {
 	cases := []string{
-		"sha256:abc",                              // 太短
-		"sha256:" + strings.Repeat("A", 64),       // 大写 hex
-		strings.Repeat("0", 64),                   // 缺 sha256: 前缀
-		"sha512:" + strings.Repeat("0", 128),      // 算法不对
-		"sha256:" + strings.Repeat("0", 63) + "z", // 非 hex
+		"sha256:abc",                              // too short
+		"sha256:" + strings.Repeat("A", 64),       // uppercase hex
+		strings.Repeat("0", 64),                   // missing sha256: prefix
+		"sha512:" + strings.Repeat("0", 128),      // wrong algorithm
+		"sha256:" + strings.Repeat("0", 63) + "z", // not hex
 	}
 	for _, dg := range cases {
 		t.Run(dg, func(t *testing.T) {
@@ -216,8 +221,8 @@ func TestBootcSwitchInvalidDigest(t *testing.T) {
 	}
 }
 
-// TestBootcSwitchWithYesExecutes:--yes 时执行一次 `switch <ref>@<digest>`,
-// 随后再取一次 status 打印新部署 id(切换要有自证)。
+// TestBootcSwitchWithYesExecutes: --yes runs one `switch <ref>@<digest>`,
+// then fetches status again to print the new deployment id (a switch needs self-evidence).
 func TestBootcSwitchWithYesExecutes(t *testing.T) {
 	marker := writeFakeBootc(t, `if [ "$1" = status ]; then
   echo '{"deployments":[{"id":"dep-9","booted":true}]}'
@@ -244,8 +249,8 @@ fi
 	}
 }
 
-// TestBootcSwitchDigestEqualsForm:`--digest=<hex>` 等号写法同样生效(不接受
-// 就是给用户留坑,而这里放宽的只是写法,不是 digest 的必填性)。
+// TestBootcSwitchDigestEqualsForm: the `--digest=<hex>` equals form works too
+// (rejecting it would trap users; only the spelling is relaxed, not digest requirement).
 func TestBootcSwitchDigestEqualsForm(t *testing.T) {
 	marker := writeFakeBootc(t, "")
 	var out, errb bytes.Buffer
@@ -259,12 +264,12 @@ func TestBootcSwitchDigestEqualsForm(t *testing.T) {
 	}
 }
 
-// TestBootcSwitchRejectsExtraArgs:多给一个 ref 或未知旗标 → 用法错误,不执行。
+// TestBootcSwitchRejectsExtraArgs: an extra ref or unknown flag -> usage error, nothing runs.
 func TestBootcSwitchRejectsExtraArgs(t *testing.T) {
 	for _, argv := range [][]string{
 		{"switch", "quay.io/x/y:1", "quay.io/x/z:2", "--digest", testDigest, "--yes"},
 		{"switch", "quay.io/x/y:1", "--digest", testDigest, "--force"},
-		{"switch", "--digest", testDigest, "--yes"}, // 缺 ref
+		{"switch", "--digest", testDigest, "--yes"}, // missing ref
 	} {
 		t.Run(strings.Join(argv, " "), func(t *testing.T) {
 			marker := writeFakeBootc(t, "")
@@ -279,7 +284,7 @@ func TestBootcSwitchRejectsExtraArgs(t *testing.T) {
 
 // -------------------------------------------------------------- rollback ----
 
-// TestBootcRollbackWithoutYesDoesNothing:回滚同样要 --yes,否则只打印计划。
+// TestBootcRollbackWithoutYesDoesNothing: rollback also requires --yes, otherwise only prints the plan.
 func TestBootcRollbackWithoutYesDoesNothing(t *testing.T) {
 	marker := writeFakeBootc(t, "")
 	var out, errb bytes.Buffer
@@ -293,8 +298,9 @@ func TestBootcRollbackWithoutYesDoesNothing(t *testing.T) {
 	}
 }
 
-// TestBootcRollbackWithYesExecutes:--yes 时执行一次 rollback,随后再取一次
-// status 打印新部署 id —— 否则用户无法判断"回滚成功"还是"命令返回 0 但没动"。
+// TestBootcRollbackWithYesExecutes: with --yes runs one rollback, then fetches
+// status again to print the new deployment id -- otherwise a user cannot tell
+// "rollback succeeded" from "command returned 0 but did nothing".
 func TestBootcRollbackWithYesExecutes(t *testing.T) {
 	marker := writeFakeBootc(t, `if [ "$1" = status ]; then
   echo '{"deployments":[{"id":"dep-0","booted":true}]}'
@@ -313,8 +319,9 @@ fi
 	}
 }
 
-// TestBootcRollbackStatusUnreadableStillSucceeds:写操作成功但自证读不到 → 仍
-// 算成功(不把读失败当写失败),但必须明说"读不到部署,建议人工确认"。
+// TestBootcRollbackStatusUnreadableStillSucceeds: write succeeded but self-evidence
+// cannot be read -> still counts as success (a read failure is not a write failure),
+// but it must explicitly say "cannot read deployment, manual confirmation recommended".
 func TestBootcRollbackStatusUnreadableStillSucceeds(t *testing.T) {
 	writeFakeBootc(t, `if [ "$1" = status ]; then
   echo 'status exploded' >&2
@@ -330,7 +337,7 @@ fi
 	}
 }
 
-// TestBootcRollbackRejectsExtraArgs:rollback 不接受位置参数或未知旗标。
+// TestBootcRollbackRejectsExtraArgs: rollback accepts neither positional args nor unknown flags.
 func TestBootcRollbackRejectsExtraArgs(t *testing.T) {
 	for _, argv := range [][]string{
 		{"rollback", "dep-1"},
@@ -347,9 +354,9 @@ func TestBootcRollbackRejectsExtraArgs(t *testing.T) {
 	}
 }
 
-// ------------------------------------------------------------ 分发与帮助 ----
+// ------------------------------------------------- Dispatch and help ----------
 
-// TestBootcUnknownSubcommand:未知子命令是用法错误(退出码 2),且不执行。
+// TestBootcUnknownSubcommand: unknown subcommand is a usage error (exit 2) and executes nothing.
 func TestBootcUnknownSubcommand(t *testing.T) {
 	marker := writeFakeBootc(t, "")
 	var out, errb bytes.Buffer
@@ -357,13 +364,13 @@ func TestBootcUnknownSubcommand(t *testing.T) {
 		t.Fatalf("rc=%d, want %d", rc, exitUsage)
 	}
 	assertBootcNotExecuted(t, marker)
-	// 帮助文本必须写明 digest 是 switch 的必填项(用户第一现场就在这里)。
+	// Help text must state digest is required for switch (this is the user's first encounter).
 	if !strings.Contains(errb.String(), "--digest") {
 		t.Errorf("帮助文本应说明 switch 必须带 --digest, got %q", errb.String())
 	}
 }
 
-// TestBootcNoArgsPrintsUsage:无子命令 → 用法错误 + 帮助。
+// TestBootcNoArgsPrintsUsage: no subcommand -> usage error + help.
 func TestBootcNoArgsPrintsUsage(t *testing.T) {
 	var out, errb bytes.Buffer
 	if rc := cmdBootc(&out, &errb, nil); rc != exitUsage {
@@ -376,7 +383,7 @@ func TestBootcNoArgsPrintsUsage(t *testing.T) {
 	}
 }
 
-// TestBootcHelpIsOK:`bootc --help` 打到 stdout 且退出码 0(与宿主其它子命令一致)。
+// TestBootcHelpIsOK: `bootc --help` prints to stdout and exits 0 (consistent with host's other subcommands).
 func TestBootcHelpIsOK(t *testing.T) {
 	var out, errb bytes.Buffer
 	if rc := cmdBootc(&out, &errb, []string{"--help"}); rc != exitOK {
@@ -387,10 +394,11 @@ func TestBootcHelpIsOK(t *testing.T) {
 	}
 }
 
-// -------------------------------------------------------------- 退出码与审计 ----
+// ------------------------------------------------- Exit codes and audit -------
 
-// TestBootcWriteExitCodePassesThrough:bootc 自己失败时透传其退出码(不是一律
-// 归并为 1),否则脚本侧无法区分"用法错误"与"运行失败"。
+// TestBootcWriteExitCodePassesThrough: when bootc itself fails, its exit code is
+// passed through (not collapsed to 1), otherwise scripts cannot distinguish "usage
+// error" from "runtime failure".
 func TestBootcWriteExitCodePassesThrough(t *testing.T) {
 	writeFakeBootc(t, `exit 3
 `)
@@ -400,8 +408,9 @@ func TestBootcWriteExitCodePassesThrough(t *testing.T) {
 	}
 }
 
-// TestBootcRunDispatchAndAudit:run() 必须把 bootc 分派进 cmdBootc,并落一条
-// host_bootc 审计(写操作是可追溯的特权动作,拒绝也要留痕)。
+// TestBootcRunDispatchAndAudit: run() must dispatch bootc to cmdBootc and write a
+// host_bootc audit entry (write operations are traceable privileged actions; denials
+// also leave a trace).
 func TestBootcRunDispatchAndAudit(t *testing.T) {
 	marker := writeFakeBootc(t, "")
 	logPath := filepath.Join(t.TempDir(), "audit.jsonl")
@@ -419,7 +428,7 @@ func TestBootcRunDispatchAndAudit(t *testing.T) {
 	}
 }
 
-// TestBootcStatusRejectsUnknownFlags:status 只接受 --json;别的旗标是用法错误。
+// TestBootcStatusRejectsUnknownFlags: status accepts only --json; any other flag is a usage error.
 func TestBootcStatusRejectsUnknownFlags(t *testing.T) {
 	marker := writeFakeBootc(t, "")
 	var out, errb bytes.Buffer
@@ -429,8 +438,9 @@ func TestBootcStatusRejectsUnknownFlags(t *testing.T) {
 	assertBootcNotExecuted(t, marker)
 }
 
-// TestExtractBootedDeployment:自证只取稳定字段 —— deployments 里 booted=true 的
-// id,退路是 status.booted.image。解析失败返回空串(由调用方转成提示),不 panic。
+// TestExtractBootedDeployment: self-evidence takes only stable fields -- the id
+// with booted=true in deployments, fallback status.booted.image. Parse failure returns
+// empty string (caller turns it into a hint), no panic.
 func TestExtractBootedDeployment(t *testing.T) {
 	cases := []struct {
 		name string
@@ -454,7 +464,7 @@ func TestExtractBootedDeployment(t *testing.T) {
 	}
 }
 
-// TestBootcSubcommandList:帮助里列出的子命令必须与分发实现一致(防漂移)。
+// TestBootcSubcommandList: subcommands listed in help must match dispatch (drift guard).
 func TestBootcSubcommandList(t *testing.T) {
 	want := []string{"status", "switch", "rollback"}
 	if !slices.Equal(bootcSubcommands, want) {
