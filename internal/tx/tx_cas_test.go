@@ -1,7 +1,9 @@
-// CAS(比较并写回)回归测试:证明"两个进程各持一份日志快照"不再互相覆盖。
-// 这些用例在 CAS 落地前是**绿的假象** —— flock 只串行化写的瞬间,后写者会静默
-// 覆盖前写者(read-modify-write 丢写),状态机看起来推进了,盘上权威却已丢失。
-// 全部经 t.Setenv("DAEDALUS_TX_DIR", t.TempDir()) 隔离,绝不触碰真实系统路径。
+// CAS (compare-and-swap) regression tests: prove that "two processes each holding a
+// log snapshot" can no longer overwrite each other. Before CAS these cases were a
+// **false green** — flock only serialized the write instant, so the later writer
+// silently overwrote the earlier one (read-modify-write lost update); the state
+// machine appeared to advance while authority on disk was already lost.
+// All isolated via t.Setenv("DAEDALUS_TX_DIR", t.TempDir()); real system paths are never touched.
 package tx
 
 import (
@@ -13,9 +15,10 @@ import (
 	"testing"
 )
 
-// TestTx_CAS_StaleTerminalWriteRejected 复现被报告的那条序列:
-// apply 进程 MarkApplying 后,resolve 进程判 failed,apply 进程的 MarkApplied
-// 必须被拒(旧实现返回 nil 且把盘上终态改回 applied)。
+// TestTx_CAS_StaleTerminalWriteRejected reproduces the reported sequence:
+// after the apply process MarkApplying, the resolve process marks failed, and the
+// apply process's MarkApplied must be rejected (the old implementation returned nil
+// and rewrote the on-disk terminal state back to applied).
 func TestTx_CAS_StaleTerminalWriteRejected(t *testing.T) {
 	dir := useTxDir(t)
 	tx := mustBegin(t)
@@ -39,7 +42,7 @@ func TestTx_CAS_StaleTerminalWriteRejected(t *testing.T) {
 	if err := applier.MarkApplied(); !errors.Is(err, ErrConcurrentModify) {
 		t.Fatalf("迟到的 applied 写回必须撞 ErrConcurrentModify,实得: %v", err)
 	}
-	// Then:盘上终态仍是 failed,内存态已回退(不分叉)。
+	// Then: the on-disk terminal state is still failed and the in-memory state rolled back (no divergence).
 	if got := journalStatus(t, dir, tx.ID); got != string(StatusFailed) {
 		t.Fatalf("盘上终态被覆盖: %s(want %s)", got, StatusFailed)
 	}
@@ -48,8 +51,9 @@ func TestTx_CAS_StaleTerminalWriteRejected(t *testing.T) {
 	}
 }
 
-// TestTx_CAS_ExactlyOneWinnerPerBaseline 同一份基线的两个快照并发推进,
-// 恰有一个写回成功;败者拿到 ErrConcurrentModify 而非静默丢写。
+// TestTx_CAS_ExactlyOneWinnerPerBaseline advances two snapshots of the same baseline
+// concurrently: exactly one write-back succeeds; losers get ErrConcurrentModify instead
+// of silently losing writes.
 func TestTx_CAS_ExactlyOneWinnerPerBaseline(t *testing.T) {
 	useTxDir(t)
 	tx := mustBegin(t)
@@ -92,8 +96,9 @@ func TestTx_CAS_ExactlyOneWinnerPerBaseline(t *testing.T) {
 	}
 }
 
-// TestTx_Save_DetectsExternalTampering 持快照期间日志被外部改写(合法的新内容、
-// 损坏的半截 JSON、被清空)三类都必须拒绝覆盖,且拒绝发生在截断之前。
+// TestTx_Save_DetectsExternalTampering: while a snapshot is held, the log is rewritten
+// externally (valid new content, torn JSON, or truncated) — all three must refuse to
+// overwrite, and refusal happens before truncation.
 func TestTx_Save_DetectsExternalTampering(t *testing.T) {
 	dir := useTxDir(t)
 	path := func(id string) string { return filepath.Join(dir, id+".json") }
@@ -149,15 +154,16 @@ func TestTx_Save_DetectsExternalTampering(t *testing.T) {
 		if err := loaded.MarkApplying(); !errors.Is(err, ErrJournalCorrupt) {
 			t.Fatalf("空日志必须命中 ErrJournalCorrupt,实得: %v", err)
 		}
-		// 拒绝不得把内存态留在与盘不一致的位置。
+		// Refusal must not leave in-memory state out of sync with disk.
 		if loaded.Status != StatusProposed {
 			t.Fatalf("写失败后内存态未回退: %s", loaded.Status)
 		}
 	})
 }
 
-// TestTx_Save_RequiresBaseline 无基线的内存事务(未经 Begin/Load 得到)绝不允许
-// 覆盖盘上既有日志 —— 少了这道门,构造出来的裸 Transaction 就是绕过 CAS 的后门。
+// TestTx_Save_RequiresBaseline: an in-memory transaction without a baseline (not
+// obtained via Begin/Load) must never overwrite an existing on-disk log — without
+// this gate a bare constructed Transaction would be a CAS-bypass backdoor.
 func TestTx_Save_RequiresBaseline(t *testing.T) {
 	dir := useTxDir(t)
 	tx := mustBegin(t)
@@ -174,7 +180,8 @@ func TestTx_Save_RequiresBaseline(t *testing.T) {
 	}
 }
 
-// TestTx_CAS_ReloadResumesWrite CAS 是拒绝而非死锁:重新 Load 即可拿到新基线续写。
+// TestTx_CAS_ReloadResumesWrite: CAS refuses rather than deadlocks — reloading gets a
+// fresh baseline and writes can resume.
 func TestTx_CAS_ReloadResumesWrite(t *testing.T) {
 	dir := useTxDir(t)
 	tx := mustBegin(t)

@@ -1,8 +1,11 @@
-// Package patrol 实现巡检子系统:清单模型、发现模型、跨轮状态、变化四分类,
-// 把一台机器的只读工具面开给 AI 客户端的一轮 MCP 网关,以及一轮的编排。
+// Package patrol implements the patrol subsystem: checklist model, finding model,
+// cross-round state, four-way change classification, a one-round MCP gateway exposing
+// a machine's read-only tool surface to an AI client, and round orchestration.
 //
-// 网关在同一进程内开回环 HTTP 监听;一轮编排(round.go)会 exec AI 客户端并读轮次目录。
-// SMTP 传输仍由装配层提供 —— 本包只把变化渲染成邮件,不解析也不验证投递参数。
+// The gateway listens on loopback HTTP within the same process; round orchestration
+// (round.go) execs the AI client and reads the round directory.
+// SMTP transport is still provided by the wiring layer — this package only renders
+// changes into email and neither parses nor validates delivery parameters.
 package patrol
 
 import (
@@ -15,23 +18,25 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// 严重级词表。模型只能上调不能下调,四分类判恶化时按 info < warning < critical 比较。
+// Severity vocabulary. The model may raise but not lower severity; worsening classification compares info < warning < critical.
 const (
 	SeverityInfo     = "info"
 	SeverityWarning  = "warning"
 	SeverityCritical = "critical"
 )
 
-// itemIDPattern 是清单项 id 的形状。id 是跨轮去重与邮件分组的唯一依据,
-// 形状放宽会让「同一项换了写法」被当成新发现。
+// itemIDPattern is the shape of a checklist item id. id is the sole basis for cross-round
+// dedup and email grouping; loosening the shape would treat "the same item spelled
+// differently" as a new finding.
 var itemIDPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
-// nodeIDPattern 是节点 id 的白名单。状态文件按 <node>.json 落盘,id 里出现路径分隔符
-// 或 ".." 就会把路径拼到目录之外。
+// nodeIDPattern is the node id allowlist. State files are written as <node>.json; a path
+// separator or ".." in the id would splice the path outside the directory.
 var nodeIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
-// ValidNodeID 判断节点 id 能否安全用作路径的一段。空 id 不是节点标识 ——
-// 需要「全局视图」的调用方自行用空字符串走 ChecklistFor,不要把它当节点名。
+// ValidNodeID reports whether a node id is safe to use as a path segment. An empty id is
+// not a node identifier — callers needing a "global view" pass an empty string to
+// ChecklistFor themselves; do not treat it as a node name.
 func ValidNodeID(id string) bool {
 	if id == "" || id == "." || id == ".." {
 		return false
@@ -39,10 +44,12 @@ func ValidNodeID(id string) bool {
 	return nodeIDPattern.MatchString(id)
 }
 
-// Item 是一条巡检清单项。
+// Item is one patrol checklist item.
 //
-// Tools 只是提示级信息(写进提示词,告诉模型这一项建议用哪些工具),不是强制白名单:
-// 强制「某一项只能用某几个工具」需要「模型当前在做哪一项」的额外协议,本轮不做。
+// Tools is hint-level information only (written into the prompt to suggest which tools
+// this item uses), not an enforced allowlist: enforcing "a given item may only use
+// certain tools" would need an extra protocol for "which item the model is currently
+// on" — out of scope this round.
 type Item struct {
 	ID       string   `json:"id"`
 	Prompt   string   `json:"prompt"`
@@ -51,18 +58,18 @@ type Item struct {
 	Enabled  bool     `json:"enabled"`
 }
 
-// Checklist 是某个节点视角下合并后的清单。
+// Checklist is the merged checklist from the perspective of a node.
 type Checklist struct {
 	Items []Item `json:"items"`
 }
 
-// AIClientConfig 是 [patrol.ai_client] 段:换 AI 客户端只改命令,不改代码。
+// AIClientConfig is the [patrol.ai_client] section: swapping the AI client changes only the command, not the code.
 type AIClientConfig struct {
 	Command []string `json:"command"`
 }
 
-// SMTPConfig 是 [patrol.smtp] 段:只放投递参数。凭据走 systemd LoadCredential,
-// 不进配置文件。
+// SMTPConfig is the [patrol.smtp] section: delivery parameters only. Credentials come
+// via systemd LoadCredential and never enter the config file.
 type SMTPConfig struct {
 	Host     string   `json:"host"`
 	Port     int      `json:"port"`
@@ -71,7 +78,7 @@ type SMTPConfig struct {
 	StartTLS bool     `json:"starttls"`
 }
 
-// PatrolConfig 是 [patrol] 段:调度与外部依赖的运行参数。
+// PatrolConfig is the [patrol] section: scheduling and external-dependency runtime parameters.
 type PatrolConfig struct {
 	Interval    string         `json:"interval"`
 	NodeTimeout string         `json:"node_timeout"`
@@ -79,15 +86,16 @@ type PatrolConfig struct {
 	SMTP        SMTPConfig     `json:"smtp"`
 }
 
-// Config 是巡检配置的完整形态:运行参数 + 全局清单 + 每个节点的合并视图。
+// Config is the complete patrol config shape: runtime parameters + global checklist + per-node merged view.
 type Config struct {
 	Patrol PatrolConfig
 	Global Checklist
 	Nodes  map[string]Checklist
 }
 
-// ChecklistFor 返回某节点视角的清单(拷贝:Config 是只读快照)。未知节点不是错误:
-// 它只是没有专属项,退回全局基线即可。
+// ChecklistFor returns the checklist from a node's perspective (a copy: Config is a
+// read-only snapshot). An unknown node is not an error: it just has no node-specific
+// items and falls back to the global baseline.
 func (c Config) ChecklistFor(nodeID string) Checklist {
 	if nodeID == "" {
 		return copyChecklist(c.Global)
@@ -98,7 +106,8 @@ func (c Config) ChecklistFor(nodeID string) Checklist {
 	return copyChecklist(c.Global)
 }
 
-// copyChecklist 连同每项的 Tools 一起复制:调用方改了拿到的清单,不该回写进 Config。
+// copyChecklist copies each item's Tools too: callers mutating the returned checklist
+// must not write back into Config.
 func copyChecklist(c Checklist) Checklist {
 	items := make([]Item, len(c.Items))
 	for i, it := range c.Items {
@@ -110,7 +119,7 @@ func copyChecklist(c Checklist) Checklist {
 	return Checklist{Items: items}
 }
 
-// EnabledItems 过滤掉停用项:清单是配置,跑不跑看开关。
+// EnabledItems filters out disabled items: the checklist is config, the switch decides whether to run.
 func EnabledItems(items []Item) []Item {
 	out := make([]Item, 0, len(items))
 	for _, it := range items {
@@ -121,8 +130,9 @@ func EnabledItems(items []Item) []Item {
 	return out
 }
 
-// LoadChecklist 读配置并返回某节点视角的合并清单 —— 一轮巡检的输入。
-// nodeID 为空表示只要全局基线;非空则必须是合法节点 id(它会被拼进状态文件路径)。
+// LoadChecklist reads the config and returns the merged checklist for a node — the input
+// to one patrol round. Empty nodeID means global baseline only; non-empty must be a valid
+// node id (it gets spliced into state file paths).
 func LoadChecklist(path, nodeID string) (Checklist, error) {
 	if nodeID != "" && !ValidNodeID(nodeID) {
 		return Checklist{}, fmt.Errorf("节点 id %q 非法(只允许字母、数字与 . _ -)", nodeID)
@@ -134,10 +144,10 @@ func LoadChecklist(path, nodeID string) (Checklist, error) {
 	return cfg.ChecklistFor(nodeID), nil
 }
 
-// LoadConfig 严格解析配置文件:未知键、非法项一律报错。
+// LoadConfig strictly parses the config file: unknown keys and invalid items are errors.
 //
-// 清单解析 fail-closed —— 坏配置必须让本轮巡检整体失败,不静默丢项:
-// 悄悄少跑一项检查,比报警更难发现。
+// Checklist parsing is fail-closed — a bad config must fail the whole round instead of
+// silently dropping items: quietly skipping one check is harder to notice than an alert.
 func LoadConfig(path string) (Config, error) {
 	var raw rawFile
 	md, err := toml.DecodeFile(path, &raw)
@@ -159,7 +169,7 @@ func LoadConfig(path string) (Config, error) {
 
 	nodes := make(map[string]Checklist, len(raw.Node))
 	for nodeID, sec := range raw.Node {
-		// 节点键会被拼进状态文件路径,和请求侧的 --node 走同一条白名单。
+		// Node keys get spliced into state file paths, so they use the same allowlist as request-side --node.
 		if !ValidNodeID(nodeID) {
 			return Config{}, fmt.Errorf("巡检配置 %s 的节点键 %q 非法(只允许字母、数字与 . _ -)", path, nodeID)
 		}
@@ -188,8 +198,9 @@ func LoadConfig(path string) (Config, error) {
 	}, nil
 }
 
-// decodeError 给解码失败补一句最容易撞上的写法提示:清单项必须是数组表,
-// 单表写法 [node.<id>.checklist.item] 只放得下一项也解析不了。
+// decodeError adds a hint for the most easily hit syntax when decoding fails: checklist
+// items must be an array of tables; the single-table form [node.<id>.checklist.item] can
+// hold only one item and does not parse.
 func decodeError(path string, err error) error {
 	msg := fmt.Sprintf("解析巡检配置 %s 失败: %v", path, err)
 	if strings.Contains(err.Error(), "incompatible types") {
@@ -198,8 +209,9 @@ func decodeError(path string, err error) error {
 	return errors.New(msg)
 }
 
-// rawItem 用指针区分「本机段没声明这个字段」与「声明为空」:
-// 前者继承全局值,后者是坏配置(如 prompt = "")。
+// rawItem uses pointers to distinguish "this node section did not declare the field"
+// from "declared empty": the former inherits the global value, the latter is a bad
+// config (e.g. prompt = "").
 type rawItem struct {
 	ID       string    `toml:"id"`
 	Prompt   *string   `toml:"prompt"`
@@ -235,17 +247,18 @@ type rawPatrol struct {
 	SMTP        rawSMTP     `toml:"smtp"`
 }
 
-// rawFile 是配置文件的内存形态。所有字段都显式声明,未知键才会落进
-// md.Undecoded() 被拒。
+// rawFile is the in-memory shape of the config file. All fields are declared explicitly
+// so unknown keys land in md.Undecoded() and are rejected.
 type rawFile struct {
 	Patrol    rawPatrol          `toml:"patrol"`
 	Checklist rawChecklist       `toml:"checklist"`
 	Node      map[string]rawNode `toml:"node"`
 }
 
-// mergeItems 把本机专属项并进全局基线:同 id 逐字段覆盖(只覆盖本机段显式声明的字段),
-// 不同 id 追加到末尾。两段各自的 id 唯一性先查 —— 同一段里写两遍同名项是坏配置,
-// 而不是覆盖。
+// mergeItems merges node-specific items into the global baseline: same id overlays field
+// by field (only fields explicitly declared in the local section), different ids append
+// at the end. ID uniqueness is checked per section first — writing the same item twice in
+// one section is a bad config, not an override.
 func mergeItems(base, local []rawItem) ([]Item, error) {
 	for _, side := range []struct {
 		name  string
@@ -269,7 +282,8 @@ func mergeItems(base, local []rawItem) ([]Item, error) {
 	return toItems(merged)
 }
 
-// overlay 把本机项显式声明的字段盖到基线上;没声明的字段沿用基线值。
+// overlay applies the fields explicitly declared by a local item onto the baseline;
+// undeclared fields keep the baseline value.
 func overlay(base, local rawItem) rawItem {
 	out := base
 	if local.Prompt != nil {
@@ -298,7 +312,7 @@ func checkUniqueIDs(items []rawItem, scope string) error {
 	return nil
 }
 
-// toItems 把合并后的原始项转成对外模型,顺带做完语义校验。
+// toItems converts the merged raw items into the public model and validates semantics along the way.
 func toItems(raw []rawItem) ([]Item, error) {
 	items := make([]Item, 0, len(raw))
 	for _, it := range raw {
@@ -320,7 +334,7 @@ func toItems(raw []rawItem) ([]Item, error) {
 			return nil, fmt.Errorf("清单项 %q 的 severity %q 不在 {%s, %s, %s} 里",
 				it.ID, severity, SeverityInfo, SeverityWarning, SeverityCritical)
 		}
-		// 省略 enabled 即启用:清单项的默认姿态是「跑」。
+		// Omitting enabled means enabled: checklist items default to "on".
 		enabled := true
 		if it.Enabled != nil {
 			enabled = *it.Enabled

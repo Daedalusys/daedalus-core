@@ -1,7 +1,9 @@
-// notify.go 把一轮变化渲染成邮件并决定发不发。
+// notify.go renders one round's changes into email and decides whether to send.
 //
-// 只有「新增 / 恶化 / 恢复」值得打扰人:持续项不进邮件,没有这三类时连一封都不发。
-// 正文里的证据一律照抄工具返回原文 —— 邮件是给人核对事实的,不是给模型复述的。
+// Only added / worsened / recovered are worth disturbing a human: ongoing items never enter
+// mail, and when none of the three exist, not even one message is sent.
+// Evidence in the body is copied verbatim from tool output — email is for humans to verify
+// facts, not for the model to paraphrase.
 package patrol
 
 import (
@@ -11,28 +13,31 @@ import (
 	"strings"
 )
 
-// Sender 是邮件投递面,mailer.Sender 满足它。声明成接口是为了让本包不依赖具体
-// 传输实现(SMTP 参数由装配层持有),测试里可以用一个函数替代。
+// Sender is the mail delivery surface; mailer.Sender satisfies it. Declared as an interface so
+// this package does not depend on a concrete transport (SMTP parameters are held by the wiring
+// layer) and tests can substitute a function.
 type Sender interface {
 	Send(ctx context.Context, subject, body string) error
 }
 
-// Notify 在本轮有变化时发一封信,返回投递错误(不吞)。
+// Notify sends one message when this round has changes and returns the delivery error (never swallowed).
 //
-// 节点从发现里取:一轮变化都属于同一台机器,调用方不必另传一个可能与发现不符的名字。
+// The node is taken from the findings: all changes in one round belong to the same machine, so the
+// caller need not pass a name that could disagree with them.
 func Notify(changes Changes, send func(subject, body string) error) error {
 	subject, body := FormatMail(nodeOf(changes), changes)
 	if subject == "" {
 		return nil
 	}
 	if send == nil {
-		// 装配漏了投递面时,最坏的结果不是漏发而是 panic 让整轮状态回滚。
+		// If the wiring forgot the delivery function, the worst case is not a missed mail but a panic rolling back the whole round's state.
 		return errors.New("巡检有变化,但没有装配邮件投递函数")
 	}
 	return send(subject, body)
 }
 
-// FormatMail 渲染主题与正文;没有三类变化时返回两个空串,这一个信号就代表「不发信」。
+// FormatMail renders subject and body; when none of the three change categories exists it returns two
+// empty strings, and that single signal means "send nothing".
 func FormatMail(node string, changes Changes) (subject, body string) {
 	added, worsened, recovered := len(changes.Added), len(changes.Worsened), len(changes.Recovered)
 	if added+worsened+recovered == 0 {
@@ -53,7 +58,8 @@ func FormatMail(node string, changes Changes) (subject, body string) {
 	return subject, b.String()
 }
 
-// writeGroup 写一组发现。空组整段省略:标题只在有内容时出现,免得正文全是空小节。
+// writeGroup writes one group of findings. Empty groups are omitted entirely: headings appear only
+// with content, so the body never consists of empty sections.
 func writeGroup(b *strings.Builder, title string, findings []Finding) {
 	if len(findings) == 0 {
 		return
@@ -77,8 +83,8 @@ func writeGroup(b *strings.Builder, title string, findings []Finding) {
 	}
 }
 
-// nodeOf 按组顺序取第一条发现所属节点。三类都为空时返回空串 —— 调用方拿到空串
-// 也只会得到空邮件,不构成误发。
+// nodeOf takes the node of the first finding in group order. Returns "" when all three
+// categories are empty — callers getting "" only produce an empty mail, so it cannot mis-send.
 func nodeOf(changes Changes) string {
 	for _, group := range [][]Finding{changes.Added, changes.Worsened, changes.Recovered} {
 		for _, f := range group {

@@ -1,7 +1,7 @@
-// finding.go 定义发现模型与跨轮变化四分类。
+// finding.go defines the finding model and four-way cross-round change classification.
 //
-// 身份 invariant:一条清单项在同一节点上同一时刻只有一条活跃发现,身份 = (node, item_id);
-// 去重与邮件分组都靠它,不靠模型措辞。
+// Identity invariant: a checklist item on a node has at most one active finding at a time;
+// identity = (node, item_id); dedup and email grouping rely on it, not on model wording.
 package patrol
 
 import (
@@ -9,14 +9,15 @@ import (
 	"strings"
 )
 
-// 发现状态词表。problem 是「这一项有问题」,ok 是「这一轮看过,没问题」。
+// Finding status vocabulary. problem means "this item has a problem"; ok means "checked this round, no problem".
 const (
 	StatusProblem = "problem"
 	StatusOK      = "ok"
 )
 
-// Evidence 是一次工具调用的原文证据。Input 是调用参数的 JSON 文本、Output 是工具返回原文;
-// 证据只接受原文,模型没有改写权 —— 否则「证据」就成了模型自己的转述。
+// Evidence is the verbatim evidence of one tool call. Input is the call arguments' JSON
+// text, Output is the tool's raw output; evidence accepts verbatim text only — the model
+// has no rewrite authority, otherwise "evidence" would be the model's own paraphrase.
 type Evidence struct {
 	Tool       string `json:"tool"`
 	Input      string `json:"input"`
@@ -24,7 +25,7 @@ type Evidence struct {
 	ReturnCode int    `json:"returncode"`
 }
 
-// Finding 是一轮巡检里某个清单项的发现。
+// Finding is the finding for one checklist item in one patrol round.
 type Finding struct {
 	Node     string     `json:"node"`
 	ItemID   string     `json:"item_id"`
@@ -34,13 +35,15 @@ type Finding struct {
 	Evidence []Evidence `json:"evidence,omitempty"`
 }
 
-// oneLine 把多行文本压成一行。摘要要拼进邮件的一行一个 bullet,换行会把一条发现
-// 撕成两段;证据不能这样处理 —— 证据必须是对端原文,由调用方保证。
+// oneLine flattens multi-line text into one line. Summaries are rendered into one bullet
+// per finding in email, where a newline would split one finding into two; evidence must
+// not be treated this way — evidence must be the peer's verbatim text, guaranteed by the caller.
 func oneLine(s string) string {
 	return strings.NewReplacer("\r\n", "; ", "\n", "; ", "\r", "; ").Replace(s)
 }
 
-// Changes 是一轮巡检相对上一轮的变化。前三类才是「变化」,持续项不进邮件。
+// Changes is the change of a patrol round relative to the previous one. Only the first
+// three categories count as "changes"; ongoing items never enter email.
 type Changes struct {
 	Added     []Finding `json:"added"`
 	Worsened  []Finding `json:"worsened"`
@@ -48,15 +51,19 @@ type Changes struct {
 	Ongoing   []Finding `json:"ongoing"`
 }
 
-// Classify 把本轮发现与上一轮的活跃状态比对成四类。
+// Classify compares this round's findings with the previous round's active state into
+// four categories.
 //
-// prev 的键是 item_id(状态文件按节点分文件存放);两侧都带 node 时节点不同即不同身份,
-// 因此跨节点混用同一个 map 也不会把两台机器的同名项串成一条。
-// 本轮状态除了明确的 ok 都按「有问题」处理(fail-closed:未知状态不能算正常);
-// 恢复条目带上一轮的发现 —— 邮件要说明「之前报的是什么,现在没了」。
+// prev is keyed by item_id (state files are stored per node); when both sides carry a node,
+// different nodes mean different identities, so mixing nodes in one map cannot merge
+// same-named items across machines.
+// Every current-round status other than explicit ok is treated as "problem" (fail-closed:
+// an unknown status is not normal); recovered entries carry the previous round's finding —
+// the email must say "what was reported before, now gone".
 //
-// cur 的 item_id 必须唯一:唯一性由 ReadFindings 在入口拒重复来保证,本函数不做
-// 二次归并 —— 静默归并会把「上游把同一项报了两遍」这个真问题藏起来。
+// cur's item_id values must be unique: ReadFindings guarantees uniqueness by rejecting
+// duplicates at entry, and this function does no second merge — silently merging would hide
+// the real problem of "upstream reported the same item twice".
 func Classify(prev map[string]Finding, cur []Finding) Changes {
 	var ch Changes
 	matched := make(map[string]struct{}, len(cur))
@@ -65,7 +72,7 @@ func Classify(prev map[string]Finding, cur []Finding) Changes {
 		old, ok := activePrev(prev, f)
 		switch {
 		case !isProblem(f):
-			// 本轮判正常:上一轮有活跃问题才算恢复,否则这一项本来就没变化。
+			// Current round reports normal: recovered only if there was an active problem last round; otherwise unchanged.
 			if ok {
 				ch.Recovered = append(ch.Recovered, old)
 				matched[f.ItemID] = struct{}{}
@@ -76,14 +83,14 @@ func Classify(prev map[string]Finding, cur []Finding) Changes {
 			ch.Worsened = append(ch.Worsened, f)
 			matched[f.ItemID] = struct{}{}
 		default:
-			// 严重级持平或下调都归持续;下调以条目自身的严重级呈现,不算恶化也不算恢复。
+			// Same or lower severity is ongoing; a downgrade is rendered with the item's own severity and counts as neither worsened nor recovered.
 			ch.Ongoing = append(ch.Ongoing, f)
 			matched[f.ItemID] = struct{}{}
 		}
 	}
 
-	// 上一轮的活跃项本轮压根没出现(模型没再报它)同样算恢复。
-	// 按 id 排序,保证同一份输入产出同一份结果。
+	// Previous active items that did not appear this round (the model stopped reporting them) also count as recovered.
+	// Sort by id so the same input always yields the same output.
 	ids := make([]string, 0, len(prev))
 	for id := range prev {
 		ids = append(ids, id)
@@ -101,11 +108,12 @@ func Classify(prev map[string]Finding, cur []Finding) Changes {
 	return ch
 }
 
-// ActiveFindings 从一轮的发现里挑出活跃项(状态不是 ok),键是 item_id。
-// 这是落进状态文件、供下一轮比对的形状:ok 项不进状态,它们下轮再出问题算新增。
+// ActiveFindings picks the active items from one round's findings (status not ok), keyed by item_id.
+// This is the shape persisted into the state file for the next round's comparison: ok items are not
+// stored, so if they become problems next round they count as added.
 //
-// cur 的 item_id 必须唯一(由 ReadFindings 保证):这里的后写覆盖只是取最后一条,
-// 不是归并策略 —— 重复在入口就被拒了。
+// cur's item_id values must be unique (guaranteed by ReadFindings): the last-write-wins here only
+// means taking the last entry, not a merge policy — duplicates are rejected at entry.
 func ActiveFindings(cur []Finding) map[string]Finding {
 	st := make(map[string]Finding, len(cur))
 	for _, f := range cur {
@@ -116,11 +124,13 @@ func ActiveFindings(cur []Finding) map[string]Finding {
 	return st
 }
 
-// isProblem 判断一条发现是否表示「有问题」。只有明确的 ok 算正常:
-// 未知/缺失状态一律按有问题处理,避免把异常静默吞掉。
+// isProblem reports whether a finding means "there is a problem". Only explicit ok counts
+// as normal: unknown or missing status is treated as a problem so anomalies are not
+// silently swallowed.
 func isProblem(f Finding) bool { return f.Status != StatusOK }
 
-// activePrev 取上一轮同一身份的活跃发现。历史状态里状态是 ok 的项没有活跃问题。
+// activePrev fetches the previous round's active finding for the same identity. Items whose
+// stored status is ok have no active problem.
 func activePrev(prev map[string]Finding, cur Finding) (Finding, bool) {
 	old, ok := prev[cur.ItemID]
 	if !ok || !isProblem(old) {
@@ -132,8 +142,8 @@ func activePrev(prev map[string]Finding, cur Finding) (Finding, bool) {
 	return old, true
 }
 
-// severityRank 把严重级映射成可比较的序。表外值排在 info 之下:
-// 坏掉的严重级不会凭空造出「恶化」告警。
+// severityRank maps a severity to a comparable order. Off-table values rank below info:
+// a broken severity does not fabricate a "worsened" alert out of nothing.
 func severityRank(s string) int {
 	switch s {
 	case SeverityCritical:

@@ -1,7 +1,8 @@
-// state.go 定义跨轮状态的读写:状态文件(按节点分文件)与本轮发现文件(JSONL)。
+// state.go defines reading and writing cross-round state: the state file (one file per node)
+// and this round's findings file (JSONL).
 //
-// 落盘一律「临时文件 → fsync → rename」整体替换:读侧要么看到旧版本要么看到新版本,
-// 不会读到半截文件。
+// Writes always do "temp file → fsync → rename" whole replacement: readers see either the old
+// version or the new version, never a partial file.
 package patrol
 
 import (
@@ -16,9 +17,11 @@ import (
 	"time"
 )
 
-// LoadState 读上一轮的活跃发现。状态文件按节点分文件存放,键是 item_id。
-// 文件不存在等于「首轮还没有状态」,不是错误;文件损坏一律报错,由调用方决定
-// 是中止还是留证后重来(round.go 选后者:备份原文件、按无基线继续,不静默清空)。
+// LoadState reads the previous round's active findings. State files are stored per node,
+// keyed by item_id. A missing file means "first round, no state yet" and is not an error;
+// a corrupt file always errors, and the caller decides whether to abort or preserve evidence
+// and restart (round.go picks the latter: back up the original, continue without a baseline,
+// never silently clear).
 func LoadState(path string) (map[string]Finding, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -27,8 +30,9 @@ func LoadState(path string) (map[string]Finding, error) {
 	if err != nil {
 		return nil, fmt.Errorf("读取巡检状态 %s 失败: %w", path, err)
 	}
-	// 0 字节或纯空白是最可能的截断形状:按文件损坏处理,不当成空状态 ——
-	// 悄悄清空状态会让下一轮把老问题全报成新增。
+	// Zero bytes or whitespace-only is the most likely truncation shape: treat it as a corrupt
+	// file, not empty state — silently clearing state would make the next round report all old
+	// problems as added.
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("巡检状态 %s 为空:疑似截断,不能当成没有状态", path)
 	}
@@ -39,7 +43,7 @@ func LoadState(path string) (map[string]Finding, error) {
 	if st == nil {
 		st = map[string]Finding{}
 	}
-	// 键必须与条目自报的 item_id 一致:手改过或半截写入的文件不带进下一轮。
+	// Keys must match each entry's self-reported item_id: a hand-edited or partially written file is not carried into the next round.
 	for id, f := range st {
 		if f.ItemID != id {
 			return nil, fmt.Errorf("巡检状态 %s 的键 %q 与条目 item_id %q 不一致", path, id, f.ItemID)
@@ -48,9 +52,11 @@ func LoadState(path string) (map[string]Finding, error) {
 	return st, nil
 }
 
-// quarantineState 把损坏的状态文件改名留证,返回备份路径。改名而不是删除:坏文件
-// 本身是排查线索,也可能有人想手工恢复上一轮的活跃项。备份名带时间戳;同一秒里
-// 再次损坏会覆盖上一份坏文件 —— 两份都是坏的,不额外保留。
+// quarantineState renames a corrupt state file to preserve evidence and returns the backup path.
+// Rename rather than delete: the bad file itself is an investigation clue, and someone might
+// want to restore last round's active items by hand. The backup name carries a timestamp; a
+// repeat corruption in the same second overwrites the earlier bad file — both are corrupt, so
+// no extra retention.
 func quarantineState(path string, now time.Time) (string, error) {
 	backup := fmt.Sprintf("%s.corrupt-%d", path, now.Unix())
 	if err := os.Rename(path, backup); err != nil {
@@ -59,11 +65,13 @@ func quarantineState(path string, now time.Time) (string, error) {
 	return backup, nil
 }
 
-// SaveState 整体替换状态文件。上一轮的键不会残留 —— 状态是「本轮活跃项」的快照,
-// 不是逐轮追加的日志。写侧校验读侧依赖的 invariant:键必须等于条目自报的 item_id。
+// SaveState replaces the state file as a whole. Keys from the previous round do not linger —
+// state is a snapshot of "this round's active items", not a round-by-round append log. The
+// write side checks the invariant the read side relies on: keys must equal each entry's
+// self-reported item_id.
 func SaveState(path string, st map[string]Finding) error {
 	if st == nil {
-		// nil map 序列化成 null 太含糊:落成 {} 才和「本轮没有活跃项」一一对应。
+		// Serializing a nil map yields null, too vague: write {} so it maps one-to-one to "no active items this round".
 		st = map[string]Finding{}
 	}
 	for id, f := range st {
@@ -78,11 +86,12 @@ func SaveState(path string, st map[string]Finding) error {
 	return writeFileAtomic(path, append(data, '\n'))
 }
 
-// ReadFindings 读一轮的发现(JSONL,一行一条)。文件不存在等于「本轮没有发现」;
-// 任何一行坏掉都报错 —— 静默跳过等于把发现吞掉。
+// ReadFindings reads one round's findings (JSONL, one per line). A missing file means
+// "no findings this round"; any bad line errors — silently skipping would swallow findings.
 //
-// 这个文件是**单节点**的一轮发现,所以去重键只用 item_id(不是 (node, item_id)):
-// 每台机器的发现各写各的文件,跨节点不会撞在同一个文件里。
+// This file holds one **single node's** findings for a round, so the dedup key is only
+// item_id (not (node, item_id)): each machine writes its own file, so nodes never collide
+// in the same file.
 func ReadFindings(path string) ([]Finding, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -102,12 +111,13 @@ func ReadFindings(path string) ([]Finding, error) {
 		if err := json.Unmarshal([]byte(line), &f); err != nil {
 			return nil, fmt.Errorf("解析发现文件 %s 第 %d 行失败: %w", path, i+1, err)
 		}
-		// 身份缺失的发现没法参与跨轮去重,直接拒。
+		// A finding without an identity cannot participate in cross-round dedup; reject it outright.
 		if f.ItemID == "" {
 			return nil, fmt.Errorf("发现文件 %s 第 %d 行缺 item_id", path, i+1)
 		}
-		// 同一清单项一轮只能有一条发现。重复会让四分类把同一项同时算成恢复与持续
-		// (或新增两条),一封邮件自相矛盾;模型对同一项调两次 report_finding 就会撞上。
+		// One checklist item may have only one finding per round. Duplicates would make four-way
+		// classification count the same item as both recovered and ongoing (or as two added items),
+		// yielding a self-contradictory email; the model calling report_finding twice hits this.
 		if _, dup := seen[f.ItemID]; dup {
 			return nil, fmt.Errorf("发现文件 %s 第 %d 行的 item_id %q 重复:同一项一轮只能有一条发现", path, i+1, f.ItemID)
 		}
@@ -117,9 +127,10 @@ func ReadFindings(path string) ([]Finding, error) {
 	return out, nil
 }
 
-// WriteFindings 写一轮的发现(JSONL,一行一条),整体原子替换。
-// 写侧校验读侧依赖的 invariant:item_id 不能空、不能重复 —— 否则本函数写得出的文件,
-// ReadFindings 下一轮读不回来,整轮巡检直接失败。
+// WriteFindings writes one round's findings (JSONL, one per line) with atomic whole-file
+// replacement. The write side checks the invariant the read side relies on: item_id must be
+// non-empty and unique — otherwise the file could not be read back by ReadFindings next round
+// and the whole patrol round would fail.
 func WriteFindings(path string, findings []Finding) error {
 	var buf bytes.Buffer
 	seen := make(map[string]struct{}, len(findings))
@@ -141,8 +152,8 @@ func WriteFindings(path string, findings []Finding) error {
 	return writeFileAtomic(path, buf.Bytes())
 }
 
-// writeFileAtomic 落一份完整文件:同目录临时文件 → fsync → rename。
-// 父目录一并建出来,调用方不必先 mkdir。
+// writeFileAtomic writes a complete file: temp file in the same directory → fsync → rename.
+// Parent directories are created too, so callers need not mkdir first.
 func writeFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -153,7 +164,7 @@ func writeFileAtomic(path string, data []byte) error {
 		return fmt.Errorf("在 %s 创建临时文件失败: %w", dir, err)
 	}
 	tmpName := tmp.Name()
-	// rename 成功后这次 Remove 只是静默失败;失败路径上它负责清掉残留临时文件。
+	// After a successful rename this Remove silently fails; on failure paths it cleans up the leftover temp file.
 	defer func() { _ = os.Remove(tmpName) }()
 
 	if _, err := tmp.Write(data); err != nil {

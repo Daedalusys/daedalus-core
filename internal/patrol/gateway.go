@@ -1,9 +1,10 @@
-// gateway.go:一台机器一轮巡检的 MCP 网关。
+// gateway.go: MCP gateway for one patrol round of one machine.
 //
-// 网关把节点侧的只读工具面原样转给 AI 客户端,并只收一个自带工具 report_finding;
-// 发现的三道硬校验(清单内 item_id、合法 severity、证据为工具原文子串)在这里,
-// 因为模型是唯一能编造结论的一方。网关不持有监听地址与令牌判定 —— Handler() 返回
-// 可被调用方套中间件的 http.Handler。
+// The gateway forwards the node's read-only tool surface verbatim to the AI client and accepts only
+// one built-in tool, report_finding; the three hard finding checks (item_id in checklist, valid
+// severity, evidence a verbatim substring of tool output) live here because the model is the only
+// party able to fabricate conclusions. Handler() returns an http.Handler callers can wrap with
+// middleware.
 package patrol
 
 import (
@@ -25,53 +26,51 @@ import (
 )
 
 const (
-	// gatewayName 是网关在 MCP 握手时报出的实现名,便于客户端侧辨认。
+	// gatewayName is the implementation name reported in the MCP handshake so clients can identify it.
 	gatewayName = "daedalus-patrol-gateway"
-	// reportFindingTool 是网关自带的唯一工具:模型只能通过它交发现。
+	// reportFindingTool is the gateway's only built-in tool: the model submits findings only through it.
 	reportFindingTool = "report_finding"
-	// maxToolNameLen 是 MCP 工具名上限;节点 id 与工具名都是外部输入,不能假设够短。
+	// maxToolNameLen is the MCP tool name limit; node ids and tool names are external input and cannot be assumed short.
 	maxToolNameLen = 128
-	// maxToolNameSuffix 是去重序号上限(2..max-1):节点导出上千个同名工具不现实。
+	// maxToolNameSuffix is the dedup sequence cap (2..max-1): a node exposing thousands of same-named tools is unrealistic.
 	maxToolNameSuffix = 1000
 )
 
-// objectSchema 是节点没给 schema 或给了坏 schema 时的兜底:收下任何参数,
-// 参数照旧原样透传,由插件自己校验。
+// objectSchema is the fallback when the node gives no schema or a bad one: accept any arguments and let the plugin validate.
 const objectSchema = `{"type":"object"}`
 
-// falseHint 给 ToolAnnotations 的 *bool 字段取址(SDK 不导出取址助手)。
+// falseHint gives an address to ToolAnnotations' *bool fields (the SDK exports no address helper).
 var falseHint = false
 
-// ErrNoRemoteTools 表示节点可达但没有暴露任何可远程调用的只读工具:
-// 策略白名单为空,或插件都没自报 ReadOnlyHint。这种节点「本轮查不了任何东西」,
-// 必须当失败处理 —— 让模型对着空工具面逐项报 ok,等于把「没查」写成「健康」。
+// ErrNoRemoteTools means the node is reachable but exposes no remotely callable read-only tool:
+// the policy allowlist is empty, or plugins do not advertise ReadOnlyHint. Such a node cannot check
+// anything this round and must fail — reporting ok against an empty tool surface writes "not checked" as "healthy".
 var ErrNoRemoteTools = errors.New("节点没有暴露任何可远程调用的只读工具")
 
-// Fleet 是网关用到的节点调用面;fleet.ToolCaller 直接满足它。
-// 放行判定(远程白名单 ∩ 插件自报只读)在节点侧已经判过,网关不再判第二遍。
+// Fleet is the node call surface used by the gateway; fleet.ToolCaller satisfies it directly.
+// Allow decisions (remote allowlist ∩ plugin-declared read-only) were already made on the node side.
 type Fleet interface {
 	ListTools(ctx context.Context, nodeID string) ([]agentv1.ToolDescriptor, error)
 	CallTool(ctx context.Context, nodeID, pluginID, toolName, argumentsJSON string) (*agentv1.CallToolResponse, error)
 }
 
-// FindingSink 收本轮发现。是否落盘、落成什么形状由调用方决定。
+// FindingSink collects this round's findings. Whether and how they are persisted is up to the caller.
 //
-// 并发契约:网关保证 Append 是串行调用(一次只有一条在写),实现方不需要自己加锁;
-// 但一个 sink 不能被多个网关共用 —— 串行化只在单个网关内成立。
+// Concurrency contract: the gateway serializes Append calls (one write at a time), so implementations
+// need no locking; but one sink cannot be shared across gateways — serialization holds only within one gateway.
 type FindingSink interface {
 	Append(finding Finding) error
 }
 
-// Gateway 是一轮巡检对一台机器开出的 MCP 服务。
-//
-// 生命周期 NewGateway → (SetToken) → Handler → Close;证据池只在内存里。
+// Gateway is the MCP service a patrol round exposes for one machine.
+// Lifecycle: NewGateway → (SetToken) → Handler → Close; the evidence pool is in memory only.
 type Gateway struct {
 	nodeID string
 	items  map[string]struct{}
 	fleet  Fleet
 	sink   FindingSink
 
-	// token 由 SetToken 在 Handler 之前设定,空串表示不校验。
+	// token is set by SetToken before Handler; empty string means no check.
 	token string
 
 	mu       sync.Mutex
@@ -79,29 +78,28 @@ type Gateway struct {
 	reported map[string]struct{}
 	closed   bool
 
-	// sinkMu 只罩住 sink.Append:证据池与去重表用 mu,两把锁互不嵌套。
+	// sinkMu guards only sink.Append: the evidence pool and dedup set use mu, and the two locks never nest.
 	sinkMu sync.Mutex
 
 	once     sync.Once
 	server   *mcp.Server
 	declared []agentv1.ToolDescriptor
 	toolErr  error
-	// exposed 是本轮真正暴露给模型的节点工具数。它是「有没有观测面」的唯一判据:
-	// 声明了工具但全被过滤掉(非只读、重名、名字空)同样等于零工具。
+	// exposed is the number of node tools actually exposed this round. It is the sole criterion for "is there an
+	// observation surface": declared tools all filtered out (non-read-only, duplicate name, empty name) also mean zero tools.
 	exposed int
 }
 
-// callRecord 是一份网关交给客户端的工具返回原文;证据只能是其中某一份的子串。
+// callRecord is one raw tool output the gateway handed to the client; evidence can only be a substring of one such record.
 type callRecord struct {
 	tool   string
 	output string
-	// ok 表示这次调用真的拿到了节点返回。失败的调用照样进证据池(模型可以引用
-	// 「工具失败」当 problem 的证据),但不能算「本轮有观测」—— 一次都没成功,
-	// 那些 ok 结论同样是编出来的。
+	// ok means this call actually got a node response. Failed calls still enter the evidence pool
+	// (the model may cite "tool failed"), but do not count as "observed this round" — zero successes means conclusions are fabricated.
 	ok bool
 }
 
-// NewGateway 用本轮清单装配网关:清单只判 item_id 是否合法,不构成工具白名单。
+// NewGateway assembles the gateway with this round's checklist: the checklist only validates item_id, not a tool allowlist.
 func NewGateway(nodeID string, items []Item, fleet Fleet, sink FindingSink) *Gateway {
 	ids := make(map[string]struct{}, len(items))
 	for _, it := range items {
@@ -116,13 +114,13 @@ func NewGateway(nodeID string, items []Item, fleet Fleet, sink FindingSink) *Gat
 	}
 }
 
-// SetToken 设定本轮令牌,必须早于 Handler 调用。空串表示不校验,
-// 只应出现在测试或单机演练里 —— 生产监听面由巡检二进制决定。
+// SetToken sets this round's token and must be called before Handler. Empty string means no check and
+// should only appear in tests or single-machine drills — the production listen surface belongs to the patrol binary.
 func (g *Gateway) SetToken(token string) { g.token = token }
 
-// CallCount 返回本轮**成功**的节点工具调用次数。一次都没成功,说明没有任何观测:
-// 那些「ok」结论不是查出来的,是编出来的。失败的调用不算 —— 工具全坏或全被
-// 白名单拒绝时,「调用过」不等于「看到过」。
+// CallCount returns the number of **successful** node tool calls this round. Zero successes means no
+// observation: those "ok" conclusions are fabricated. Failed calls do not count — all tools broken
+// or rejected means "called" is not "seen".
 func (g *Gateway) CallCount() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -135,7 +133,7 @@ func (g *Gateway) CallCount() int {
 	return n
 }
 
-// RecordCall 记一次工具返回供证据校验:记的必须是客户端看到的那份原文。
+// RecordCall records a tool output for evidence verification: it must be the verbatim output the client saw.
 func (g *Gateway) RecordCall(tool, output string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -145,7 +143,7 @@ func (g *Gateway) RecordCall(tool, output string) {
 	g.records = append(g.records, callRecord{tool: tool, output: output, ok: true})
 }
 
-// RecordFailure 记一次失败的节点调用:文案进证据池,但不计入成功调用数。
+// RecordFailure records a failed node call: its text enters the evidence pool but counts as no successful call.
 func (g *Gateway) RecordFailure(tool, output string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -155,8 +153,8 @@ func (g *Gateway) RecordFailure(tool, output string) {
 	g.records = append(g.records, callRecord{tool: tool, output: output})
 }
 
-// Prepare 取一次节点工具清单(幂等),把失败原因交回调用方 —— 节点不可达本身
-// 就该记成一条发现,静默空手开局会让「这台机器这轮没查」消失。
+// Prepare fetches the node tool list once (idempotent) and returns failure causes — an unreachable
+// node is itself a finding; starting empty-handed would hide "this machine was not checked this round".
 func (g *Gateway) Prepare() error {
 	g.ensureServer()
 	if g.toolErr != nil {
@@ -169,7 +167,7 @@ func (g *Gateway) Prepare() error {
 	return nil
 }
 
-// Handler 返回本轮 MCP 端点。设了令牌就套上令牌中间件,没设就是裸端点。
+// Handler returns this round's MCP endpoint, wrapped in token middleware when a token is set.
 func (g *Gateway) Handler() http.Handler {
 	srv := g.ensureServer()
 	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil)
@@ -179,7 +177,7 @@ func (g *Gateway) Handler() http.Handler {
 	return TokenAuth(h, g.token)
 }
 
-// Close 封住本轮(之后的调用一律回错),监听面与会话归调用方的 http.Server。
+// Close seals the round (later calls error); listen surface and sessions belong to the caller's http.Server.
 func (g *Gateway) Close() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -188,8 +186,8 @@ func (g *Gateway) Close() error {
 	return nil
 }
 
-// TokenAuth 要求请求带本轮令牌(X-Patrol-Token 或 Authorization: Bearer)。
-// 独立成中间件,巡检二进制挂监听时自己套一层;测试也可以绕开它直连 Handler。
+// TokenAuth requires this round's token on requests (X-Patrol-Token or Authorization: Bearer).
+// Standalone middleware the patrol binary wraps when listening; tests can bypass it and hit Handler directly.
 func TokenAuth(h http.Handler, token string) http.Handler {
 	if token == "" {
 		return h
@@ -214,8 +212,7 @@ func hasToken(r *http.Request, token string) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1
 }
 
-// reportInput 是 report_finding 的入参。节点不在入参里:模型报的是清单项与依据,
-// 哪台机器由网关盖章,模型没有指认权。
+// reportInput is report_finding's input. The node is not an input: the gateway stamps the machine.
 type reportInput struct {
 	ItemID   string          `json:"item_id" jsonschema:"id of the checklist item this finding is about"`
 	Status   string          `json:"status" jsonschema:"problem when something is wrong, ok when the item was checked and is fine"`
@@ -231,8 +228,8 @@ type evidenceInput struct {
 	ReturnCode int    `json:"returncode,omitempty" jsonschema:"tool return code if it reports one"`
 }
 
-// ensureServer 装配一次 MCP 服务器:工具清单、工具表、证据池共用同一个生命周期,
-// 客户端中途重连也拿到同一份。
+// ensureServer builds the MCP server once: tool list, tool table and evidence pool share one lifecycle
+// across mid-round client reconnects.
 func (g *Gateway) ensureServer() *mcp.Server {
 	g.once.Do(func() { g.server = g.buildServer() })
 	return g.server
@@ -263,15 +260,15 @@ func (g *Gateway) buildServer() *mcp.Server {
 	}, g.reportFinding)
 
 	used := map[string]struct{}{reportFindingTool: {}}
-	// 按下标取址而不是 range 值:proto 消息内含互斥量,值拷贝会连锁复制(vet copylocks)。
+	// Take an address by index, not the range value: proto messages hold mutexes (vet copylocks).
 	for i := range g.declared {
 		d := &g.declared[i]
 		if d.ToolName == "" {
 			continue
 		}
-		// 只读是节点侧判过的,这里不再判第二遍策略;但传输契约上「ListTools 只回
-		// 只读工具」本身要成立 —— 节点侧哪天回归了,core 不能替写工具背书。
-		// 这是一道自检,不是第二事实源:被跳过的工具在节点侧本来就调不通。
+		// Read-only was decided on the node side; but "ListTools returns only read-only tools" must hold
+		// at the transport contract — if the node side regresses, core must not endorse write tools.
+		// Self-check only, not a second source of truth: skipped tools could not be called anyway.
 		if !d.ReadOnly {
 			continue
 		}
@@ -291,7 +288,7 @@ func (g *Gateway) buildServer() *mcp.Server {
 	return srv
 }
 
-// reportFinding 是唯一的写入口:校验不过就不进 sink,并把原因回给模型自己纠正。
+// reportFinding is the only write entry: invalid findings never reach the sink and the reason goes back to the model.
 func (g *Gateway) reportFinding(_ context.Context, _ *mcp.CallToolRequest, in reportInput) (*mcp.CallToolResult, any, error) {
 	if g.isClosed() {
 		return errorResult("本轮巡检已结束,不再接收发现"), nil, nil
@@ -301,8 +298,8 @@ func (g *Gateway) reportFinding(_ context.Context, _ *mcp.CallToolRequest, in re
 		ItemID:   in.ItemID,
 		Status:   in.Status,
 		Severity: in.Severity,
-		// 摘要会拼进邮件的 bullet:模型给多行文本就会把一条发现撕成两段。压平放在
-		// 唯一的写入口上,而不是只在巡检级发现那条路径上做一次。
+		// Summary enters an email bullet: multi-line text would split one finding into two. Flatten here
+		// at the single write entry rather than only on the patrol-level finding path.
 		Summary: oneLine(in.Summary),
 	}
 	for _, e := range in.Evidence {
@@ -319,9 +316,9 @@ func (g *Gateway) reportFinding(_ context.Context, _ *mcp.CallToolRequest, in re
 	}, nil, nil
 }
 
-// checkFinding 是三道硬校验的唯一实现,顺序固定:先身份、再严重级、最后证据。
-// status 不设白名单:下游把非 ok 一律当「有问题」,空值自然会 fail-closed 到告警侧,
-// 而在这层多加一道词表只会让模型在没有结论时被迫二选一。
+// checkFinding is the single implementation of the three hard checks, in fixed order: identity,
+// severity, evidence. status has no allowlist: downstream treats every non-ok as "problem", so empty
+// fail-closes to the alert side; a vocabulary here would force a choice when there is no conclusion.
 func (g *Gateway) checkFinding(f Finding) error {
 	if _, ok := g.items[f.ItemID]; !ok {
 		return fmt.Errorf("item_id %q 不在本轮清单里(可选: %s)", f.ItemID, strings.Join(g.sortedItemIDs(), ", "))
@@ -329,13 +326,13 @@ func (g *Gateway) checkFinding(f Finding) error {
 	if !validSeverity(f.Severity) {
 		return fmt.Errorf("severity %q 不在 {%s, %s, %s} 里", f.Severity, SeverityInfo, SeverityWarning, SeverityCritical)
 	}
-	// 「有问题」必须带证据:空数组不是「没有异议」,是把这个结论的举证责任放空了。
-	// ok 项允许零证据 —— 它说的是「看过,没问题」,本来就没有可贴的异常输出。
+	// "Problem" must carry evidence: an empty array is not "no objection", it abandons the burden of proof.
+	// ok items may have zero evidence — they say "checked, no problem", there is no abnormal output to paste.
 	if f.Status != StatusOK && len(f.Evidence) == 0 {
 		return fmt.Errorf("status %q 的发现必须至少带一条 evidence:结论要有工具返回原文撑着", f.Status)
 	}
 	for i, ev := range f.Evidence {
-		// 空白串同样是任何文本的子串:不单独拒掉就等于「零证据也能过」。
+		// A whitespace-only string is a substring of any text: not rejecting it separately makes "zero evidence can pass".
 		if strings.TrimSpace(ev.Output) == "" {
 			return fmt.Errorf("evidence[%d].output 为空:证据必须是工具返回的原文", i)
 		}
@@ -352,7 +349,7 @@ func (g *Gateway) checkFinding(f Finding) error {
 	return nil
 }
 
-// commit 落一条发现。同一项一轮只收一条,保证交出去的东西满足下游唯一性 invariant。
+// commit stores one finding per item per round, satisfying the downstream uniqueness invariant.
 func (g *Gateway) commit(f Finding) error {
 	if g.sink == nil {
 		return errors.New("网关未装配发现收集器")
@@ -369,13 +366,14 @@ func (g *Gateway) commit(f Finding) error {
 	g.reported[f.ItemID] = struct{}{}
 	g.mu.Unlock()
 
-	// 串行化只在 Append 上:调用方(整文件读-改-写)不需要自己再加锁,而校验与去重
-	// 不必排在磁盘 IO 后面。
+	// Serialization covers only Append: callers (whole-file read-modify-write) need no own lock,
+	// and validation/dedup need not queue behind disk I/O.
 	g.sinkMu.Lock()
 	err := g.sink.Append(f)
 	g.sinkMu.Unlock()
 	if err != nil {
-		// 收集失败时撤掉标记:本轮还能靠重报成功,而不是把这一项永远锁在「已报」。
+		// On collection failure drop the marker: this round can still succeed by re-reporting
+		// instead of locking the item as "reported" forever.
 		g.mu.Lock()
 		delete(g.reported, f.ItemID)
 		g.mu.Unlock()
@@ -384,10 +382,8 @@ func (g *Gateway) commit(f Finding) error {
 	return nil
 }
 
-// nodeToolHandler 把一次 MCP 工具调用转成一次节点 RPC。
-//
-// 失败一律如实回 IsError:巡检的结论建立在「工具到底看到了什么」上,
-// 把失败抹平成空输出会让模型照着空结果下判断。
+// nodeToolHandler turns one MCP tool call into one node RPC. Failures always return IsError faithfully:
+// flattening a failure into empty output would let the model judge from an empty result.
 func (g *Gateway) nodeToolHandler(exposed string, d *agentv1.ToolDescriptor) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		if g.isClosed() {
@@ -398,7 +394,7 @@ func (g *Gateway) nodeToolHandler(exposed string, d *agentv1.ToolDescriptor) mcp
 		}
 		var args string
 		if req.Params != nil {
-			// 参数原样透传:白名单与路径规则由节点插件自己判,网关不做第二层改写。
+			// Pass arguments verbatim: allowlist and path rules are judged by the node plugin; the gateway does no second-layer rewriting.
 			args = string(req.Params.Arguments)
 		}
 		resp, err := g.fleet.CallTool(ctx, g.nodeID, d.PluginId, d.ToolName, args)
@@ -428,8 +424,8 @@ func (g *Gateway) nodeToolHandler(exposed string, d *agentv1.ToolDescriptor) mcp
 	}
 }
 
-// recorded 判断某段文本是否是本轮某次工具返回的子串。子串而非相等:
-// 模型的转述里会夹带自己的话,但被引用的那一段必须逐字来自工具。
+// recorded reports whether some text is a substring of this round's tool outputs. Substring rather
+// than equality: the model's paraphrase may wrap its own words around the verbatim quoted part.
 func (g *Gateway) recorded(output string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -441,7 +437,7 @@ func (g *Gateway) recorded(output string) bool {
 	return false
 }
 
-// recordedTools 返回本轮记录过的工具名:集合用于校验 evidence.tool,列表用于错误文案。
+// recordedTools returns the tool names recorded this round: the set validates evidence.tool, the slice is for error messages.
 func (g *Gateway) recordedTools() (map[string]struct{}, []string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -450,14 +446,14 @@ func (g *Gateway) recordedTools() (map[string]struct{}, []string) {
 	for _, r := range g.records {
 		canonical[r.tool] = struct{}{}
 		set[r.tool] = struct{}{}
-		// 模型在会话里看到的是 <server>_<网关名>:要求它自己把前缀摘掉只会换来一轮
-		// 无效重试(靶场上每轮 4 次)。两种写法都认,归属仍是同一个工具。
+		// In session the model sees <server>_<tool>: asking it to strip the prefix earns only invalid
+		// retries (4 per round on the lab run). Accept both spellings; attribution is the same tool.
 		set[ActionName(aiServerName, r.tool)] = struct{}{}
 	}
 	return set, slices.Sorted(maps.Keys(canonical))
 }
 
-// toolNames 把空集合也渲染成一句人话,错误文案不留空白。
+// toolNames renders even an empty set as a human sentence, so error messages are never blank.
 func toolNames(names []string) string {
 	if len(names) == 0 {
 		return "(无,本轮还没调用过任何工具)"
@@ -473,11 +469,10 @@ func (g *Gateway) isClosed() bool {
 
 func (g *Gateway) sortedItemIDs() []string { return slices.Sorted(maps.Keys(g.items)) }
 
-// toolPrefix 是节点工具名前缀:客户端只看得到名字,前缀是它辨认「哪台机器」的唯一线索。
+// toolPrefix is the node tool name prefix: the client only sees names, so the prefix is its only clue to "which machine".
 func (g *Gateway) toolPrefix() string { return nodeToolPrefix(g.nodeID) }
 
-// nodeToolPrefix 把节点 id 压成工具名前缀。提示词里要告诉客户端「工具以哪个前缀开头」,
-// 与网关暴露工具用的是同一份规则。
+// nodeToolPrefix squeezes a node id into a tool name prefix, using the same rule as gateway-exposed tools.
 func nodeToolPrefix(nodeID string) string {
 	var b strings.Builder
 	for _, r := range nodeID {
@@ -494,9 +489,9 @@ func nodeToolPrefix(nodeID string) string {
 	return b.String()
 }
 
-// uniqueToolName 处理同名工具:先补插件段,仍有冲突就加序号。序号先让出位数再拼,
-// 否则满长 base 每次截断都回到自己;用尽返回空串由调用方跳过 —— 少一个工具好过两个
-// 不同工具顶同一个名字(调用会打到错的插件上)。
+// uniqueToolName handles same-named tools: add the plugin segment, then a sequence number if still
+// clashing. Reserve suffix digits before joining, otherwise a full-length base truncates to itself each
+// time; return "" on exhaustion to skip — dropping one tool beats two tools sharing one name.
 func uniqueToolName(prefix, pluginID, toolName string, used map[string]struct{}) string {
 	base := clipName(prefix + "_" + sanitizeName(toolName))
 	if _, clash := used[base]; !clash {
@@ -516,7 +511,7 @@ func uniqueToolName(prefix, pluginID, toolName string, used map[string]struct{})
 	return ""
 }
 
-// sanitizeName 把标识符压进 MCP 工具名允许的字符集(字母、数字与 _ - .)。
+// sanitizeName squeezes an identifier into the MCP tool name charset (letters, digits and _ - .).
 func sanitizeName(s string) string {
 	var b strings.Builder
 	for _, r := range s {
@@ -530,10 +525,10 @@ func sanitizeName(s string) string {
 	return b.String()
 }
 
-// clipName 截到 MCP 工具名上限。截断后仍可能重名,重名由调用方的序号兜底。
+// clipName truncates to the MCP tool name limit. Truncation can still collide; callers' sequence suffix catches that.
 func clipName(name string) string { return clipNameN(name, maxToolNameLen) }
 
-// clipNameN 按给定上限截断;名字里的非 ASCII 已被压成 "_",不会截断在多字节字符中间。
+// clipNameN truncates at the given limit; non-ASCII in names was already squeezed to "_", so it never splits a multi-byte character.
 func clipNameN(name string, limit int) string {
 	if len(name) <= limit {
 		return name
@@ -541,10 +536,10 @@ func clipNameN(name string, limit int) string {
 	return name[:limit]
 }
 
-// unwrapContentJSON 把节点回的 MCP content 信封拆成模型能读的原文。
+// unwrapContentJSON unwraps the node's MCP content envelope into text the model can read.
 //
-// 真实链路上 ContentJson 是 [{"type":"text","text":"..."}]:原样交给模型会让多行原文以转义
-// 形式出现,模型照抄的真换行反而不是它的子串。只有全是 text 块才拼接,否则退回整个信封。
+// On the real link ContentJson is [{"type":"text","text":"..."}]: raw JSON shows escaped text, so real
+// newlines the model copies are not its substrings. Concatenate only when all blocks are text; else return the envelope.
 func unwrapContentJSON(contentJSON string) string {
 	var blocks []struct {
 		Type string `json:"type"`
@@ -563,8 +558,7 @@ func unwrapContentJSON(contentJSON string) string {
 	return b.String()
 }
 
-// nodeInputSchema 用节点给的对象 schema,其余(空、坏 JSON、非 object)退回空对象:
-// 坏 schema 不该让整轮巡检起不来。
+// nodeInputSchema uses the node's object schema, else falls back to an empty object (a bad schema must not stop the round).
 func nodeInputSchema(raw string) any {
 	if strings.TrimSpace(raw) == "" {
 		return json.RawMessage(objectSchema)

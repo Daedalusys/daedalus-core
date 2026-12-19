@@ -1,8 +1,10 @@
 package mailer_test
 
-// 本文件用一个进程内 SMTP 抓取器钉住投递行为:主题与正文按预期到达、每个收件人都进
-// RCPT TO、连不上服务器时报错不吞。抓取器只实现最小会话(EHLO/MAIL/RCPT/DATA/QUIT),
-// 不连真实 SMTP、不出本机。
+// This file pins delivery behaviour with an in-process SMTP catcher: subject and
+// body arrive as expected, every recipient reaches RCPT TO, and a failed dial
+// returns an error instead of being swallowed. The catcher implements only the
+// minimal session (EHLO/MAIL/RCPT/DATA/QUIT) and never touches real SMTP or
+// leaves the host.
 
 import (
 	"bufio"
@@ -33,17 +35,19 @@ import (
 	"github.com/Daedalusys/daedalus-core/internal/patrol"
 )
 
-// mailer.Sender 必须能当 patrol.Sender 用:装配层拿到的投递面就是这个形状。
+// mailer.Sender must work as a patrol.Sender: this is the delivery surface the
+// wiring layer receives.
 var _ patrol.Sender = (*mailer.Sender)(nil)
 
-// capturedMail 是抓取器收到的一封信。data 是 DATA 段原文(点转义已还原)。
+// capturedMail is one message received by the catcher. data is the raw DATA
+// segment (dot-escaping already undone).
 type capturedMail struct {
 	from  string
 	rcpts []string
 	data  string
 }
 
-// header 解析出某个头部字段的原文(未解码)。
+// header extracts the raw (undecoded) value of a header field.
 func (m capturedMail) header(t *testing.T, key string) string {
 	t.Helper()
 	msg, err := mail.ReadMessage(strings.NewReader(m.data))
@@ -53,7 +57,8 @@ func (m capturedMail) header(t *testing.T, key string) string {
 	return msg.Header.Get(key)
 }
 
-// body 返回正文;SMTP 传输用 CRLF,统归一化成 LF 再比较内容。
+// body returns the body; SMTP uses CRLF on the wire, normalized to LF before
+// comparing content.
 func (m capturedMail) body(t *testing.T) string {
 	t.Helper()
 	msg, err := mail.ReadMessage(strings.NewReader(m.data))
@@ -67,15 +72,15 @@ func (m capturedMail) body(t *testing.T) string {
 	return strings.ReplaceAll(string(raw), "\r\n", "\n")
 }
 
-// smtpCatcher 是进程内的最小 SMTP 服务器。
+// smtpCatcher is the in-process minimal SMTP server.
 type smtpCatcher struct {
 	ln    net.Listener
 	mails chan capturedMail
 	mu    sync.Mutex
-	seen  []string         // 收到过的命令动词,便于断言「没走到投递」
-	cert  *tls.Certificate // 非空时宣告并支持 STARTTLS/AUTH
-	// quitReply 非空时用它回应 QUIT(默认 221):用来验证「投递已完成后退出失败」
-	// 不会把送达改判成失败。
+	seen  []string         // verbs observed, useful to assert "never reached DATA"
+	cert  *tls.Certificate // non-nil advertises and supports STARTTLS/AUTH
+	// Non-empty quitReply answers QUIT (default 221): verifies that a failed
+	// quit after delivery completed does not turn delivery into an error.
 	quitReply string
 }
 
@@ -91,8 +96,10 @@ func startSMTPCatcher(t *testing.T) *smtpCatcher {
 	return c
 }
 
-// 自签证书是进程级的:x509 的系统根池在第一次加载后就固定下来,每个用例各造一份
-// 证书会让 `go test -count>1` 的第二次运行拿旧根池验新证书而假失败。
+// The self-signed certificate is process-wide: x509's system root pool is frozen
+// after first load, so creating a new certificate per test makes a second run
+// under `go test -count>1` validate the new cert against the old pool and fail
+// spuriously.
 var (
 	tlsCertOnce sync.Once
 	tlsCert     tls.Certificate
@@ -100,7 +107,7 @@ var (
 	tlsCertDir  string
 )
 
-// TestMain 负责清理进程级证书目录。
+// TestMain cleans up the process-wide certificate directory.
 func TestMain(m *testing.M) {
 	code := m.Run()
 	if tlsCertDir != "" {
@@ -109,7 +116,8 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// tlsTestCert 返回整个测试进程共用的自签证书与 CA 文件路径。
+// tlsTestCert returns the self-signed certificate and CA file path shared by the
+// whole test process.
 func tlsTestCert(t *testing.T) (tls.Certificate, string) {
 	t.Helper()
 	tlsCertOnce.Do(func() {
@@ -126,8 +134,9 @@ func tlsTestCert(t *testing.T) (tls.Certificate, string) {
 	return tlsCert, tlsCAPath
 }
 
-// startTLSMTPCatcher 起一个宣告 STARTTLS 与 AUTH 的抓取器。自签证书经 SSL_CERT_FILE
-// 交给进程默认根池:不改投递实现,也不在生产代码里留测试用的信任开关。
+// startTLSMTPCatcher starts a catcher that advertises STARTTLS and AUTH. The
+// self-signed cert is handed to the process default root pool via SSL_CERT_FILE:
+// no delivery code changes and no test-only trust switch in production code.
 func startTLSMTPCatcher(t *testing.T) *smtpCatcher {
 	t.Helper()
 	cert, caPath := tlsTestCert(t)
@@ -142,7 +151,7 @@ func (c *smtpCatcher) host() string { return "127.0.0.1" }
 
 func (c *smtpCatcher) port() int { return c.ln.Addr().(*net.TCPAddr).Port }
 
-// received 非阻塞取一封已收到的信。
+// received fetches one received message without blocking.
 func (c *smtpCatcher) received() (capturedMail, bool) {
 	select {
 	case m := <-c.mails:
@@ -152,7 +161,7 @@ func (c *smtpCatcher) received() (capturedMail, bool) {
 	}
 }
 
-// commands 返回抓取器见过的大写命令动词。
+// commands returns the uppercased command verbs seen by the catcher.
 func (c *smtpCatcher) commands() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -192,7 +201,8 @@ func (c *smtpCatcher) handle(rawConn net.Conn) {
 
 		switch verb {
 		case "EHLO":
-			// 默认不宣告 STARTTLS/AUTH:需要它们的配置必须自己失败,而不是被服务器将就。
+			// By default do not advertise STARTTLS/AUTH: configs requiring them
+			// must fail on their own rather than be accommodated by the server.
 			reply("250-127.0.0.1")
 			if c.cert != nil {
 				reply("250-STARTTLS")
@@ -212,7 +222,7 @@ func (c *smtpCatcher) handle(rawConn net.Conn) {
 			if err := tlsConn.Handshake(); err != nil {
 				return
 			}
-			// 升级后的会话重新开始:客户端会再发一次 EHLO。
+			// After the upgrade the session restarts: the client sends EHLO again.
 			conn = tlsConn
 			tp = textproto.NewReader(bufio.NewReader(conn))
 			cur = capturedMail{}
@@ -254,7 +264,8 @@ func (c *smtpCatcher) handle(rawConn net.Conn) {
 	}
 }
 
-// readData 读 DATA 段直到单独一行 ".";行首的点转义按 SMTP 规则还原。
+// readData reads the DATA segment until a lone "."; leading dot-escaping is
+// undone per SMTP rules.
 func readData(tp *textproto.Reader) (string, error) {
 	var b strings.Builder
 	for {
@@ -273,7 +284,7 @@ func readData(tp *textproto.Reader) (string, error) {
 	}
 }
 
-// envelopeAddr 从 "FROM:<a@b> SIZE=1" 这类参数里取出地址。
+// envelopeAddr extracts the address from arguments like "FROM:<a@b> SIZE=1".
 func envelopeAddr(arg, prefix string) string {
 	if len(arg) < len(prefix) || !strings.EqualFold(arg[:len(prefix)], prefix) {
 		return ""
@@ -286,7 +297,7 @@ func envelopeAddr(arg, prefix string) string {
 	return strings.TrimSpace(rest)
 }
 
-// decodeHeader 解 RFC 2047 编码的头部值。
+// decodeHeader decodes an RFC 2047 encoded header value.
 func decodeHeader(t *testing.T, raw string) string {
 	t.Helper()
 	dec := new(mime.WordDecoder)
@@ -306,7 +317,8 @@ func testSender(c *smtpCatcher) *mailer.Sender {
 	}}
 }
 
-// selfSignedCertIn 生成 127.0.0.1 的自签证书,把证书写进 dir 当根池。
+// selfSignedCertIn generates a self-signed certificate for 127.0.0.1 and writes
+// it into dir to serve as the root pool.
 func selfSignedCertIn(t *testing.T, dir string) (tls.Certificate, string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -351,7 +363,8 @@ func TestSender_Send_DeliversSubjectBodyRecipients(t *testing.T) {
 	s := testSender(catcher)
 
 	subject := "[Daedalus] lab-a 巡检：新增 1 · 恶化 0 · 恢复 0"
-	// 正文里放一行单独的点与一行点开头的内容:投递必须原样到达,不能被当成 DATA 结束符。
+	// Body contains a lone dot line and a dot-prefixed line: delivery must preserve
+	// them verbatim instead of treating them as the DATA terminator.
 	body := "== 新增 (1) ==\n\n* disk-health [warning] /tmp 使用率 92%\n  证据原文:\n" +
 		"Filesystem      Size  Used Avail Use% Mounted on\n/dev/vdb1       40G   37G  3.0G  92% /tmp\n.\n..hidden\n"
 
@@ -384,7 +397,7 @@ func TestSender_Send_DeliversSubjectBodyRecipients(t *testing.T) {
 }
 
 func TestSender_Send_DialErrorIsNotSwallowed(t *testing.T) {
-	// 先占一个端口再放掉:这个端口上不会有 SMTP 服务器。
+	// Grab a port then release it: no SMTP server will listen there.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("占端口失败: %v", err)
@@ -406,7 +419,7 @@ func TestSender_Send_DialErrorIsNotSwallowed(t *testing.T) {
 func TestSender_Send_RefusesStartTLSWhenServerCannot(t *testing.T) {
 	catcher := startSMTPCatcher(t)
 	s := testSender(catcher)
-	s.Config.StartTLS = true // 抓取器不宣告 STARTTLS:必须拒绝明文投递,不能将就。
+	s.Config.StartTLS = true // catcher does not advertise STARTTLS: must refuse plaintext delivery, not accommodate it
 
 	err := s.Send(context.Background(), "主题", "正文")
 	if err == nil {
@@ -448,8 +461,8 @@ func TestSender_Send_RejectsHeaderInjection(t *testing.T) {
 	}
 }
 
-// STARTTLS + 认证是生产链路(587 端口)的真实形态:升级成功后凭据才发出,
-// 邮件经 TLS 到达。
+// STARTTLS + auth is the real shape of the production path (port 587): credentials
+// go out only after the upgrade succeeds and the mail arrives over TLS.
 func TestSender_Send_StartTLSAndAuth(t *testing.T) {
 	catcher := startTLSMTPCatcher(t)
 	s := testSender(catcher)
@@ -478,7 +491,7 @@ func TestSender_Send_StartTLSAndAuth(t *testing.T) {
 	if !slices.Contains(catcher.commands(), "AUTH") {
 		t.Errorf("配了凭据就应认证,实际命令: %v", catcher.commands())
 	}
-	// AUTH 必须在 STARTTLS 之后:顺序反过来会把凭据以明文送出去。
+	// AUTH must follow STARTTLS: reversing the order sends credentials in plaintext.
 	cmds := catcher.commands()
 	startTLS, auth := slices.Index(cmds, "STARTTLS"), slices.Index(cmds, "AUTH")
 	if startTLS < 0 || auth < 0 || auth < startTLS {
@@ -486,7 +499,7 @@ func TestSender_Send_StartTLSAndAuth(t *testing.T) {
 	}
 }
 
-// 非本机回环 + 明文 + 凭据 = 拒绝:凭据不能裸奔。
+// Non-loopback host + plaintext + credentials = refused: credentials must not travel in the clear.
 func TestSender_Send_RefusesPlaintextCredentials(t *testing.T) {
 	s := &mailer.Sender{Config: mailer.Config{
 		Host:     "smtp.example.com",
@@ -505,8 +518,9 @@ func TestSender_Send_RefusesPlaintextCredentials(t *testing.T) {
 	}
 }
 
-// DATA 收尾成功后 QUIT 失败:信已经被对方收下,投递必须算成功 —— 报错会让调用方
-// 重发同一封通知(收件人收到两遍)。
+// QUIT failing after a successful DATA close: the message has already been accepted,
+// so delivery must count as a success — returning an error makes the caller resend
+// the notification and the recipient gets it twice.
 func TestSender_Send_QuitFailureAfterDeliveryIsNotAnError(t *testing.T) {
 	catcher := startSMTPCatcher(t)
 	catcher.quitReply = "500 5.5.1 不聊了"

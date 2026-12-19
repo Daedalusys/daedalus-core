@@ -26,7 +26,7 @@ func TestRunner_MissingChecklistItemFailsRound(t *testing.T) {
 	root := t.TempDir()
 	mail := &mailSpy{}
 	r := newRoundRunner(t, root, &roundFleet{tools: []agentv1.ToolDescriptor{serviceTool()}, output: "ok\n"}, mail)
-	// 只报两项里的一项:少报等于没观测,不能算恢复。
+	// Reporting only one of the two items equals no observation; it must not count as recovered.
 	r.runAI = newFakeAIClient(t, roundTestNode, []aiReport{
 		{itemID: "disk-health", status: StatusOK, severity: SeverityWarning, summary: "磁盘正常"},
 	})
@@ -44,7 +44,7 @@ func TestRunner_MissingChecklistItemFailsRound(t *testing.T) {
 	if len(changes.Recovered) != 0 {
 		t.Fatalf("缺项不能被当成恢复: %+v", changes.Recovered)
 	}
-	// 失败轮不采信客户端的部分结论:状态只有 self-check。
+	// A failed round does not trust the client's partial conclusions: state holds only the self-check.
 	st, err := LoadState(r.Config.StatePath)
 	if err != nil {
 		t.Fatalf("读状态失败: %v", err)
@@ -69,13 +69,13 @@ func TestRunner_FailedRoundKeepsPreviousProblems(t *testing.T) {
 		{itemID: "log-health", status: StatusOK, severity: SeverityInfo, summary: "日志无异常"},
 	})
 
-	// 第一轮:新增一个真问题。
+	// Round 1: one real problem is added.
 	changes, err := r.Run(context.Background())
 	if err != nil || len(changes.Added) != 1 || changes.Added[0].ItemID != "disk-health" {
 		t.Fatalf("第一轮应新增 disk-health: changes=%+v err=%v", changes, err)
 	}
 
-	// 第二轮:节点不可达。上一轮的问题必须保持活跃,不能被算成恢复。
+	// Round 2: node unreachable. The previous round's problem must stay active, not be counted as recovered.
 	fleet.listErr = status.Error(codes.Unavailable, "fleet: 节点 lab-a 未注册")
 	r.Now = func() time.Time { return time.Date(2026, 11, 25, 9, 30, 0, 0, time.UTC) }
 	changes, err = r.Run(context.Background())
@@ -108,8 +108,8 @@ func TestRunner_FailedRoundKeepsPreviousProblems(t *testing.T) {
 		t.Fatalf("失败轮不能覆盖上一轮活跃项: %+v", st)
 	}
 
-	// 第三轮:恢复连通且仍然有问题。旧问题应继续「持续」,而不是又变成新增;
-	// self-check 消失才算恢复。
+	// Round 3: connectivity recovered and the problem persists. The old problem should stay ongoing,
+	// not become added again; self-check only counts as recovered once it disappears.
 	fleet.listErr = nil
 	r.Now = func() time.Time { return time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC) }
 	changes, err = r.Run(context.Background())
@@ -139,7 +139,7 @@ func TestRunner_MailFailureKeepsStateAndResends(t *testing.T) {
 		{itemID: "log-health", status: StatusOK, severity: SeverityInfo, summary: "日志无异常"},
 	})
 
-	// 投递失败:本轮报错,状态不前进(否则下一轮会把它当持续项,邮件永久丢)。
+	// Delivery failed: this round errors and state does not advance (otherwise next round would treat it as ongoing and the mail would be lost forever).
 	changes, err := r.Run(context.Background())
 	if err == nil {
 		t.Fatal("投递失败必须让本轮报错")
@@ -151,7 +151,7 @@ func TestRunner_MailFailureKeepsStateAndResends(t *testing.T) {
 		t.Fatalf("投递失败时不该写状态文件,stat err=%v", statErr)
 	}
 
-	// 下一轮投递恢复:同一变化再次作为新增发出。
+	// Next round delivery recovers: the same change is sent again as added.
 	mail.setErr(nil)
 	r.Now = func() time.Time { return time.Date(2026, 11, 25, 9, 30, 0, 0, time.UTC) }
 	changes, err = r.Run(context.Background())
@@ -166,8 +166,9 @@ func TestRunner_MailFailureKeepsStateAndResends(t *testing.T) {
 	}
 }
 
-// 状态文件损坏时不能永久拒绝巡检:响一声(退出码非 0)、备份原件、按无基线继续,
-// 坏状态留下的「自检」不落进新状态,下一轮就回到正常节奏。
+// A corrupt state file must not permanently reject patrol: make a sound (non-zero exit code), back up
+// the original, continue without a baseline; the "self-check" left by the corrupt state does not enter
+// new state, so the next round returns to normal rhythm.
 func TestRunner_CorruptStateQuarantinedAndRoundContinues(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
@@ -235,7 +236,7 @@ func TestRunner_CorruptStateQuarantinedAndRoundContinues(t *testing.T) {
 		t.Errorf("一次性事故不该进状态(否则下一轮会发一封假「恢复」): %+v", st)
 	}
 
-	// 下一轮:同一条发现属于持续项,不再失败也不发信。
+	// The next round: the same finding is ongoing, so it neither fails nor sends mail.
 	r.Now = func() time.Time { return now.Add(30 * time.Minute) }
 	changes, err = r.Run(context.Background())
 	if err != nil {
@@ -249,8 +250,9 @@ func TestRunner_CorruptStateQuarantinedAndRoundContinues(t *testing.T) {
 	}
 }
 
-// 节点可达但零个只读工具:本轮必须失败并落一条 self-check —— 否则模型只剩
-// report_finding,每项都能报无证据的 ok,轮次以「全绿」收尾,把「没查」写成「健康」。
+// Node reachable but with zero read-only tools: this round must fail and record a self-check — otherwise
+// the model is left with only report_finding, can report evidence-free ok for every item, and the round
+// ends "all green", writing "not checked" as "healthy".
 func TestRunner_NodeWithoutReadOnlyToolsFails(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
@@ -265,7 +267,7 @@ func TestRunner_NodeWithoutReadOnlyToolsFails(t *testing.T) {
 			AICommand:     []string{"opencode", "run"},
 			NodeTimeout:   30 * time.Second,
 		},
-		Fleet: &roundFleet{}, // 零工具
+		Fleet: &roundFleet{}, // zero tools
 		Mail:  mail,
 	}
 	r.runAI = func(context.Context, aiClientRun) error {
@@ -285,7 +287,7 @@ func TestRunner_NodeWithoutReadOnlyToolsFails(t *testing.T) {
 	}
 }
 
-// 一次节点工具都没调就交齐了 ok:这不是「查过了」,本轮必须按失败处理。
+// Reporting all items ok without calling a single node tool: that is not "checked", so the round must be treated as failed.
 func TestRunner_RoundWithoutToolCallsFails(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
@@ -303,7 +305,7 @@ func TestRunner_RoundWithoutToolCallsFails(t *testing.T) {
 		Fleet: &roundFleet{tools: []agentv1.ToolDescriptor{serviceTool()}, output: "nginx.service failed\n"},
 		Mail:  mail,
 	}
-	// 两项都报 ok,但一次节点工具都没调:没有观测就没有结论。
+	// Both items reported ok, but no node tool was called once: no observation means no conclusion.
 	r.runAI = newFakeAIClientNoTools(t, roundTestNode, []aiReport{
 		{itemID: "disk-health", status: StatusOK, severity: SeverityWarning, summary: "没查,但看着正常"},
 		{itemID: "log-health", status: StatusOK, severity: SeverityInfo, summary: "没查,但看着正常"},
@@ -324,7 +326,7 @@ func TestRunner_RoundWithoutToolCallsFails(t *testing.T) {
 	}
 }
 
-// 缺项与「一次都没调」同时成立时两条都要说:只报缺项会把「本轮没有任何观测」盖掉。
+// When missing items and "never called a tool" hold together both must be reported: reporting only missing items hides "this round had no observation at all".
 func TestRunner_MissingItemsAndNoToolCallsBothReported(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
@@ -341,7 +343,7 @@ func TestRunner_MissingItemsAndNoToolCallsBothReported(t *testing.T) {
 		Fleet: &roundFleet{tools: []agentv1.ToolDescriptor{serviceTool()}, output: "nginx.service failed\n"},
 		Mail:  &mailSpy{},
 	}
-	// 只报一项、且一次工具都不调。
+	// Reports only one item and calls no tool at all.
 	r.runAI = newFakeAIClientNoTools(t, roundTestNode, []aiReport{
 		{itemID: "disk-health", status: StatusOK, severity: SeverityWarning, summary: "没查"},
 	})
@@ -362,8 +364,9 @@ func TestRunner_MissingItemsAndNoToolCallsBothReported(t *testing.T) {
 	}
 }
 
-// 轮次目录只保留最近 keep 个:旧目录里有生成的客户端配置(可能内联凭据),
-// 不能无限期留存。前缀不同的节点目录不能被误删。
+// Round directories keep only the most recent keep: old directories hold generated client configs (which
+// may inline credentials) and must not remain indefinitely. Directories of nodes with different prefixes
+// must not be deleted by mistake.
 func TestPruneRoundDirsKeepsNewestAndIgnoresOtherNodes(t *testing.T) {
 	root := t.TempDir()
 	mk := func(name string) {
@@ -376,8 +379,8 @@ func TestPruneRoundDirsKeepsNewestAndIgnoresOtherNodes(t *testing.T) {
 		mk(roundTestNode + "-20261125T" + ts + "Z")
 	}
 	mk("other-node-20261125T090000Z")
-	// 节点 id 可能把本节点 id 当成短横线前缀:只按 "lab-a-" 前缀清理会连它的
-	// 现场一起删掉,所以这里必须按「时间戳 + 可选序号」的整段形状核对。
+	// A node id could have this node's id plus a dash prefix: pruning by the "lab-a-" prefix alone
+	// would delete its scene too, so the full "timestamp + optional sequence" shape must be checked.
 	mk("lab-a-1aaa-20261125T090000Z")
 	mk("lab-a-notes")
 
@@ -404,7 +407,7 @@ func TestPruneRoundDirsKeepsNewestAndIgnoresOtherNodes(t *testing.T) {
 	}
 }
 
-// 同秒冲突时目录名会带 -2…-10:纯字典序会把 -10 当成最旧,先删掉的就不是最旧的。
+// Same-second collisions name directories -2…-10: plain lexicographic order treats -10 as the oldest, so the first deleted would not be the oldest.
 func TestPruneRoundDirsOrdersSameSecondSequenceNumerically(t *testing.T) {
 	root := t.TempDir()
 	base := roundTestNode + "-20261125T090000Z"

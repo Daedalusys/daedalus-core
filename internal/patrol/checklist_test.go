@@ -1,8 +1,9 @@
 package patrol_test
 
-// 本文件钉住清单解析的两件事:合并语义(全局基线 + 节点专属段逐字段覆盖)
-// 与 fail-closed 校验(未知键 / 非法 id / 空 prompt / 重复 id / 非法 severity /
-// 空工具名一律拒)。夹具在 testdata/ 下,一个夹具一种坏,便于定位是哪条规则被触发。
+// This file pins two aspects of checklist parsing: merge semantics (global baseline + node-specific
+// section overlaid field by field) and fail-closed validation (unknown keys / invalid id / empty
+// prompt / duplicate id / invalid severity / empty tool name all rejected). Fixtures live in
+// testdata/, one bad shape per fixture, to make it easy to tell which rule fired.
 
 import (
 	"os"
@@ -22,7 +23,7 @@ func TestLoadChecklist_GlobalPlusPerNode(t *testing.T) {
 		t.Fatalf("合并后应有 3 项,实际 %d 项: %+v", len(c.Items), c.Items)
 	}
 
-	// 同 id 的全局项:位置不动,被本机段逐字段覆盖;本机没声明的字段(tools)沿用全局值。
+	// Global item with the same id: position unchanged, overlaid field by field by the node section; fields the node did not declare (tools) keep the global value.
 	got := c.Items[0]
 	if got.ID != "disk-health" {
 		t.Errorf("第 1 项 id = %q,期望 disk-health", got.ID)
@@ -40,7 +41,7 @@ func TestLoadChecklist_GlobalPlusPerNode(t *testing.T) {
 		t.Error("第 1 项应默认启用")
 	}
 
-	// 全局独有的项:原样保留。
+	// Global-only item: kept as is.
 	if c.Items[1].ID != "journal-patterns" {
 		t.Errorf("第 2 项 id = %q,期望 journal-patterns", c.Items[1].ID)
 	}
@@ -48,7 +49,7 @@ func TestLoadChecklist_GlobalPlusPerNode(t *testing.T) {
 		t.Errorf("第 2 项 severity = %q,期望 warning", c.Items[1].Severity)
 	}
 
-	// 本机新增项:追加在末尾。
+	// Node-specific new item: appended at the end.
 	if c.Items[2].ID != "kvm-storage" {
 		t.Errorf("第 3 项 id = %q,期望 kvm-storage(本机新项应在末尾)", c.Items[2].ID)
 	}
@@ -119,7 +120,7 @@ func TestLoadChecklist_EmptyToolRejected(t *testing.T) {
 	}
 }
 
-// 节点段里独立存在(全局没有同名项)的清单项:severity 不会被继承,缺失即非法。
+// A checklist item that exists only in the node section (no same-named global item): severity is not inherited, so missing is invalid.
 func TestLoadChecklist_NodeOnlyItemNeedsSeverity(t *testing.T) {
 	_, err := patrol.LoadChecklist(filepath.Join("testdata", "checklist-node-missing-severity.toml"), "lab-a")
 	if err == nil {
@@ -127,8 +128,8 @@ func TestLoadChecklist_NodeOnlyItemNeedsSeverity(t *testing.T) {
 	}
 }
 
-// 显式 disabled 的项照旧进清单(清单是配置,开关是配置的一部分),
-// 由调用方决定跑不跑 —— 巡检链路按 enabled 过滤。
+// Items explicitly disabled still enter the checklist (the checklist is config, and the switch is part of config);
+// callers decide whether to run them — the patrol chain filters by enabled.
 func TestLoadChecklist_DisabledItemKept(t *testing.T) {
 	c, err := patrol.LoadChecklist(filepath.Join("testdata", "checklist-disabled.toml"), "lab-a")
 	if err != nil {
@@ -149,7 +150,7 @@ func TestLoadChecklist_MissingFileRejected(t *testing.T) {
 	}
 }
 
-// 出厂默认配置必须永远可解析:它是「清单为空」的合法形态,不是坏文件。
+// The shipped default config must always parse: it is the legal "empty checklist" shape, not a bad file.
 func TestLoadChecklist_ShippedDefaultParses(t *testing.T) {
 	c, err := patrol.LoadChecklist(filepath.Join("..", "..", "files", "system", "etc", "daedalus", "patrol.toml"), "lab-a")
 	if err != nil {
@@ -160,8 +161,8 @@ func TestLoadChecklist_ShippedDefaultParses(t *testing.T) {
 	}
 }
 
-// 节点 id 会被后续任务拼进状态文件路径(/var/lib/daedalus-patrol/state/<node>.json),
-// 含路径分隔符或 .. 的形状必须在读清单这一步就拒掉。
+// Node ids get spliced into state file paths (/var/lib/daedalus-patrol/state/<node>.json) later, so shapes
+// containing path separators or .. must be rejected as early as checklist load.
 func TestLoadChecklist_NodeIDWhitelist(t *testing.T) {
 	full := filepath.Join("testdata", "checklist-full.toml")
 	good := []string{"", "lab-a", "lab.a_1-2", "LAB01"}
@@ -178,7 +179,7 @@ func TestLoadChecklist_NodeIDWhitelist(t *testing.T) {
 	}
 }
 
-// 配置文件里的节点键同样会被拼进路径:键非法比「将来某次请求恰好用到」更早拒。
+// Node keys in the config file also get spliced into paths: an invalid key is rejected now, not only "when some future request happens to use it".
 func TestLoadConfig_InvalidNodeKeyRejected(t *testing.T) {
 	dir := t.TempDir()
 	body := `[[node."../etc".checklist.item]]
@@ -195,7 +196,7 @@ severity = "warning"
 	}
 }
 
-// Config 是只读快照:调用方改了拿到的清单,不该回写进下一次查询。
+// Config is a read-only snapshot: callers mutating the returned checklist must not write back into the next query.
 func TestChecklistFor_ReturnsCopy(t *testing.T) {
 	cfg, err := patrol.LoadConfig(filepath.Join("testdata", "checklist-full.toml"))
 	if err != nil {

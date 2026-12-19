@@ -1,5 +1,5 @@
-// tx 包线上契约与生命周期测试。
-// 全部用例经 t.Setenv("DAEDALUS_TX_DIR", t.TempDir()) 隔离,绝不触碰真实系统路径。
+// tx package wire-contract and lifecycle tests.
+// All cases are isolated via t.Setenv("DAEDALUS_TX_DIR", t.TempDir()); real system paths are never touched.
 package tx
 
 import (
@@ -13,7 +13,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/dirs"
 )
 
-// useTxDir 把日志根钉到临时目录并返回该目录(测试唯一的 root 注入方式)。
+// useTxDir pins the journal root to a temp dir and returns it (the only root injection in tests).
 func useTxDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -21,7 +21,7 @@ func useTxDir(t *testing.T) string {
 	return dir
 }
 
-// mustBegin 是 Begin 的致命错误包装。
+// mustBegin wraps Begin with fatal error handling.
 func mustBegin(t *testing.T) *Transaction {
 	t.Helper()
 	tx, err := Begin()
@@ -31,7 +31,7 @@ func mustBegin(t *testing.T) *Transaction {
 	return tx
 }
 
-// readJournalRaw 读取指定事务的日志文件原始字节(断言"文件内容"而非内存态)。
+// readJournalRaw reads the raw log file bytes for a transaction (asserting file content, not in-memory state).
 func readJournalRaw(t *testing.T, dir, id string) []byte {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(dir, id+".json"))
@@ -41,7 +41,7 @@ func readJournalRaw(t *testing.T, dir, id string) []byte {
 	return data
 }
 
-// journalStatus 返回日志文件中持久化的 status token。
+// journalStatus returns the persisted status token from the log file.
 func journalStatus(t *testing.T, dir, id string) string {
 	t.Helper()
 	var doc map[string]json.RawMessage
@@ -55,7 +55,7 @@ func journalStatus(t *testing.T, dir, id string) string {
 	return status
 }
 
-// requireErrIs 断言 err 命中哨兵。
+// requireErrIs asserts err matches a sentinel.
 func requireErrIs(t *testing.T, err, target error) {
 	t.Helper()
 	if !errors.Is(err, target) {
@@ -64,7 +64,7 @@ func requireErrIs(t *testing.T, err, target error) {
 }
 
 func TestTx_JSONShape_Minimal(t *testing.T) {
-	// Given: 一个只有必填键的步骤(returncode 0 也必须发射,不得 omit)。
+	// Given: a step carrying only required keys (returncode 0 must still be emitted, not omitted).
 	step := Step{Index: 1, Adapter: "service.set", Args: json.RawMessage(`{"name":"x"}`)}
 
 	// When
@@ -73,7 +73,7 @@ func TestTx_JSONShape_Minimal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Then: 键名/键序/缺省抑制逐字节锁定。
+	// Then: key names, order and default suppression are locked byte-for-byte.
 	want := `{"index":1,"adapter":"service.set","args":{"name":"x"},"op_result":{"returncode":0}}`
 	if string(b) != want {
 		t.Fatalf("Step JSON 漂移:\n got %s\nwant %s", b, want)
@@ -96,7 +96,7 @@ func TestTx_JSONShape_Full(t *testing.T) {
 	}
 }
 
-// reach 构造一个处于指定状态的合法事务(沿迁移表正向走)。
+// reach constructs a valid transaction in the given state (walking the transition table forward).
 func reach(t *testing.T, target Status) *Transaction {
 	t.Helper()
 	tx := mustBegin(t)
@@ -130,7 +130,7 @@ func reach(t *testing.T, target Status) *Transaction {
 	return tx
 }
 
-// markTo 把目标状态分派到对应的 Mark* 方法。
+// markTo dispatches the target state to the corresponding Mark* method.
 func markTo(t *testing.T, tx *Transaction, to Status) error {
 	t.Helper()
 	switch to {
@@ -151,7 +151,7 @@ func markTo(t *testing.T, tx *Transaction, to Status) error {
 func TestTx_Lifecycle_TransitionTable(t *testing.T) {
 	froms := []Status{StatusProposed, StatusApplying, StatusApplied, StatusRolledBack, StatusFailed}
 	tos := []Status{StatusApplying, StatusApplied, StatusRolledBack, StatusFailed}
-	// 与 tx.go 中文迁移表逐项一致。
+	// Matches the transition table in tx.go item by item.
 	legal := map[Status]map[Status]bool{
 		StatusProposed: {StatusApplying: true, StatusFailed: true},
 		StatusApplying: {StatusApplied: true, StatusFailed: true},
@@ -176,7 +176,7 @@ func TestTx_Lifecycle_TransitionTable(t *testing.T) {
 					}
 					return
 				}
-				// Then(拒绝侧):ErrInvalidTransition + 内存与日志均不变。
+				// Then (rejection side): ErrInvalidTransition, and neither memory nor log changes.
 				requireErrIs(t, err, ErrInvalidTransition)
 				if tx.Status != from {
 					t.Fatalf("被拒迁移改动了内存态: %s → %s", from, tx.Status)
@@ -190,8 +190,8 @@ func TestTx_Lifecycle_TransitionTable(t *testing.T) {
 	}
 }
 
-// TestTx_Lifecycle_HappyPath 走通计划钉的 5 态链路:
-// proposed→applying→applied→rolled_back(+failed 分支),逐步断言日志文件。
+// TestTx_Lifecycle_HappyPath walks the planned 5-state chain:
+// proposed→applying→applied→rolled_back (plus the failed branch), asserting the log file at each step.
 func TestTx_Lifecycle_HappyPath(t *testing.T) {
 	dir := useTxDir(t)
 	tx := mustBegin(t)
@@ -214,7 +214,7 @@ func TestTx_Lifecycle_HappyPath(t *testing.T) {
 	if err := tx.MarkApplied(); err != nil {
 		t.Fatal(err)
 	}
-	// applied 固化回滚计划(含逆序快照)。
+	// applied freezes the rollback plan (with snapshots in reverse order).
 	if len(tx.RollbackPlan.Steps) != 1 || tx.RollbackPlan.Steps[0].Adapter != "service.set" {
 		t.Fatalf("回滚计划未固化: %+v", tx.RollbackPlan)
 	}
@@ -224,7 +224,7 @@ func TestTx_Lifecycle_HappyPath(t *testing.T) {
 	if got := journalStatus(t, dir, tx.ID); got != "rolled_back" {
 		t.Fatalf("MarkRolledBack 后日志状态: %s", got)
 	}
-	// 终态再迁移必须被拒(表驱动已全覆盖,此处只验失败分支持久化)。
+	// Terminal-state transitions must be rejected (the table-driven test covers them; here we check failed persistence).
 	failed := mustBegin(t)
 	if err := failed.MarkFailed(); err != nil {
 		t.Fatal(err)
@@ -234,8 +234,9 @@ func TestTx_Lifecycle_HappyPath(t *testing.T) {
 	}
 }
 
-// TestTx_JournalContent_Fixture 用锁定的 CreatedAt/ID 断言日志全文逐字节
-// 等于 fixture(线上契约的最终防线;时间戳与 id 固定后 JSON 完全确定)。
+// TestTx_JournalContent_Fixture pins the full log text byte-for-byte against a fixture
+// with fixed CreatedAt/ID (the final wire-contract defense; JSON is fully determined
+// once timestamp and id are fixed).
 func TestTx_JournalContent_Fixture(t *testing.T) {
 	dir := useTxDir(t)
 	tx, err := beginWithID("0123deadbeef00ff")
@@ -281,7 +282,7 @@ func TestTx_Append_Rejections(t *testing.T) {
 		}
 	})
 	t.Run("MarkApplied跳过applying被拒", func(t *testing.T) {
-		// proposed 直达 applied 非法。
+		// proposed straight to applied is illegal.
 		tx := mustBegin(t)
 		requireErrIs(t, tx.MarkApplied(), ErrInvalidTransition)
 	})
@@ -290,7 +291,7 @@ func TestTx_Append_Rejections(t *testing.T) {
 func TestTx_Append_AutoIndexOverridesCaller(t *testing.T) {
 	useTxDir(t)
 	tx := mustBegin(t)
-	// 调用方传 42/7 → 一律被覆盖为 0/1(序号权威在 tx 层;非负即合法输入)。
+	// Caller passes 42/7 → overwritten to 0/1 (sequence authority is in the tx layer; non-negative values are valid input).
 	for _, junk := range []int{42, 7} {
 		if err := tx.Append(Step{Adapter: "a", Index: junk}); err != nil {
 			t.Fatal(err)
@@ -317,7 +318,7 @@ func TestTx_Append_RejectedAfterApplying(t *testing.T) {
 	if err := tx.Append(Step{Adapter: "late"}); err == nil {
 		t.Fatal("failed 终态禁止追加步骤")
 	}
-	// 内存被拒后日志里也只有最初 0 步(omitempty 下 "steps" 键应整体缺失)。
+	// After rejection the log holds only the initial 0 steps (with omitempty the "steps" key is absent entirely).
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(readJournalRaw(t, dir, tx.ID), &doc); err != nil {
 		t.Fatal(err)
@@ -333,7 +334,7 @@ func TestTx_Append_RejectedAfterApplying(t *testing.T) {
 	}
 }
 
-// TestTx_Append_PersistFailureRollsBack 写失败时内存回滚(日志与内存不分叉)。
+// TestTx_Append_PersistFailureRollsBack rolls back memory on write failure (log and memory never diverge).
 func TestTx_Append_PersistFailureRollsBack(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root 绕过 DAC 权限位,只读夹具不适用")

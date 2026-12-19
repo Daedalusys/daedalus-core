@@ -1,13 +1,16 @@
-// Package desiredview 把 tx journal 投影为 Current Desired View(期望视图)。
+// Package desiredview projects the tx journal into the Current Desired View.
 //
-// 语义单一事实源见 docs/desired-state-projection.md(daedalus-sdk#4 裁决):
-//   - 回放序 = tx.List() 的 created_at/id 全序,后写覆盖前写;
-//   - 唯一提交点是 applied:proposed/applying/failed/rolled_back 不贡献期望;
-//   - adapter→kind 是封闭映射表,表外忽略、表内解析失败即整体报错(fail-closed);
-//   - 视图是派生缓存,可删可重建,重建 = 全量 replay(无增量水位线)。
+// The single source of truth for semantics is docs/desired-state-projection.md
+// (daedalus-sdk#4 ruling):
+//   - replay order = tx.List()'s total order over created_at/id, later writes win;
+//   - the only commit point is applied: proposed/applying/failed/rolled_back contribute nothing;
+//   - adapter→kind is a closed mapping table: out-of-table adapters are ignored, and
+//     an in-table parse failure fails the whole projection (fail-closed);
+//   - the view is a derived cache that can be deleted and rebuilt; rebuilding is a
+//     full replay (no incremental watermark).
 //
-// 消费者是未来的 daedalus-controller;本包零副作用、
-// 不写任何文件、不驱动任何变更。
+// The consumer is the future daedalus-controller; this package is side-effect-free
+// and writes no files.
 package desiredview
 
 import (
@@ -22,23 +25,26 @@ import (
 	"github.com/Daedalusys/daedalus-core/internal/tx"
 )
 
-// adapterKinds 是适配器 → 资源 kind 的封闭映射(与 cmd/daedalus-tx 注册表同步;
-// 新 transactable kind 落地时在此登记,同时更新投影文档)。
+// adapterKinds is the closed adapter → resource kind mapping (kept in sync with
+// the cmd/daedalus-tx registry; register new transactable kinds here and update
+// the projection doc).
 var adapterKinds = map[string]objectmodel.Kind{
 	"service.set": objectmodel.KindService,
 	"package.set": objectmodel.KindPackage,
 }
 
-// stepArgs 是已知适配器 args 的投影侧最小形状(两键;未知键拒绝,
-// 与各适配器 parse*Args 的注入防线一致)。DesiredState 用指针区分
-// 「缺失」与「空串」——键缺失即损坏,不得投影为空期望。
+// stepArgs is the minimal projection-side shape of known adapter args (two keys;
+// unknown keys are rejected, matching each adapter's parse*Args injection guard).
+// DesiredState is a pointer to distinguish missing from empty string: a missing
+// key is corruption and must not project as an empty desired state.
 type stepArgs struct {
 	Name         string  `json:"name"`
 	DesiredState *string `json:"desired_state"`
 }
 
-// Entry 是期望视图一行:某资源当前期望 + 贡献该期望的最后事务 id。
-// SourceTx 是 generation 语义的第一个真实消费点。
+// Entry is one desired-view row: a resource's current desired state plus the ID
+// of the last transaction that contributed it. SourceTx is the first real consumer
+// of generation semantics.
 type Entry struct {
 	Kind         objectmodel.Kind `json:"kind"`
 	Name         string           `json:"name"`
@@ -48,16 +54,18 @@ type Entry struct {
 
 type key struct{ kind, name string }
 
-// View 是 Current Desired View:派生缓存,只读投影结果。
+// View is the Current Desired View: a derived cache holding the read-only projection result.
 type View struct{ m map[key]Entry }
 
-// Get 返回指定资源当前期望;ok=false 表示无任何 applied 事务声明过它。
+// Get returns the current desired state for a resource; ok=false means no applied
+// transaction has ever declared it.
 func (v *View) Get(kind objectmodel.Kind, name string) (Entry, bool) {
 	e, ok := v.m[key{string(kind), name}]
 	return e, ok
 }
 
-// Entries 按 (kind, name) 升序返回全部行(确定性输出,供事件/diff 消费)。
+// Entries returns all rows in ascending (kind, name) order (deterministic output
+// for event/diff consumers).
 func (v *View) Entries() []Entry {
 	out := make([]Entry, 0, len(v.m))
 	for _, e := range v.m {
@@ -72,9 +80,10 @@ func (v *View) Entries() []Entry {
 	return out
 }
 
-// Project 是把事务列表(须已按回放序排列)投影为视图的纯函数。
-// 表外 adapter 忽略(非对象模型资源);表内 args 解析失败 → 整体报错,
-// 绝不静默丢弃一条期望。
+// Project is a pure function that projects a transaction list (must already be
+// in replay order) into a view. Out-of-table adapters are ignored (not object-model
+// resources); in-table args parse failure fails the whole projection — never
+// silently drop a desired state.
 func Project(txs []*tx.Transaction) (*View, error) {
 	v := &View{m: map[key]Entry{}}
 	for _, t := range txs {
@@ -98,7 +107,8 @@ func Project(txs []*tx.Transaction) (*View, error) {
 	return v, nil
 }
 
-// Load 从 dirs.TxRoot() 全量重放(journal 损坏即报错;上界 = 事务文件数)。
+// Load fully replays from dirs.TxRoot() (a corrupt journal fails; upper bound =
+// number of transaction files).
 func Load() (*View, error) {
 	txs, err := tx.List()
 	if err != nil {
@@ -107,9 +117,10 @@ func Load() (*View, error) {
 	return Project(txs)
 }
 
-// ViewWithForTest 仅供测试使用 — 生产代码禁止调用。
-// 直接把 Entry 列表构造为 View,绕过 desiredview.Load 的 journal 依赖。
-// 函数名前缀 "ViewWithForTest" 是约定;若生产代码误调,review 应拒。
+// ViewWithForTest is for tests only — production code must not call it.
+// It builds a View directly from Entry rows, bypassing desiredview.Load's journal
+// dependency. The "ViewWithForTest" prefix is the convention; review must reject
+// any production caller.
 func ViewWithForTest(entries []Entry) *View {
 	m := make(map[key]Entry, len(entries))
 	for _, e := range entries {

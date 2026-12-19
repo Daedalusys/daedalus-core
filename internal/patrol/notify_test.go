@@ -1,7 +1,8 @@
 package patrol_test
 
-// 本文件钉住变化驱动的邮件口径:主题带节点与三个计数,正文三组都贴工具原文证据,
-// 没有三类变化(含只有持续项)时一封信都不发。
+// This file pins the change-driven email rules: the subject carries the node and three counts, all three
+// body groups paste verbatim tool-output evidence, and when none of the three change categories exists
+// (including ongoing-only) not even one message is sent.
 
 import (
 	"errors"
@@ -11,8 +12,8 @@ import (
 	"github.com/Daedalusys/daedalus-core/internal/patrol"
 )
 
-// mailFixture 返回一份三类各一条、另带一条持续项的变化集。
-// 证据故意包含换行与中文,用来钉住「逐字贴、不转义、不摘要」。
+// mailFixture returns a change set with one entry in each of the three categories plus one ongoing item.
+// Evidence intentionally contains newlines and Chinese to pin "paste verbatim, no escaping, no summarizing".
 func mailFixture() patrol.Changes {
 	return patrol.Changes{
 		Added: []patrol.Finding{{
@@ -70,14 +71,15 @@ func TestFormatMail_ThreeGroups(t *testing.T) {
 	ch := mailFixture()
 	subject, body := patrol.FormatMail("lab-a", ch)
 
-	// 整串钉住:前缀、全角冒号、` · ` 分隔符与「零组也要列出」都是收件人扫邮件时
-	// 依赖的形态,改坏任何一个都不该只是「子串还在」。
+	// Pin the whole string: prefix, full-width colon, ` · ` separator and "list zero groups too" are
+	// the shapes recipients rely on when scanning mail; breaking any of them must not merely pass as
+	// "the substring is still there".
 	wantSubject := "[Daedalus] lab-a 巡检：新增 1 · 恶化 1 · 恢复 1"
 	if subject != wantSubject {
 		t.Errorf("主题 = %q, want %q", subject, wantSubject)
 	}
 
-	// 组标题与组顺序都钉住:邮件是给人按固定顺序扫的。
+	// Group headings and order are pinned too: recipients scan email in a fixed order.
 	headings := []string{"== 新增 (1) ==", "== 恶化 (1) ==", "== 恢复 (1) =="}
 	lastIdx := -1
 	for _, heading := range headings {
@@ -104,7 +106,7 @@ func TestFormatMail_ThreeGroups(t *testing.T) {
 				}
 			}
 			for _, ev := range f.Evidence {
-				// 证据原文必须逐字出现(含换行),否则「证据是工具返回原文」这条信任前提就断了。
+				// Evidence text must appear verbatim (including newlines), otherwise the trust premise "evidence is tool output verbatim" breaks.
 				if !strings.Contains(body, ev.Output) {
 					t.Errorf("%s 组正文没有原样贴出工具 %s 的输出,期望包含 %q\n实际正文:\n%s",
 						name, ev.Tool, ev.Output, body)
@@ -125,7 +127,7 @@ func TestFormatMail_NoChangesIsEmpty(t *testing.T) {
 	}
 }
 
-// 只有持续项时也算「没有变化」:一封信都不该发。
+// Ongoing-only also counts as "no changes": not one message should be sent.
 func TestFormatMail_OngoingOnlyIsEmpty(t *testing.T) {
 	ch := patrol.Changes{Ongoing: mailFixture().Ongoing}
 	subject, body := patrol.FormatMail("lab-a", ch)
@@ -175,7 +177,7 @@ func TestNotify_ChangesSendsOnce(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("有变化时应恰好发一封,实际 %d 封", len(got))
 	}
-	// 节点从发现里取:一轮变化都属于同一台机器,调用方不必另传。
+	// The node is taken from the findings: one round's changes all belong to one machine, so callers need not pass it separately.
 	if !strings.Contains(got[0], "lab-a") {
 		t.Errorf("主题应带节点 lab-a,实际:\n%s", got[0])
 	}
@@ -194,7 +196,7 @@ func TestNotify_PropagatesSendError(t *testing.T) {
 	}
 }
 
-// 节点名拿不到(空串)时主题退化成没有前缀,而不是出现两个空格或丢掉整段。
+// When the node name is unavailable (empty string) the subject degrades to no prefix, rather than two spaces or a dropped section.
 func TestFormatMail_EmptyNodeKeepsSubjectReadable(t *testing.T) {
 	subject, body := patrol.FormatMail("", mailFixture())
 	want := "[Daedalus] 巡检：新增 1 · 恶化 1 · 恢复 1"
@@ -206,8 +208,8 @@ func TestFormatMail_EmptyNodeKeepsSubjectReadable(t *testing.T) {
 	}
 }
 
-// 有变化却没装配投递函数:必须报错而不是 panic —— panic 会把这一轮的
-// 状态与退出码一起带走。
+// Changes present but delivery function not wired: must return an error rather than panic — a panic
+// would take the round's state and exit code with it.
 func TestNotify_NilSendIsAnErrorNotPanic(t *testing.T) {
 	err := patrol.Notify(mailFixture(), nil)
 	if err == nil {
