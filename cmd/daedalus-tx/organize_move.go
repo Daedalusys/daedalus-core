@@ -1,21 +1,24 @@
 package main
 
-// organize_move.go —— organize.move 事务适配器(daedalus.organize 插件的写通道)。
+// organize_move.go -- organize.move transaction adapter (write channel of the
+// daedalus.organize plugin).
 //
-// 三段生命周期(与 adapter.go 的 Adapter 契约对齐):
-//   - Propose: 解析 args → 每个 move 经 pathguard.ValidateWritePath 校验
-//     from(source,必须存在)+ to 的最深现存祖先(防止写逃逸出白名单/写
-//     只读系统目录);快照 from 现状{mode/size/sha256};零副作用。
-//   - Apply:   重校验纵深防御 → MkdirAll(to 的父目录,幂等)→ os.Rename;
-//     任一 rename 失败立即返 Returncode=1 并携带失败目标。
-//   - Rollback: 倒序 os.Rename(to → from),前提是 from 的父目录仍在白名单内
-//     且父目录可建;不尝试恢复已删除的子目录树(mkdir 不撤销,与 issue #3
-//     范围对齐)。
+// Three lifecycle stages (matching the Adapter contract in adapter.go):
+//   - Propose: parse args -> validate each move's from (source, must exist) and
+//     the deepest existing ancestor of to via pathguard.ValidateWritePath (so
+//     writes cannot escape the allowlist or hit read-only system dirs); snapshot
+//     from's {mode/size/sha256}; zero side effects.
+//   - Apply: re-validate (defense in depth) -> MkdirAll(to's parent, idempotent)
+//     -> os.Rename; any rename failure returns Returncode=1 with the failed target.
+//   - Rollback: reverse-order os.Rename(to -> from), provided from's parent is
+//     still within the allowlist and creatable; deleted subdirectory trees are
+//     not restored (mkdir is not undone, matching issue #3 scope).
 //
-// 安全约束:
-//   - 写二档校验在任何副作用之前, fail-closed;
-//   - 直 argv(non-exec), 不 spawn shell;
-//   - confirm_token 校验由插件侧完成(在 spawn 本适配器之前), tx 层不感知 token。
+// Security constraints:
+//   - Tier-2 write validation runs before any side effect, fail-closed;
+//   - direct argv, no shell spawn;
+//   - confirm_token validation happens in the plugin before spawning this
+//     adapter; the tx layer does not see tokens.
 
 import (
 	"bytes"
@@ -33,14 +36,13 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/pathguard"
 )
 
-// organizeMoveArgs 是步骤 args 的线上形态(v1 单层 schema, 未知键拒绝)。
+// organizeMoveArgs is the wire shape of step args (v1 single-level schema, unknown keys rejected).
 type organizeMoveArgs struct {
 	PlanID string              `json:"plan_id"`
 	Moves  []organizeMoveEntry `json:"moves"`
 }
 
-// organizeMoveEntry 是单条 move 的入参形态。size_bytes/rule 留作审计上下文,
-// 不参与校验与副作用判定。
+// organizeMoveEntry is the input shape of one move. size_bytes/rule are audit context only and do not affect validation or side effects.
 type organizeMoveEntry struct {
 	From      string `json:"from"`
 	To        string `json:"to"`
@@ -48,8 +50,8 @@ type organizeMoveEntry struct {
 	Rule      string `json:"rule"`
 }
 
-// organizeSnapshot 是单条 move 在 Propose 期的 from 现状快照。sha256 用于
-// 漂移检测/审计线索, 不参与 Rollback 的内容恢复(issue #3 范围)。
+// organizeSnapshot is the Propose-time snapshot of from for one move. sha256 is
+// for drift detection/audit trails, not content restoration in Rollback (issue #3 scope).
 type organizeSnapshot struct {
 	From   string `json:"from"`
 	To     string `json:"to"`
@@ -58,27 +60,27 @@ type organizeSnapshot struct {
 	SHA256 string `json:"sha256,omitempty"`
 }
 
-// organizeMoveBefore 是 Propose 期快照集合(回滚依据: 知道 from/to, 倒序
-// os.Rename(to→from) 即恢复文件名布局)。
+// organizeMoveBefore is the Propose-time snapshot collection (rollback basis:
+// knowing from/to lets reverse os.Rename(to->from) restore the file layout).
 type organizeMoveBefore struct {
 	Snapshots []organizeSnapshot `json:"snapshots"`
 }
 
-// organizeMoveAfter 是提议的目标态视图: 待应用的 move 列表。
+// organizeMoveAfter is the proposed target-state view: the list of moves to apply.
 type organizeMoveAfter struct {
 	Moves []organizeMoveRecord `json:"moves"`
 }
 
-// organizeMoveRecord 是 after 的纯形态: 仅 from/to, 不带大小/哈希等冗余。
+// organizeMoveRecord is the minimal after shape: only from/to, no size/hash redundancy.
 type organizeMoveRecord struct {
 	From string `json:"from"`
 	To   string `json:"to"`
 }
 
-// organizeMoveAdapter 无状态空壳: 三段生命周期已全部落地, RegisterAdapter 进 registry。
+// organizeMoveAdapter is a stateless shell; all three lifecycle stages are implemented here.
 type organizeMoveAdapter struct{}
 
-// parseOrganizeMoveArgs 边界解析(DisallowUnknownFields: 手改注入的多余键即拒)。
+// parseOrganizeMoveArgs parses the boundary strictly (DisallowUnknownFields rejects injected extra keys).
 func parseOrganizeMoveArgs(raw json.RawMessage) (organizeMoveArgs, error) {
 	var in organizeMoveArgs
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -103,9 +105,10 @@ func parseOrganizeMoveArgs(raw json.RawMessage) (organizeMoveArgs, error) {
 	return in, nil
 }
 
-// Propose 校验并快照每个 from 路径, 零副作用(to 在 Apply 期才被创建)。
-// to 的校验通过"最深现存祖先 + ValidateWritePath"实现: 允许 to 尚不存在
-// (os.Rename 会创建), 但父目录必须真实存在且落在白名单内。
+// Propose validates and snapshots each from path with zero side effects (to is
+// only created during Apply). to is validated via "deepest existing ancestor +
+// ValidateWritePath": to may not exist yet (os.Rename creates it), but its
+// parent must really exist and lie within the allowlist.
 func (organizeMoveAdapter) Propose(_ context.Context, args json.RawMessage) (json.RawMessage, json.RawMessage, error) {
 	in, err := parseOrganizeMoveArgs(args)
 	if err != nil {
@@ -123,8 +126,9 @@ func (organizeMoveAdapter) Propose(_ context.Context, args json.RawMessage) (jso
 		if err != nil {
 			return nil, nil, fmt.Errorf("organize.move move[%d] to 写二档拒绝 %q: %w", i, m.To, err)
 		}
-		// 纵深防御: canonicalTo 若真实已存在, 则冲突未被前置 strategy 处理, 拒绝
-		// (策略已经 rename/skip/abort 处理过, 此处命中即视为漂移)。
+		// Defense in depth: if canonicalTo really exists, the upstream strategy
+		// did not handle a conflict; reject (the strategy already handles
+		// rename/skip/abort, so hitting this means drift).
 		if _, err := os.Lstat(canonicalTo); err == nil {
 			return nil, nil, fmt.Errorf("organize.move move[%d] to %q 已存在, 冲突未被前置 strategy 处理", i, canonicalTo)
 		}
@@ -160,13 +164,16 @@ func (organizeMoveAdapter) Propose(_ context.Context, args json.RawMessage) (jso
 	return beforeJSON, afterJSON, nil
 }
 
-// canonicalizeDest 把 to 解析成"通过真实祖先 EvalSymlinks 后接词法尾段"的
-// 绝对路径。目的:封堵 `link/../etc/x` 这种借中间符号链接逃出白名单的写法。
-// 词法层面 filepath.Dir(to) 已经把 .. 折叠,但这只对纯词法路径成立;若中间
-// 某段是符号链接,内核解释时 .. 会按链接目标的父目录走,词法净化与内核解析
-// 不再等价。这里把最深现存祖先用 EvalSymlinks 固化,再用 filepath.Rel + Join
-// 把剩余尾段拼回,确保内核看到的目标路径的"父目录"与校验通过的父目录同源。
-// 同时显式拒绝相对路径、空字节、尾段含 .. 段,以多层防线覆盖边角。
+// canonicalizeDest resolves to into an absolute path made of the real ancestor
+// via EvalSymlinks plus the lexical tail. Purpose: block tricks like
+// `link/../etc/x` that escape the allowlist through an intermediate symlink.
+// Lexically, filepath.Dir(to) folds .., but that holds only for purely lexical
+// paths; when an intermediate component is a symlink, the kernel interprets ..
+// relative to the link target's parent, so lexical cleaning and kernel
+// resolution diverge. Pinning the deepest existing ancestor with EvalSymlinks
+// and reattaching the tail via filepath.Rel + Join ensures the kernel's parent
+// is the same one validated. It also rejects relative paths, null bytes, and
+// tails containing .. segments as layered defenses.
 func canonicalizeDest(to string) (string, error) {
 	if to == "" {
 		return "", fmt.Errorf("dest must be non-empty")
@@ -181,7 +188,7 @@ func canonicalizeDest(to string) (string, error) {
 	for {
 		parent := filepath.Dir(p)
 		if parent == p {
-			// 已到根,根必然存在。但 root 通常不在 AllowedDirs,直接拒。
+			// Reached /, which always exists, but root is usually not in AllowedDirs, so reject.
 			_, err := pathguard.ValidateWritePath(parent)
 			return "", err
 		}
@@ -207,18 +214,18 @@ func canonicalizeDest(to string) (string, error) {
 	}
 }
 
-// Apply 重校验 + MkdirAll 父目录 + os.Rename。
+// Apply re-validates, MkdirAll's the parent, then os.Rename.
 func (organizeMoveAdapter) Apply(_ context.Context, step tx.Step) tx.OpResult {
 	var before organizeMoveBefore
 	if err := json.Unmarshal(step.BeforeState, &before); err != nil {
 		return tx.OpResult{Returncode: 1, Error: fmt.Sprintf("organize.move 解析 before 失败: %v", err)}
 	}
 	for _, snap := range before.Snapshots {
-		// 纵深防御: Apply 再次校验 from(防 BeforeState 被篡改)。
+		// Defense in depth: re-validate from in case BeforeState was tampered with.
 		if _, err := pathguard.ValidateWritePath(snap.From); err != nil {
 			return tx.OpResult{Returncode: 1, Error: fmt.Sprintf("organize.move Apply 写二档拒绝 from %q: %v", snap.From, err)}
 		}
-		// 重新规范化 to(防 BeforeState.To 被篡改或中间链被替换)。
+		// Re-canonicalize to in case BeforeState.To was tampered with or a link chain was swapped.
 		canonicalTo, err := canonicalizeDest(snap.To)
 		if err != nil {
 			return tx.OpResult{Returncode: 1, Error: fmt.Sprintf("organize.move Apply 写二档拒绝 to %q: %v", snap.To, err)}
@@ -233,9 +240,9 @@ func (organizeMoveAdapter) Apply(_ context.Context, step tx.Step) tx.OpResult {
 	return tx.OpResult{Returncode: 0}
 }
 
-// Rollback 倒序 os.Rename(to → from), 重建原始文件名布局;from 的父目录已
-// 存在于 Propose 期(目标文件已存在意味着父目录必然存在), 此处仅做
-// MkdirAll 幂等保险。
+// Rollback renames in reverse order (to -> from) to rebuild the original layout;
+// from's parent already existed at Propose time (the source file existed, so its
+// parent did), and MkdirAll here is only idempotent insurance.
 func (organizeMoveAdapter) Rollback(_ context.Context, step tx.Step) tx.OpResult {
 	var before organizeMoveBefore
 	if err := json.Unmarshal(step.BeforeState, &before); err != nil {
@@ -243,7 +250,7 @@ func (organizeMoveAdapter) Rollback(_ context.Context, step tx.Step) tx.OpResult
 	}
 	for i := len(before.Snapshots) - 1; i >= 0; i-- {
 		snap := before.Snapshots[i]
-		// from 在 Apply 后已不存在, 规范化其最深现存祖先并校验。
+		// from no longer exists after Apply; canonicalize and validate its deepest existing ancestor.
 		canonicalFrom, err := canonicalizeDest(snap.From)
 		if err != nil {
 			return tx.OpResult{Returncode: 1, Error: fmt.Sprintf("organize.move Rollback 写二档拒绝 from %q: %v", snap.From, err)}
@@ -251,7 +258,7 @@ func (organizeMoveAdapter) Rollback(_ context.Context, step tx.Step) tx.OpResult
 		if err := os.MkdirAll(filepath.Dir(canonicalFrom), 0755); err != nil {
 			return tx.OpResult{Returncode: 1, Error: fmt.Sprintf("organize.move Rollback 创建 from 父目录 %q 失败: %v", filepath.Dir(canonicalFrom), err)}
 		}
-		// canonicalFrom 若已存在(极端并发/手动干预), 失败即停, 不强行覆盖。
+		// If canonicalFrom already exists (extreme concurrency/manual intervention), stop without overwriting.
 		if _, err := os.Lstat(canonicalFrom); err == nil {
 			return tx.OpResult{Returncode: 1, Error: fmt.Sprintf("organize.move Rollback from %q 已存在, 无法还原", canonicalFrom)}
 		}
@@ -262,7 +269,7 @@ func (organizeMoveAdapter) Rollback(_ context.Context, step tx.Step) tx.OpResult
 	return tx.OpResult{Returncode: 0}
 }
 
-// organizeSha256File 流式计算文件摘要(用于漂移检测/审计线索,非内容备份)。
+// organizeSha256File streams the file digest (for drift detection/audit trails, not content backup).
 func organizeSha256File(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {

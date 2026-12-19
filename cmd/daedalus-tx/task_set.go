@@ -1,11 +1,13 @@
 package main
 
-// task_set.go —— task.set 事务适配器(user 域 systemd timer 生命周期)。
+// task_set.go -- task.set transaction adapter (user-scope systemd timer lifecycle).
 //
-// desired_state 三值封闭 enabled|disabled|absent。前两者映射 systemctl --user
-// enable|disable;absent 走 observe → 必要时 disable → rm → daemon-reload 复合路径。
-// 文件缺失时 Propose 一律拒(enabled/disabled 会失败,absent 也需要可逆快照)。
-// 逆动词映射按 before.enabled_state 恢复;表外值不发动词(尽力恢复语义)。
+// desired_state is frozen to three values enabled|disabled|absent. The first two
+// map to systemctl --user enable|disable; absent uses the composite path
+// observe -> disable if needed -> rm -> daemon-reload. A missing file is always
+// rejected in Propose (enabled/disabled would fail, and absent needs a
+// reversible snapshot). Inverse verb mapping restores from before.enabled_state;
+// off-table values emit no verb (best-effort restore).
 
 import (
 	"bytes"
@@ -19,34 +21,35 @@ import (
 	"github.com/Daedalusys/daedalus-core/internal/tx"
 )
 
-// taskSetVerbs (词表): desired_state → systemd --user 动词的冻结映射。
-// 表外值由 taskSetArgs 解析前的 taskStateOK 拒;Propose 提前拒,与 package.set 同款。
+// taskSetVerbs is the frozen desired_state -> systemd --user verb mapping.
+// Off-table values are rejected by taskStateOK before taskSetArgs parsing and
+// early in Propose, same as package.set.
 var taskSetVerbs = map[string]string{
 	"enabled":  "enable",
 	"disabled": "disable",
 	"absent":   "remove",
 }
 
-// taskSetInverseVerbs (恢复语义): enabled→enable / disabled→disable。
-// 表外状态(static/linked/masked/空/未知)不发动词,stdout 记原因——单动词无法可靠复原
-// 中间态。
+// taskSetInverseVerbs (restore semantics): enabled->enable / disabled->disable.
+// Off-table states (static/linked/masked/empty/unknown) emit no verb and log the
+// reason on stdout -- a single verb cannot reliably restore intermediate states.
 var taskSetInverseVerbs = map[string]string{
 	"enabled":  "enable",
 	"disabled": "disable",
 }
 
-// taskFileMissingMsg 是 Propose 在文件缺失时的统一拒串(三值一致拒;逐字锁定,
-// 消费方在测试里逐字比对)。
+// taskFileMissingMsg is the unified rejection when the file is missing in Propose (all three states reject alike; pinned verbatim, consumers compare it verbatim in tests).
 const taskFileMissingMsg = "task file not found: %s (task.set 只管理已存在的 timer;创建走 cron 替代 plan)"
 
-// taskSetArgs 是步骤 args 的线上形态(锁定两键 schema, 未知键拒绝)。
+// taskSetArgs is the wire shape of step args (locked two-key schema, unknown keys rejected).
 type taskSetArgs struct {
 	Name         string `json:"name"`
 	DesiredState string `json:"desired_state"`
 }
 
-// taskSetBefore 是 Propose 期的现状快照: timer_name 与 unit_file 恒在; file_content
-// 在文件缺失时整键缺席(*string + omitempty); enabled_state 恒在(Propose 已读到 systemd)。
+// taskSetBefore is the Propose-time snapshot: timer_name and unit_file are always
+// present; file_content is omitted when the file is missing (*string + omitempty);
+// enabled_state is always present (Propose already read systemd).
 type taskSetBefore struct {
 	TimerName    string  `json:"timer_name"`
 	UnitFile     string  `json:"unit_file"`
@@ -54,25 +57,26 @@ type taskSetBefore struct {
 	EnabledState string  `json:"enabled_state"`
 }
 
-// taskSetAfter 提议的目标态视图: verb 为映射后的 systemd 动词(enabled|disabled|absent);
-// enabled|disabled 对应 enable/disable;absent 用 "remove" 标记语义差异(Apply 据此走
-// observe+disable+rm+daemon-reload 复合流程)。
+// taskSetAfter is the proposed target-state view: verb is the mapped systemd verb
+// (enabled|disabled|absent); enabled|disabled map to enable/disable while absent
+// uses "remove" to mark the different semantics (Apply then runs the
+// observe+disable+rm+daemon-reload composite flow).
 type taskSetAfter struct {
 	Timer        string `json:"timer"`
 	DesiredState string `json:"desired_state"`
 	Verb         string `json:"verb,omitempty"`
 }
 
-// taskSetAdapter 无状态空壳: 生命周期三段已全部落地;RegisterAdapter 进 registry。
+// taskSetAdapter is a stateless shell; all three lifecycle stages are implemented here.
 type taskSetAdapter struct{}
 
-// taskStateOK 报告 state 是否属于 v1 task.set 的 desired_state 集合(封闭三值)。
+// taskStateOK reports whether state belongs to the v1 task.set desired_state set (three closed values).
 func taskStateOK(state string) bool {
 	_, ok := taskSetVerbs[state]
 	return ok
 }
 
-// parseTaskSetArgs 严格解析(DisallowUnknownFields, 镜像 service_set.go)。
+// parseTaskSetArgs parses strictly (DisallowUnknownFields, mirroring service_set.go).
 func parseTaskSetArgs(raw json.RawMessage) (taskSetArgs, error) {
 	var in taskSetArgs
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -89,8 +93,9 @@ func parseTaskSetArgs(raw json.RawMessage) (taskSetArgs, error) {
 	return in, nil
 }
 
-// Propose: 解析 → 词表门 → 名称门(隐式 .timer 后缀)→ resolveUnitFile +
-// guardUnitPath → 文件快照 → 三值文件存在性门 → enabled_state 观测 → 双快照序列化。
+// Propose: parse -> vocabulary gate -> name gate (implicit .timer suffix) ->
+// resolveUnitFile + guardUnitPath -> file snapshot -> all-state existence gate
+// -> enabled_state observation -> serialize both snapshots.
 func (taskSetAdapter) Propose(ctx context.Context, args json.RawMessage) (json.RawMessage, json.RawMessage, error) {
 	in, err := parseTaskSetArgs(args)
 	if err != nil {
@@ -115,8 +120,9 @@ func (taskSetAdapter) Propose(ctx context.Context, args json.RawMessage) (json.R
 		return nil, nil, err
 	}
 	if content == nil {
-		// 三值一致 fail-closed:enabled 在无文件时 systemctl enable 会失败;disabled 也因
-		// unit 不存在失败;absent 无副作用但 Propose 需要可逆快照才能生成回滚计划。
+		// All-state fail-closed: enable fails without a file; disable also fails
+		// because the unit does not exist; absent has no side effect but Propose
+		// needs a reversible snapshot to build a rollback plan.
 		return nil, nil, fmt.Errorf(taskFileMissingMsg, target)
 	}
 	enabled, err := observeUnitEnabledState(ctx, timer)
@@ -139,8 +145,9 @@ func (taskSetAdapter) Propose(ctx context.Context, args json.RawMessage) (json.R
 	return before, after, nil
 }
 
-// Apply: 三连重校验 → 词表映射 → 直发 systemd → absent 走复合流程。
-// disable 失败即整体失败,后续 rm **不**执行。
+// Apply: re-validate all three -> verb mapping -> direct systemd -> absent uses
+// the composite flow. A failed disable fails the whole step, and the subsequent
+// rm does **not** run.
 func (taskSetAdapter) Apply(ctx context.Context, step tx.Step) tx.OpResult {
 	in, err := parseTaskSetArgs(step.Args)
 	if err != nil {
@@ -175,8 +182,8 @@ func (taskSetAdapter) Apply(ctx context.Context, step tx.Step) tx.OpResult {
 		return res
 
 	case "absent":
-		// 复合流程:observe → 必要时 disable → rm → daemon-reload。
-		// 任一步失败即整体失败,**不**继续 rm。
+		// Composite flow: observe -> disable if needed -> rm -> daemon-reload.
+		// Any failure fails the whole step; rm does **not** continue.
 		var agg tx.OpResult
 		currentEnabled, err := observeUnitEnabledState(ctx, timer)
 		if err != nil {
@@ -211,12 +218,13 @@ func (taskSetAdapter) Apply(ctx context.Context, step tx.Step) tx.OpResult {
 		}
 		return agg
 	}
-	// unreachable due to taskStateOK 守卫
+	// unreachable due to the taskStateOK guard
 	return tx.OpResult{Returncode: 1, Error: fmt.Sprintf("unknown desired_state %q", in.DesiredState)}
 }
 
-// Rollback (g-h): 三连重校验 + 快照 unit_file 守卫 → file_content 漂移恢复(写后
-// daemon-reload)→ enabled_state 恢复(表外值不发动词)。
+// Rollback: re-validate all three + guard the snapshot unit_file -> restore
+// drifted file_content (daemon-reload after write) -> restore enabled_state
+// (off-table values emit no verb).
 func (taskSetAdapter) Rollback(ctx context.Context, step tx.Step) tx.OpResult {
 	in, err := parseTaskSetArgs(step.Args)
 	if err != nil {
@@ -253,9 +261,10 @@ func (taskSetAdapter) Rollback(ctx context.Context, step tx.Step) tx.OpResult {
 
 	var agg tx.OpResult
 
-	// 恢复文件(仅在漂移时): file_content 非 nil 且当前内容 ≠ 快照 → restoreUnitFile;
-	// 文件 content 为 nil(Propose 时本就不存在)而当前文件存在 → **不删除**(A3
-	// 非适配器所建文件,stdout 记原因)。
+	// Restore the file (only on drift): file_content non-nil and current content
+	// != snapshot -> restoreUnitFile; if file_content is nil (absent at Propose)
+	// and a file exists now, **do not delete** it (A3: not created by this
+	// adapter; log the reason on stdout).
 	if before.FileContent != nil {
 		cur, rerr := readUnitFileSnapshot(before.UnitFile)
 		if rerr != nil {
@@ -276,7 +285,7 @@ func (taskSetAdapter) Rollback(ctx context.Context, step tx.Step) tx.OpResult {
 			}
 		}
 	} else {
-		// file_content 为 nil 且当前文件存在 → 不删(非适配器所建文件,防误删)。
+		// file_content is nil and a file exists now -> do not delete (not created by this adapter; prevents accidental deletion).
 		if cur, rerr := readUnitFileSnapshot(before.UnitFile); rerr == nil && cur != nil {
 			agg.Stdout += fmt.Sprintf(
 				"file_content 在提议时为 nil(snapshot 记录无原文件), 当前文件存在 %s, 跳过删除(非适配器所建)\n",

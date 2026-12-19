@@ -1,10 +1,12 @@
 package main
 
-// service_set_exec.go —— service.set 的进程与文件助手层。
+// service_set_exec.go -- process and file helper layer for service.set.
 //
-// service_set.go 负责三段生命周期的编排与校验; 本文件只做两件机械事:
-// systemctl argv 直发(含超时/退出码规范化)与单元文件的逐字快照/恢复。
-// 守卫与解析在 unitguard.go —— 三个文件各守一摊, 互不越界。
+// service_set.go orchestrates and validates the three lifecycle stages; this
+// file only does two mechanical jobs: direct systemctl argv execution (with
+// timeout/exit-code normalization) and verbatim unit file snapshot/restore.
+// Guards and parsing live in unitguard.go -- the three files keep separate
+// responsibilities.
 
 import (
 	"bytes"
@@ -17,7 +19,7 @@ import (
 	"strings"
 )
 
-// readUnitFileSnapshot 逐字读单元文件: 不存在 → (nil, nil)(快照键缺席); 其余读错上抛。
+// readUnitFileSnapshot reads the unit file verbatim: missing -> (nil, nil) (snapshot key omitted); other read errors propagate.
 func readUnitFileSnapshot(path string) (*string, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -30,8 +32,9 @@ func readUnitFileSnapshot(path string) (*string, error) {
 	return &s, nil
 }
 
-// restoreUnitFile 恢复内核: 当前内容 == 快照 → 不动并回 false;
-// 不同或缺失 → 逐字写回并回 true(已存在文件的权限位由 WriteFile 保留)。
+// restoreUnitFile is the restore kernel: current content == snapshot -> no-op
+// and false; different or missing -> write verbatim and return true (WriteFile
+// preserves permission bits for existing files).
 func restoreUnitFile(path, want string) (bool, error) {
 	cur, err := os.ReadFile(path)
 	switch {
@@ -46,8 +49,9 @@ func restoreUnitFile(path, want string) (bool, error) {
 	return true, nil
 }
 
-// observeActiveState (b) 条款: argv 直发 `systemctl --user show <unit> --property=ActiveState`
-// 并解析 KEY=VALUE; 执行失败或输出缺键 → 错误(Propose 据此 exit 1)。
+// observeActiveState runs `systemctl --user show <unit> --property=ActiveState`
+// via direct argv and parses KEY=VALUE; execution failure or missing key ->
+// error (Propose exits 1).
 func observeActiveState(ctx context.Context, unit string) (string, error) {
 	res := systemctlUser(ctx, "show", unit, "--property=ActiveState")
 	if res.Returncode != 0 || res.Error != "" {
@@ -61,9 +65,9 @@ func observeActiveState(ctx context.Context, unit string) (string, error) {
 	return "", errors.New("ActiveState 观测失败: systemctl 输出缺 ActiveState 字段")
 }
 
-// systemctlUser argv 直发执行 `systemctl --user <args...>`(绝不经过 sh -c)。
-// 规范化为 tx.OpResult: rc=子进程退出码; 无法启动 → 126(shellpolicy 拒绝惯例);
-// 超时 → 124(同款约定)。
+// systemctlUser execs `systemctl --user <args...>` directly (never through sh -c).
+// Normalized to tx.OpResult: rc=child exit code; failed start -> 126 (shellpolicy
+// rejection convention); timeout -> 124 (same convention).
 func systemctlUser(ctx context.Context, subArgs ...string) tx.OpResult {
 	execCtx, cancel := context.WithTimeout(ctx, systemctlUserTimeout)
 	defer cancel()
@@ -88,7 +92,7 @@ func systemctlUser(ctx context.Context, subArgs ...string) tx.OpResult {
 	return res
 }
 
-// firstNonEmpty 返回首个非空串; 全空时给通用兜底消息。
+// firstNonEmpty returns the first non-empty string, or a generic fallback message when all are empty.
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if v != "" {

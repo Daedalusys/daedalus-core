@@ -16,8 +16,9 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/grant"
 )
 
-// newGrantID 生成条子 id: g-<UTC 日期>-<8 位随机 hex>, 随机段用 crypto/rand。
-// 做成变量是为了让「连续撞车」这条罕见分支能在测试里被直接走到。
+// newGrantID generates a grant id: g-<UTC date>-<8 random hex chars>, with the
+// random part from crypto/rand. It is a variable so the rare repeated-collision
+// branch can be exercised directly in tests.
 var newGrantID = func(now time.Time) (string, error) {
 	var raw [4]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -26,8 +27,10 @@ var newGrantID = func(now time.Time) (string, error) {
 	return fmt.Sprintf("g-%s-%s", now.UTC().Format("20060102"), hex.EncodeToString(raw[:])), nil
 }
 
-// grantsDir 解析条子目录: DAEDALUS_GRANTS_DIR 覆盖, 否则生产位置。
-// 覆盖值必须是绝对路径 —— 相对路径会把条子写到调用者的工作目录, 与运行时目录约定不符。
+// grantsDir resolves the grants directory: DAEDALUS_GRANTS_DIR overrides, else
+// the production location. The override must be absolute -- a relative path
+// would write grants into the caller's working directory, violating the
+// runtime directory convention.
 func grantsDir() (string, error) {
 	v := os.Getenv(envGrantsDir)
 	if v == "" {
@@ -39,7 +42,8 @@ func grantsDir() (string, error) {
 	return v, nil
 }
 
-// grantPath 拼出条子文件路径并做目录包含校验: id 来自命令行, 绝不许逃出条子目录。
+// grantPath builds the grant file path and checks containment: id comes from
+// the command line and must never escape the grants directory.
 func grantPath(dir, id string) (string, error) {
 	if id == "" {
 		return "", fmt.Errorf("条子 id 不能为空")
@@ -59,12 +63,15 @@ func grantPath(dir, id string) (string, error) {
 	return path, nil
 }
 
-// chownFile 是「把条子属主改成真实发起人」的唯一落点。抽成包级变量是为了让测试能
-// 逐字断言 (path, uid): 非 root 下 chown 到自己本来就是 no-op, 否则这条承重门只测得到拒绝方向。
+// chownFile is the single point that sets the grant owner to the real issuer.
+// It is a package-level variable so tests can assert (path, uid) verbatim:
+// non-root chown to self is a no-op, so otherwise the load-bearing guard could
+// only be tested on the rejection side.
 var chownFile = os.Chown
 
-// writeGrantFile 原子写入条子文件并把属主改成真实发起人。
-// 写入前先过消费侧同一个 Parse: 签发出去的文件必须能读回来。
+// writeGrantFile atomically writes the grant file and sets its owner to the
+// real issuer. Before writing it runs the consumer's Parse: an issued file must
+// read back.
 func writeGrantFile(dir string, g *grant.Grant, ownerUID uint32) (string, error) {
 	data, err := json.Marshal(g)
 	if err != nil {
@@ -73,7 +80,7 @@ func writeGrantFile(dir string, g *grant.Grant, ownerUID uint32) (string, error)
 	if _, err := grant.Parse(data); err != nil {
 		return "", fmt.Errorf("生成的条子未通过严格解析: %v", err)
 	}
-	// 生产目录由 tmpfiles 建好并 chgrp daedalus-signers; 这里只兜底不存在的情况。
+	// Production creates the directory via tmpfiles with group daedalus-signers; MkdirAll only covers absence.
 	if err := os.MkdirAll(dir, 0o775); err != nil {
 		return "", fmt.Errorf("创建条子目录 %s 失败: %v", dir, err)
 	}
@@ -96,7 +103,7 @@ func writeGrantFile(dir string, g *grant.Grant, ownerUID uint32) (string, error)
 		_ = tmp.Close()
 		return "", fmt.Errorf("设置条子权限失败: %v", err)
 	}
-	// chown 失败即整体失败: 否则条子会以当前 euid(常是 root)的属主签出, 身份就成了假的。
+	// Any chown failure fails the whole write: otherwise the grant would be issued owned by the current euid (often root), faking identity.
 	if err := chownFile(tmpPath, int(ownerUID), -1); err != nil {
 		_ = tmp.Close()
 		return "", fmt.Errorf("把条子属主改成 uid=%d 失败(身份=文件属主, 不能退化成签发进程的 uid): %v", ownerUID, err)
@@ -116,9 +123,10 @@ func writeGrantFile(dir string, g *grant.Grant, ownerUID uint32) (string, error)
 	return final, nil
 }
 
-// grantAuditArgs 是签发/撤销审计的 args 最小集(与设计约定的键一致)。
-// for_user 恒写(未绑定为空串), for_uid 只在有绑定时写: 审计链要能回答
-// 「这张条子是给谁的」, 只记 issued_by 回答不了。
+// grantAuditArgs is the minimal audit args set for issue/revoke (keys match the
+// design). for_user is always written (empty when unbound), while for_uid is
+// written only when bound: the audit chain must answer who the grant is for,
+// which issued_by alone cannot do.
 func grantAuditArgs(g *grant.Grant) map[string]any {
 	args := map[string]any{
 		"grant_id":    g.ID,
@@ -134,7 +142,7 @@ func grantAuditArgs(g *grant.Grant) map[string]any {
 	return args
 }
 
-// stampGrant 发一条条子审计(尽力而为: 写失败静默, 与事务审计同纪律)。
+// stampGrant records a grant audit entry (best effort: write failures are silent, same discipline as transaction audit).
 func stampGrant(tool string, args map[string]any, outcome string) {
 	_, _ = audit.LogAudit(audit.Entry{ //nolint:errcheck // 尽力而为, 不拖垮签发本体
 		Identity: txIdentity,

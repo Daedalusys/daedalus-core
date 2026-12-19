@@ -1,10 +1,12 @@
 package main
 
-// policy_set_exec.go —— policy.set 的文件 I/O 与路径解析助手层。
+// policy_set_exec.go -- file I/O and path-resolution helper layer for policy.set.
 //
-// policy_set.go 负责三段生命周期编排;本文件做 policyFilePath 注入、原子写
-// (防"写了没生效")、ref 路径解析、sha256 校验四件机械事。SDK 跨仓的
-// policy.DisabledSentinel 是 sentinel 字节唯一事实源(避免跨仓字面量漂移)。
+// policy_set.go orchestrates the three lifecycle stages; this file does the
+// mechanical work: the policyFilePath seam, atomic writes (so "written but not
+// effective" cannot happen), ref path resolution, and sha256 verification. The
+// cross-repo SDK policy.DisabledSentinel is the single source of truth for
+// sentinel bytes (avoiding literal drift across repos).
 
 import (
 	"bytes"
@@ -19,23 +21,26 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/policy"
 )
 
-// policyFilePath 是 policy.set 写入 / 读取的目标路径。生产 = `/opt/daedalus/shared/policy.toml`,
-// 测试通过 t.Cleanup 覆写与还原(模式镜像 systemctlUserBinary / podmanExecutable)。
-// 注意:不是 const,因为要支持测试注入;但默认值等同于 SDK 的 policy.ProductionPath.
+// policyFilePath is policy.set's read/write target. Production is
+// `/opt/daedalus/shared/policy.toml`; tests override and restore via t.Cleanup
+// (same contract as systemctlUserBinary / podmanExecutable). It is a var to
+// allow test injection, with a default equal to the SDK's policy.ProductionPath.
 var policyFilePath = policy.ProductionPath
 
-// policyScopeRejectMsg 三段共用 euid!=0 拒串(逐字锁定,测试与 AGENTS.md 描述引用)。
+// policyScopeRejectMsg is the euid!=0 rejection shared by all three stages (pinned verbatim; tests and AGENTS.md reference it).
 const policyScopeRejectMsg = "policy.set requires root (euid=0) to write /opt/daedalus/shared/policy.toml"
 
-// policyImmutableNodeRejectMsg 是 policy.set 在 immutable(bootc)节点的逐字拒绝串,
-// 三段共用。文案同时点出「为什么不可用」与「正确通道」——真机探针按
-// immutable / bootc upgrade 等词判定「清晰 fail-closed」而不是 Python traceback。
+// policyImmutableNodeRejectMsg is the verbatim rejection for policy.set on
+// immutable (bootc) nodes, shared by all three stages. The wording names both
+// why it is unavailable and the right channel -- real-machine probes check words
+// like immutable / bootc upgrade for a clear fail-closed rather than a traceback.
 const policyImmutableNodeRejectMsg = "policy.set 在 immutable(bootc)节点上不可用:atomic 节点的 / 是 composefs 只读,策略真源在镜像内(只读副本);改策略走镜像重建 + bootc upgrade(新部署 + bootc rollback)"
 
-// rejectPolicyImmutableNode 是 policy.set 三段共用的 fail-closed 门, 语义与
-// package.set 的 rejectImmutableNode 同构: bootc/atomic 节点的 / 由 composefs
-// 只读接管, policy.toml 写不进去, 策略变更只能走镜像重建 + bootc upgrade。
-// 拒绝必须发生在任何快照 / ref 解析 / 写盘之前。
+// rejectPolicyImmutableNode is the fail-closed gate shared by all three policy.set
+// stages, isomorphic to package.set's rejectImmutableNode: on bootc/atomic nodes
+// / is a read-only composefs mount, policy.toml cannot be written, and policy
+// changes require an image rebuild + bootc upgrade. Rejection must happen before
+// any snapshot / ref resolution / disk write.
 func rejectPolicyImmutableNode() error {
 	if immutableNode() {
 		return errors.New(policyImmutableNodeRejectMsg)
@@ -43,8 +48,9 @@ func rejectPolicyImmutableNode() error {
 	return nil
 }
 
-// readPolicyFileBytes 读整份文件;不存在 → (nil, nil)(不当作错,Propose 期仅用于 loaded;
-// absent 不关心内容)。其余读错如实上抛。
+// readPolicyFileBytes reads the whole file; missing -> (nil, nil) (not an error:
+// Propose uses it only for loaded, absent does not care about content). Other
+// read errors propagate.
 func readPolicyFileBytes(path string) ([]byte, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -56,10 +62,10 @@ func readPolicyFileBytes(path string) ([]byte, error) {
 	return data, nil
 }
 
-// writePolicyFileAtomic 写入 + 读回 sha256 一致性校验两步:
-//  1. 写 `<path>.tmp.<rand>` → Sync → Rename → 父目录 Sync(同 fs 内原子).
-//  2. 读回,计算 sha256,必须 == sha256Hex(content).
-//     任一步失败返 error,调用方据此判 OpResult.Returncode=1.
+// writePolicyFileAtomic does write + read-back sha256 verification in two steps:
+//  1. write `<path>.tmp.<rand>` -> Sync -> Rename -> parent dir Sync (atomic on one fs);
+//  2. read back and compute sha256, which must equal sha256Hex(content).
+//     Any failure returns an error so the caller sets OpResult.Returncode=1.
 func writePolicyFileAtomic(path string, content []byte) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp.*")
@@ -68,7 +74,7 @@ func writePolicyFileAtomic(path string, content []byte) error {
 	}
 	tmpPath := tmp.Name()
 	defer func() {
-		// 失败路径清理残留 tmp(成功路径 Rename 后路径已变化,清理无副作用)
+		// Clean up leftover tmp on failure (after successful Rename the path is gone, so cleanup is a no-op)
 		_ = os.Remove(tmpPath)
 	}()
 	if _, err := tmp.Write(content); err != nil {
@@ -85,12 +91,12 @@ func writePolicyFileAtomic(path string, content []byte) error {
 	if err := os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("rename 失败: %w", err)
 	}
-	// 父目录 fsync(同 fs 内 rename 持久化要求;ext4/xfs 必备)
+	// fsync the parent directory (required for rename durability on ext4/xfs)
 	if d, err := os.Open(dir); err == nil {
 		_ = d.Sync()
 		d.Close()
 	}
-	// 读回校验 sha256(防"写了没生效")
+	// Read-back sha256 verification (guards against "written but not effective")
 	got, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("读回校验失败: %w", err)
@@ -102,12 +108,14 @@ func writePolicyFileAtomic(path string, content []byte) error {
 	return nil
 }
 
-// policyPathResolve 解析 ref(相对 baseDir)→ cleaned 绝对路径;**拒绝**:
-//   - 绝对路径(以 / 开头)
-//   - 含 `..` 回溯段
-//   - 解析后落在 baseDir 之外
+// policyPathResolve resolves ref (relative to baseDir) into a cleaned absolute
+// path, **rejecting**:
+//   - absolute paths (starting with /)
+//   - any `..` backtracking segment
+//   - results outside baseDir
 //
-// 不解析符号链接(留给 v2;当前 v1 assume ref 路径在受信任 manifest 同仓目录)。
+// Symlinks are not resolved (deferred to v2; v1 assumes ref paths live in the
+// same repo dir as the trusted manifest).
 func policyPathResolve(ref, baseDir string) (string, error) {
 	if filepath.IsAbs(ref) {
 		return "", fmt.Errorf("content_ref must be a relative path, got absolute %q", ref)
@@ -130,13 +138,13 @@ func policyPathResolve(ref, baseDir string) (string, error) {
 	return abs, nil
 }
 
-// sha256Hex 计算 sha256 hex 摘要(小写,前后无 0x 前缀).
+// sha256Hex computes the sha256 hex digest (lowercase, no 0x prefix).
 func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
 
-// detectSentinel 严格首行匹配 SDK DisabledSentinel(防"包装过的哨兵"绕过).
+// detectSentinel strictly prefix-matches the SDK DisabledSentinel (blocks wrapped-sentinel bypasses).
 func detectSentinel(data []byte) bool {
 	return bytes.HasPrefix(data, []byte(policy.DisabledSentinel))
 }

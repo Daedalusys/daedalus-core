@@ -1,10 +1,12 @@
 package main
 
-// commands.go —— 六个子命令的编排。
+// commands.go -- orchestration of the six subcommands.
 //
-// 分工: 本文件只做"解析 → 调 internal/tx 与适配器 → 盖章 → 打印"的流程;
-// 生命周期/日志/回滚计划在 internal/tx, 审计播种在 SDK audit 包, 盖章链在 stamp.go。
-// 一切副作用之前先过 id 形状门(wantIDArgs), 非法 id 绝不触碰日志路径。
+// Split of responsibility: this file only runs "parse -> call internal/tx and
+// adapters -> stamp -> print"; lifecycle/log/rollback plans live in internal/tx,
+// audit seeding in the SDK audit package, and the stamp chain in stamp.go.
+// Every side effect is preceded by the id shape gate (wantIDArgs), so an
+// invalid id never touches the log path.
 
 import (
 	"context"
@@ -16,19 +18,19 @@ import (
 	"github.com/Daedalusys/daedalus-core/internal/tx"
 )
 
-// cmdBegin 生成新事务(随机 id + proposed 日志), 盖 step-0 创世 begin 审计, 打印 tx_id。
+// cmdBegin creates a new transaction (random id + proposed log), stamps the step-0 genesis begin audit, and prints tx_id.
 func cmdBegin(stdout, stderr io.Writer) int {
 	t, err := tx.Begin()
 	if err != nil {
 		return failRuntime(stdout, stderr, fmt.Sprintf("创建事务失败: %v", err))
 	}
-	// begin 步 0: 传空 prevHash, 由 SDK audit 包的 flock 内播种取最近非 tx 记录哈希。
+	// begin step 0: pass an empty prevHash; the SDK audit package seeds it under flock from the latest non-tx record hash.
 	stampTx("begin", t.ID, 0, "", "success", nil)
 	printJSON(stdout, beginDoc{TxID: t.ID})
 	return exitOK
 }
 
-// cmdPropose 向 proposed 事务追加一个适配器步骤(仅快照, 无副作用), 盖**空 TxID** 外围审计。
+// cmdPropose appends one adapter step to a proposed transaction (snapshot only, no side effects) and stamps an outer audit entry with an empty TxID.
 func cmdPropose(args []string, stdout, stderr io.Writer) int {
 	args, unitDir, ok := extractUnitDir(args, stdout, stderr)
 	if !ok {
@@ -78,8 +80,10 @@ func cmdPropose(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// cmdApply 依序执行步骤(proposed→applying→applied), 每步盖升序 tx_apply 事务条目;
-// 任一步失败 → MarkFailed, 后续步不执行, exit 1。成功后回滚计划固化于日志。
+// cmdApply executes steps in order (proposed->applying->applied), stamping an
+// ascending tx_apply transaction entry per step; any failure marks the tx
+// failed, skips remaining steps, and exits 1. On success the rollback plan is
+// persisted in the log.
 func cmdApply(args []string, stdout, stderr io.Writer) int {
 	args, unitDir, okf := extractUnitDir(args, stdout, stderr)
 	if !okf {
@@ -95,13 +99,14 @@ func cmdApply(args []string, stdout, stderr io.Writer) int {
 	if !ok {
 		return code
 	}
-	ctx = withTxID(ctx, id) // package.set Apply 的 sidecar 寻址需要 tx-id(对 service.set 透明)
+	ctx = withTxID(ctx, id) // package.set Apply needs tx-id for sidecar addressing (transparent to service.set)
 	t, code, ok := mustLoad(id, stdout, stderr)
 	if !ok {
 		return code
 	}
-	// 零步骤 = propose 从未成功(begin 建出的就是 proposed + 空 steps)。
-	// 此时循环体不执行, 若无此门会直接 MarkApplied, 把空事务伪装成成功施加。
+	// Zero steps means propose never succeeded (begin creates proposed with
+	// empty steps). Without this gate the loop would do nothing and MarkApplied
+	// would disguise an empty transaction as a successful apply.
 	if len(t.Steps) == 0 {
 		return failRuntime(stdout, stderr,
 			fmt.Sprintf("事务 %s 无步骤(propose 未成功), 拒绝 apply", id))
@@ -124,7 +129,7 @@ func cmdApply(args []string, stdout, stderr io.Writer) int {
 		h := stampTx("apply", id, nextStep, prev, outcome,
 			map[string]any{"step": nextStep, "adapter": step.Adapter})
 		if h != "" {
-			prev = h // 仅写成功才推进链尾; 丢写则下一步从上一个已写哈希续链(步号可跳, 链不断)
+			prev = h // advance the chain tail only on successful write; after a lost write the next step links from the last written hash (step numbers may skip, the chain does not break)
 		}
 		nextStep++
 		if failed {
@@ -145,10 +150,12 @@ func cmdApply(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// cmdRollback 逆序施加回滚, 每步盖续号 tx_rollback 事务条目。
-//   - applied → 用日志内回滚计划, 执行后置 rolled_back;
-//   - failed  → 只回滚"已成功施加"的前缀步骤(partial), 状态机 failed 无合法出边 → 保持 failed;
-//   - proposed→ exit 1 nothing to rollback(从未施加)。
+// cmdRollback applies rollback in reverse order, stamping a continuing
+// tx_rollback entry per step.
+//   - applied -> use the rollback plan in the log, then mark rolled_back;
+//   - failed -> roll back only the successfully applied prefix (partial); the
+//     failed state has no legal outgoing edge, so it stays failed;
+//   - proposed -> exit 1 "nothing to rollback" (never applied).
 func cmdRollback(args []string, stdout, stderr io.Writer) int {
 	args, unitDir, okf := extractUnitDir(args, stdout, stderr)
 	if !okf {
@@ -164,7 +171,7 @@ func cmdRollback(args []string, stdout, stderr io.Writer) int {
 	if !ok {
 		return code
 	}
-	ctx = withTxID(ctx, id) // 同 cmdApply 的注入点(Rollback 经同通道读 sidecar 命名)
+	ctx = withTxID(ctx, id) // same injection point as cmdApply (Rollback names the sidecar via the same channel)
 	t, code, ok := mustLoad(id, stdout, stderr)
 	if !ok {
 		return code
@@ -181,7 +188,7 @@ func cmdRollback(args []string, stdout, stderr io.Writer) int {
 		return failRuntime(stdout, stderr, "nothing to rollback")
 	case tx.StatusRolledBack:
 		return failRuntime(stdout, stderr, "事务已回滚")
-	default: // applying: 半途, 拒绝并发回滚(崩溃卡死场景先 resolve 判 failed 再回滚)
+	default: // applying: mid-flight; refuse concurrent rollback (after a crash, resolve to failed first, then roll back)
 		return failRuntime(stdout, stderr,
 			"事务正在应用中, 无法回滚(若施加进程已崩溃, 用 daedalus-tx resolve <tx-id> 判定为 failed)")
 	}
@@ -210,18 +217,23 @@ func cmdRollback(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// cmdResolve 崩溃恢复路径:apply 在 MarkApplying 之后、MarkApplied/MarkFailed 之前
-// 被硬杀/断电, 日志永久停在 applying —— 施加进程已不存在, 状态机却拒绝
-// apply 重入(applying→applying 非法)与 rollback(applying 无出边到 rolled_back)。
-// applying→failed 是状态表内唯一合法出边, 本命令只做这一迁移, 不代为回滚:
-// 崩溃时落盘日志里各步 OpResult 未固化(只有内存态更新过), 无法区分哪些步骤
-// 真正施加过; 真实执行轨迹只存在于审计链(tx_apply 条目), 操作员据此走
-// status 回读 + rollback(只回滚可证前缀)或重新发起事务。
+// cmdResolve is the crash-recovery path: if apply is hard-killed or loses power
+// after MarkApplying but before MarkApplied/MarkFailed, the log stays in
+// applying while the applying process is gone, and the state machine rejects
+// re-applying (applying->applying is illegal) and rollback (applying has no edge
+// to rolled_back). applying->failed is the only legal outgoing edge, and this
+// command only performs that transition without rolling back: after a crash the
+// per-step OpResult was never persisted (only updated in memory), so there is
+// no way to tell which steps actually applied; the real execution trace exists
+// only in the audit chain (tx_apply entries), and operators use status plus
+// rollback (only the provable prefix) or start a new transaction.
 //
-// 竞态说明:若施加进程其实仍存活(未崩溃),两个进程各持一份 Load 得到的内存快照,
-// 后写者会在持锁重读时撞上基线分歧(ErrConcurrentModify)而 exit 1 ——
-// fail-closed:宁可双进程互斥报错, 绝不让同一事务在未知进度上被后写者覆盖前写者。
-// 盖**空 TxID** 外围审计(resolve 无步语义, 与 propose/status 同类)。
+// Race note: if the applying process is actually still alive, both processes
+// hold a Load snapshot; the later writer hits a baseline mismatch
+// (ErrConcurrentModify) under lock and exits 1 -- fail-closed: better a mutual
+// error than letting a later writer overwrite an earlier writer at unknown
+// progress.
+// Stamps an outer audit entry with an empty TxID (resolve has no step semantics, like propose/status).
 func cmdResolve(args []string, stdout, stderr io.Writer) int {
 	id, code, ok := wantIDArgs(args, stdout, stderr)
 	if !ok {
@@ -245,7 +257,7 @@ func cmdResolve(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// cmdStatus 打印事务日志全文, 盖**空 TxID** 外围 status 审计。
+// cmdStatus prints the full transaction log and stamps an outer status audit entry with an empty TxID.
 func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	id, code, ok := wantIDArgs(args, stdout, stderr)
 	if !ok {
@@ -260,7 +272,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// mustLoad 按 id 载入日志; 未找到 → "transaction <id> not found"(exit 1), 其余错误 exit 1。
+// mustLoad loads the log by id; not found -> "transaction <id> not found" (exit 1); other errors exit 1.
 func mustLoad(id string, stdout, stderr io.Writer) (*tx.Transaction, int, bool) {
 	t, err := tx.Load(id)
 	if err != nil {
@@ -272,7 +284,7 @@ func mustLoad(id string, stdout, stderr io.Writer) (*tx.Transaction, int, bool) 
 	return t, exitOK, true
 }
 
-// firstFailed 返回首个失败步(带 BeforeState 快照)的下标; 无则 -1(未施加任何步)。
+// firstFailed returns the index of the first failed step (with a BeforeState snapshot), or -1 if none (no step applied).
 func firstFailed(steps []tx.Step) int {
 	for i, s := range steps {
 		if s.OpResult.Returncode != 0 || s.OpResult.Error != "" {
@@ -282,9 +294,10 @@ func firstFailed(steps []tx.Step) int {
 	return -1
 }
 
-// applyStep / rollbackStep 是分派到适配器的窄缝: 适配器缺失视为该步失败(未知适配器),
-// 使 apply 能诚实标记 failed 而非 panic。ctx 携带 --unit-dir 覆写(该旗标只影响
-// service.set 的解析目录, 其余适配器忽略)。
+// applyStep / rollbackStep are the narrow dispatch seams to adapters: a missing
+// adapter is treated as a failed step (unknown adapter), so apply can honestly
+// mark the transaction failed rather than panic. ctx carries the --unit-dir
+// override (only service.set resolves paths from it; other adapters ignore it).
 func applyStep(ctx context.Context, step tx.Step) tx.OpResult {
 	a, ok := lookupAdapter(step.Adapter)
 	if !ok {
@@ -301,10 +314,11 @@ func rollbackStep(ctx context.Context, step tx.Step) tx.OpResult {
 	return a.Rollback(ctx, step)
 }
 
-// extractFlag 从 propose/apply/rollback 的位置参数里摘出 `--<flag> <value>`
-// 旗标:至多一次、必须携带非空跟随值,否则报用法错误(exit 2)。
-// 返回(其余位置参数, 覆写值(未给则 ""))。ok=false 时已打印错误文档。
-// name 是旗标名(含 -- 前缀,用于错误消息);missingMsg 是 missing value 时的错误消息。
+// extractFlag extracts `--<flag> <value>` from propose/apply/rollback positional
+// args: at most once, with a required non-empty following value, or a usage
+// error (exit 2). Returns (remaining positional args, override value or "").
+// When ok=false an error document has already been printed. name is the flag
+// name including the -- prefix; missingMsg is the missing-value error message.
 func extractFlag(args []string, name, missingMsg string, stdout, stderr io.Writer) ([]string, string, bool) {
 	rest := make([]string, 0, len(args))
 	val := ""
@@ -327,14 +341,12 @@ func extractFlag(args []string, name, missingMsg string, stdout, stderr io.Write
 	return rest, val, true
 }
 
-// extractUnitDir 从 propose/apply/rollback 的位置参数里摘出 `--unit-dir <path>`
-// 旗标(service.set 解析目录覆写;其它适配器忽略)。
+// extractUnitDir extracts `--unit-dir <path>` from propose/apply/rollback positional args (service.set resolution-dir override; other adapters ignore it).
 func extractUnitDir(args []string, stdout, stderr io.Writer) ([]string, string, bool) {
 	return extractFlag(args, "--unit-dir", "--unit-dir 需要跟随非空 <path> 参数", stdout, stderr)
 }
 
-// extractPolicyDir 从 propose/apply/rollback 的位置参数里摘出 `--policy-dir <path>`
-// 旗标(policy.set 解析目录覆写;其它适配器忽略)。
+// extractPolicyDir extracts `--policy-dir <path>` from propose/apply/rollback positional args (policy.set resolution-dir override; other adapters ignore it).
 func extractPolicyDir(args []string, stdout, stderr io.Writer) ([]string, string, bool) {
 	return extractFlag(args, "--policy-dir", "--policy-dir 需要跟随非空 <path> 参数", stdout, stderr)
 }

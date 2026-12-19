@@ -15,7 +15,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/grant"
 )
 
-// grantAddOptions 是 grant add 的旗标集合。
+// grantAddOptions is the flag set for grant add.
 type grantAddOptions struct {
 	scopes  []string
 	ttl     time.Duration
@@ -24,7 +24,7 @@ type grantAddOptions struct {
 	forUser string
 }
 
-// parseGrantAddArgs 解析 add 的旗标并复核全局硬上限; 任何形状错都是用法错误(exit 2)。
+// parseGrantAddArgs parses add flags and checks global hard limits; any shape error is a usage error (exit 2).
 func parseGrantAddArgs(args []string, stdout, stderr io.Writer) (grantAddOptions, bool) {
 	opts := grantAddOptions{ttl: defaultGrantTTL, count: 1}
 	seen := make(map[string]bool, 3)
@@ -41,8 +41,9 @@ func parseGrantAddArgs(args []string, stdout, stderr io.Writer) (grantAddOptions
 			return opts, false
 		}
 		value := args[i+1]
-		// 以 -- 开头的是下一个旗标而不是值: 把它当值吞掉会让拼错的命令以怪方式通过。
-		// --note 例外地允许空串 —— 空备注是合法输入。
+		// A value starting with -- is the next flag, not a value: swallowing it
+		// would let misspelled commands pass oddly. --note is the exception and
+		// allows an empty string, which is valid input.
 		if strings.HasPrefix(value, "--") || (value == "" && name != "--note") {
 			failUsage(stdout, stderr, name+" 需要跟随 <值> 参数")
 			return opts, false
@@ -90,7 +91,7 @@ func parseGrantAddArgs(args []string, stdout, stderr io.Writer) (grantAddOptions
 		failUsage(stdout, stderr, fmt.Sprintf("--ttl 必须为正时长, 得到 %s", opts.ttl))
 		return opts, false
 	}
-	// 硬上限常量复用 SDK 的单一事实源, 不在 CLI 再写一份 24h/10。
+	// Reuse the SDK's single source of truth for hard limits instead of duplicating 24h/10 in the CLI.
 	if opts.ttl > grant.GlobalMaxTTL {
 		failUsage(stdout, stderr, fmt.Sprintf("--ttl %s 超过全局上限 %s", opts.ttl, grant.GlobalMaxTTL))
 		return opts, false
@@ -106,15 +107,16 @@ func parseGrantAddArgs(args []string, stdout, stderr io.Writer) (grantAddOptions
 	return opts, true
 }
 
-// issuer 是条子的真实发起人: 名字进 issued_by, uid 决定文件属主与签发权限。
+// issuer is the grant's real issuer: name goes into issued_by, uid determines file ownership and signing permission.
 type issuer struct {
 	name string
 	uid  uint32
 }
 
-// issuerIdentity 解析真实发起人: SUDO_USER 优先(它是 sudo 记录的原始调用者),
-// 解析不出用户则 fail-closed 拒绝 —— 宁可不签, 也不把条子签成 root。
-// 名字取 NSS 规范化后的 u.Username: 别名/大小写差异不该让名单里的用户被误判无权。
+// issuerIdentity resolves the real issuer: SUDO_USER takes priority (sudo's
+// original caller); if the user cannot be resolved, fail-closed -- better no
+// grant than signing as root. The name uses NSS-normalized u.Username so
+// aliases/case differences do not misjudge a listed signer as unauthorized.
 func issuerIdentity(euid int, sudoUser string, lookup func(string) (*user.User, error)) (int, string, error) {
 	if sudoUser != "" {
 		u, err := lookup(sudoUser)
@@ -130,20 +132,21 @@ func issuerIdentity(euid int, sudoUser string, lookup func(string) (*user.User, 
 	if u, err := lookup(strconv.Itoa(euid)); err == nil {
 		return euid, u.Username, nil
 	}
-	// 查不到名字也照签: 名字只作线索, 权威是 uid。
+	// Sign even when the name is unavailable: the name is a hint; uid is authoritative.
 	return euid, fmt.Sprintf("uid-%d", euid), nil
 }
 
-// grantIssuePlan 是一次签发的三方身份: 文件属主(签发者)与绑定的执行者。
+// grantIssuePlan is the identity trio for one issue: file owner (issuer) and bound executor.
 type grantIssuePlan struct {
 	issuer issuer
-	// forUID 为 nil 表示不绑定执行者(非 root 用户签给自己的条子)。
+	// forUID == nil means no bound executor (a non-root user issuing to itself).
 	forUID  *uint32
 	forUser string
 }
 
-// grantIssueUsageError 标记「这次调用本身不成立」的错误(非 root 用 --for、
-// root 没写明给谁、目标用户不存在): 它们该回用法错(退出码 2), 而不是运行期故障。
+// grantIssueUsageError marks errors where the invocation itself is invalid
+// (non-root using --for, root omitting the target, missing target user): these
+// are usage errors (exit 2), not runtime failures.
 type grantIssueUsageError struct{ msg string }
 
 func (e grantIssueUsageError) Error() string { return e.msg }
@@ -152,11 +155,13 @@ func grantIssueUsagef(format string, args ...any) error {
 	return grantIssueUsageError{msg: fmt.Sprintf(format, args...)}
 }
 
-// planGrantIssue 决定这次签发是谁签的、文件属主是谁、for_uid/for_user 写什么。
+// planGrantIssue decides who signs, who owns the file, and what for_uid/for_user
+// contain.
 //
-// 写明给谁时署名必须是 root 本身, 且**忽略 SUDO_USER**: 它只说明「谁请求 root
-// 签的」, 不是署名者。若拿它顶替 root, chown 会把文件属主改成非 root, 而
-// for_uid 只在 root 拥有的文件上可信, 于是这张条子的绑定立刻作废。
+// When targeting a user, the signer must be root itself and SUDO_USER is
+// ignored: it says who asked root to sign, not who signed. Using it in place of
+// root would chown the file to non-root, and for_uid is trusted only on
+// root-owned files, voiding the binding immediately.
 func planGrantIssue(euid int, sudoUser, forUser string, lookup func(string) (*user.User, error)) (grantIssuePlan, error) {
 	if forUser != "" {
 		if euid != 0 {
@@ -170,7 +175,7 @@ func planGrantIssue(euid int, sudoUser, forUser string, lookup func(string) (*us
 		if err != nil {
 			return grantIssuePlan{}, err
 		}
-		// 文件属主保持 root: root 拥有的文件别人改不动, for_uid 才可信。
+		// Keep the file owned by root: only root-owned files are untamperable, which makes for_uid trustworthy.
 		return grantIssuePlan{
 			issuer:  issuer{name: "root", uid: 0},
 			forUID:  &uid,
@@ -182,16 +187,17 @@ func planGrantIssue(euid int, sudoUser, forUser string, lookup func(string) (*us
 		return grantIssuePlan{}, err
 	}
 	plan := grantIssuePlan{issuer: issuer{name: name, uid: uint32(uid)}}
-	// 属主是 root 的未绑定条子谁都用不了(SDK 对 root 自己也不放行), 签出来只是垃圾。
-	// 这一条同时兜住 euid==0 且无 SUDO_USER 与 SUDO_USER=root 两种入口。
+	// A root-owned unbound grant is unusable (the SDK does not allow root
+	// itself), so it would be garbage. This also covers euid==0 without
+	// SUDO_USER and SUDO_USER=root.
 	if plan.issuer.uid == 0 {
 		return grantIssuePlan{}, grantIssueUsagef("root 签发必须写明给谁(--for <user>)")
 	}
 	return plan, nil
 }
 
-// lookupNameOrUID 让 issuerIdentity 的单一 lookup 缝同时覆盖两种解析:
-// SUDO_USER 是名字, 而回退路径手里只有 euid 这个数字 id。
+// lookupNameOrUID lets issuerIdentity's single lookup seam cover both: SUDO_USER
+// is a name, while the fallback has only the numeric euid.
 func lookupNameOrUID(key string) (*user.User, error) {
 	if u, err := user.Lookup(key); err == nil {
 		return u, nil
@@ -199,7 +205,7 @@ func lookupNameOrUID(key string) (*user.User, error) {
 	return user.LookupId(key)
 }
 
-// resolveIssuer 把当前进程的 euid 与 SUDO_USER 交给 issuerIdentity。
+// resolveIssuer passes the current process euid and SUDO_USER to issuerIdentity.
 func resolveIssuer() (issuer, error) {
 	uid, name, err := issuerIdentity(os.Geteuid(), os.Getenv("SUDO_USER"), lookupNameOrUID)
 	if err != nil {
@@ -208,7 +214,7 @@ func resolveIssuer() (issuer, error) {
 	return issuer{name: name, uid: uint32(uid)}, nil
 }
 
-// parseUserUID 把 user.User 的数字 uid 解析成 uint32。
+// parseUserUID parses user.User's numeric uid into uint32.
 func parseUserUID(u *user.User) (uint32, error) {
 	uid, err := strconv.ParseUint(u.Uid, 10, 32)
 	if err != nil {

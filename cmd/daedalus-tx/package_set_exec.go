@@ -1,12 +1,14 @@
 package main
 
-// package_set_exec.go —— package.set 的进程与文件助手层。
+// package_set_exec.go -- process and file helper layer for package.set.
 //
-// package_set.go 守"形状"与校验守卫; 本文件只做机械事: dnf/rpm argv 直发
-// (含超时/退出码规范化)、dnf history 事务 ID 的解析与探测、以及 dnf history id
-// 跨步骤传递 sidecar 的落盘。规范化与 service_set_exec.go 的 systemctlUser 同款
-// 惯例: 退出码透传; 无法启动 → 126; 超时 → 124。命令一律 argv 逐参数直发,
-// 绝不经过任何命令行解释器拼接。
+// package_set.go guards shapes and validation; this file only does mechanical
+// work: direct dnf/rpm argv execution (with timeout/exit-code normalization),
+// parsing and probing dnf history transaction IDs, and writing the dnf history
+// id sidecar across steps. Normalization follows the systemctlUser convention
+// in service_set_exec.go: exit code passed through; failed start -> 126;
+// timeout -> 124. Commands always pass argv element by element, never through a
+// command-line interpreter.
 
 import (
 	"bytes"
@@ -25,8 +27,8 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/dirs"
 )
 
-// 进程助手的路径与预算常量: dnf 要做元数据同步, 比 systemctl 的 30s 慢, 给独立
-// 60s; sidecar 文件权限与 tx journal 的私有性对齐。
+// Process helper paths and budgets: dnf syncs metadata and is slower than
+// systemctl's 30s, so it gets its own 60s; sidecar permissions match tx journal privacy.
 const (
 	dnfBinary      = "/usr/bin/dnf"
 	rpmBinary      = "/usr/bin/rpm"
@@ -34,19 +36,21 @@ const (
 	sidecarMode    = 0o600
 )
 
-// dnfHistoryIDPattern 从 `dnf history` 表格行提取事务 ID(ID 列数字 + 竖线分隔)。
+// dnfHistoryIDPattern extracts the transaction ID from a `dnf history` table row (numeric ID column followed by a pipe).
 var dnfHistoryIDPattern = regexp.MustCompile(`\s+(\d+)\s+\|`)
 
-// bootcMarkerPath 是「本节点由 bootc/ostree 接管」的判定路径注入缝, 生产态固定
-// /run/ostree-booted, 只 stat 不读内容。测试覆写指向 t.TempDir() 下的夹具
-// (模式镜像 podmanExecutable 同款契约), 使 bootc 语义可在普通宿主上验证。
+// bootcMarkerPath is the injection seam for detecting that this node is managed
+// by bootc/ostree: production pins /run/ostree-booted and only stats it, never
+// reads its contents. Tests point it at a fixture under t.TempDir() (same
+// contract as podmanExecutable) so bootc semantics are testable on normal hosts.
 var bootcMarkerPath = "/run/ostree-booted"
 
-// runNormalized 是 dnfExec/rpmQuery 共用的执行内核: argv 直发
-// `binary <args...>` 并规范化为 tx.OpResult —— rc=子进程退出码(透传);
-// 无法启动 → 126(shellpolicy 拒绝惯例); 超时 → 124(同款约定)。
-// binary 提为形参是让"启动失败归一化"路径在装有 dnf 的机器上也能被单测锁定
-// (移交条款: 包级常量不可临时覆写, 故内核做成可注入)。
+// runNormalized is the shared execution kernel for dnfExec/rpmQuery: exec
+// `binary <args...>` directly and normalize into tx.OpResult -- rc=child exit
+// code (passed through); failed start -> 126 (shellpolicy rejection
+// convention); timeout -> 124 (same convention). Taking binary as a parameter
+// lets the "start failure normalization" path be unit-tested even on machines
+// with dnf installed (package constants cannot be overridden per test).
 func runNormalized(ctx context.Context, timeout time.Duration, binary string, args ...string) tx.OpResult {
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -71,16 +75,18 @@ func runNormalized(ctx context.Context, timeout time.Duration, binary string, ar
 	return res
 }
 
-// dnfExec argv 直发 `dnf <args...>`(二进制路径锁死 dnfBinary 常量, 无运行时可变)。
+// dnfExec execs `dnf <args...>` directly (binary path pinned to the dnfBinary constant, with no runtime override).
 func dnfExec(ctx context.Context, args ...string) tx.OpResult {
 	return runNormalized(ctx, dnfExecTimeout, dnfBinary, args...)
 }
 
-// rpmQuery 查询包的安装现状: 先过 sanitizePackageName 名称门(唯一出口, 内含
-// pkgquery.IsValidPackageName 字符集校验)——不合法直接返 error, 绝不 exec;
-// 再取 `rpm -q` 的 VERSION-RELEASE。rpm 非零退出是"该包未装"的惯例信号 →
-// (false, "", nil), 未装不是 error 态; 只有进程根本没跑成(启动失败/超时,
-// Error 非空)才 fail-closed 上抛——"查不了"绝不谎报成"未装"。
+// rpmQuery queries whether a package is installed: first pass the
+// sanitizePackageName name gate (single exit, which includes the
+// pkgquery.IsValidPackageName charset check) -- invalid names return an error
+// without exec; then fetch VERSION-RELEASE from `rpm -q`. Non-zero rpm exit is
+// the conventional "not installed" signal -> (false, "", nil), not an error;
+// only a process that never ran (start failure/timeout, Error non-empty) is
+// fail-closed and raised -- "cannot query" is never reported as "not installed".
 func rpmQuery(ctx context.Context, name string) (bool, string, error) {
 	if err := sanitizePackageName(name); err != nil {
 		return false, "", err
@@ -95,11 +101,13 @@ func rpmQuery(ctx context.Context, name string) (bool, string, error) {
 	return true, res.Stdout, nil
 }
 
-// parseDnfHistoryLastEntry 从 `dnf history` 输出解析最近一次事务的
-// (事务 ID, Command line 列): dnf 默认按时间正序输出, 末行即最新事务;
-// 倒序扫描以跳过尾部空行/表头/分隔线噪音。Command line 按竖线切列取第二列
-// (dnf 表格固定列序: ID | Command line | Date and time | Action(s) | Altered)。
-// 纯函数, 不依赖真实 dnf——readDnfHistoryID 的无环境单测钉子。
+// parseDnfHistoryLastEntry parses the latest transaction's (ID, Command line)
+// from `dnf history` output: dnf prints in chronological order, so the last
+// entry is newest; scan backwards to skip trailing blank lines/header/separator
+// noise. Command line is the second pipe-delimited column (fixed dnf column
+// order: ID | Command line | Date and time | Action(s) | Altered). Pure
+// function, no real dnf dependency -- the environment-free unit test anchor for
+// readDnfHistoryID.
 func parseDnfHistoryLastEntry(output string) (int64, string, error) {
 	lines := strings.Split(output, "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -120,11 +128,12 @@ func parseDnfHistoryLastEntry(output string) (int64, string, error) {
 	return 0, "", errors.New("dnf history 输出中无可解析的事务 ID 行")
 }
 
-// cmdlineMatches 判定 `dnf history` 末行记录的 Command line 是否属于本次事务:
-// 按空白切 token, 要求首 token==verb 且其余 token 中存在一个==name。
-// 不能用连续子串判定——Apply 实发 argv 是 [verb, "-y", name], dnf 记录的
-// Command line 形如 "install -y htop", verb 与 name 之间隔着 -y;
-// token 相等比较同时杜绝子串误伤(name=top 不会匹配 htop token)。
+// cmdlineMatches decides whether the last `dnf history` Command line belongs to
+// this transaction: split on whitespace, requiring the first token == verb and
+// some remaining token == name. A contiguous substring check would fail because
+// Apply runs [verb, "-y", name] while dnf records "install -y htop", with -y
+// between verb and name; token equality also avoids substring false positives
+// (name=top does not match the htop token).
 func cmdlineMatches(cmdline, verb, name string) bool {
 	tokens := strings.Fields(cmdline)
 	if len(tokens) == 0 || tokens[0] != verb {
@@ -138,12 +147,14 @@ func cmdlineMatches(cmdline, verb, name string) bool {
 	return false
 }
 
-// readDnfHistoryID 捕获当前最新 dnf 事务 ID(Apply 成功后的 sidecar 写入源)。
-// dnf rc=0 到本捕获之间存在并发窗口: 若另一 dnf 事务
-// (dnf-automatic timer 等)恰好提交, 末行就是他人事务, 回滚会 undo 错对象。
-// 故校验末行 Command line 列的 verb 与 name 确属本次实发事务, 对不上即捕获
-// 不可信、error 上抛(调用方 Apply 走 fail-closed)。进程调用次数不变——
-// 相关性校验只在既有 `dnf history` 输出上多提取一列。
+// readDnfHistoryID captures the current latest dnf transaction ID (the sidecar
+// source after Apply succeeds). A race window exists between dnf rc=0 and this
+// capture: if another dnf transaction (dnf-automatic timer, etc.) commits in
+// between, the last row is someone else's and rollback would undo the wrong
+// transaction. So it verifies the last row's Command line verb and name match
+// this apply, raising an error when they do not (Apply fails closed). The
+// process call count is unchanged -- the correlation check only extracts one
+// more column from the existing `dnf history` output.
 func readDnfHistoryID(ctx context.Context, wantVerb, wantName string) (int64, error) {
 	res := dnfExecFn(ctx, "history")
 	if res.Returncode != 0 || res.Error != "" {
@@ -159,9 +170,10 @@ func readDnfHistoryID(ctx context.Context, wantVerb, wantName string) (int64, er
 	return id, nil
 }
 
-// dnfHistoryExists 探测事务 ID 是否仍在 dnf history 中: `dnf history info <id>`
-// rc==0 → 存在; rc==1 → 已被清理(Rollback 据此走 best-effort 分流);
-// 其余(含 124/126 归一化)→ error, 探测不可靠时不给出存在性结论。
+// dnfHistoryExists probes whether the transaction ID is still in dnf history:
+// `dnf history info <id>` rc==0 -> exists; rc==1 -> purged (Rollback branches to
+// best-effort); anything else (including normalized 124/126) -> error, since an
+// unreliable probe yields no existence conclusion.
 func dnfHistoryExists(ctx context.Context, id int64) (bool, error) {
 	res := dnfExec(ctx, "history", "info", strconv.FormatInt(id, 10))
 	switch res.Returncode {
@@ -173,11 +185,11 @@ func dnfHistoryExists(ctx context.Context, id int64) (bool, error) {
 	return false, fmt.Errorf("dnf history info %d 异常退出: %s", id, firstNonEmpty(res.Error, res.Stderr))
 }
 
-// writeDnfHistorySidecar 把 dnf history id 以 `<txID>-<stepIndex>.dnf_history_id`
-// 落盘(tx 根目录内), 供 Rollback 读取。
-// dirs.TxRoot() 错误一律包装上抛, 绝不吞掉; 路径用
-// filepath.Join 拼接; 写失败直接返 error 给调用方,
-// 不做任何兜底——视写失败为 Apply 失败, 杜绝"成功但不可回滚"。
+// writeDnfHistorySidecar writes the dnf history id to
+// `<txID>-<stepIndex>.dnf_history_id` under the tx root for Rollback to read.
+// dirs.TxRoot() errors are wrapped and raised, never swallowed; the path uses
+// filepath.Join; write failures return an error directly with no fallback --
+// treated as Apply failure, preventing "success but not rollbackable".
 func writeDnfHistorySidecar(txID string, stepIndex int, dnfHistoryID int64) error {
 	root, err := dirs.TxRoot()
 	if err != nil {
@@ -190,11 +202,13 @@ func writeDnfHistorySidecar(txID string, stepIndex int, dnfHistoryID int64) erro
 	return os.WriteFile(path, []byte(strconv.FormatInt(dnfHistoryID, 10)), sidecarMode)
 }
 
-// readDnfHistorySidecar 是 writeDnfHistorySidecar 的镜像消费侧(Rollback
-// 寻址回滚材料): dirs.TxRoot() 错误同款包装上抛, filepath.Join 同款拼接
-// 约定的命名与十进制裸 id 格式在此消费。sidecar 缺失、读失败、内容不可解析
-// 一律返 error——不回退、不猜 id(fail-closed 哲学)。
-// 本助手不设 mock 缝: 纯文件 IO 经 env 指临时目录即可真实测试, 更接近生产形态。
+// readDnfHistorySidecar is the consumer counterpart of writeDnfHistorySidecar
+// (arrow: Rollback locating rollback material): dirs.TxRoot() errors are wrapped
+// and raised the same way, filepath.Join builds the agreed name, and the bare
+// decimal id format is parsed here. Missing sidecar, read failure, or
+// unparseable content all return an error -- no fallback, no guessing the id
+// (fail-closed philosophy). No mock seam: this is pure file IO testable against
+// a temp directory via env, closer to production.
 func readDnfHistorySidecar(txID string, stepIndex int) (int64, error) {
 	root, err := dirs.TxRoot()
 	if err != nil {

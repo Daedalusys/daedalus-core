@@ -1,13 +1,17 @@
 package main
 
-// package_set.go —— package.set 事务适配器:快照类型、边界解析、Propose 读快照
-// 与 Apply/Rollback 通道(进程助手在 package_set_exec.go, 注册在 adapter.go)。
+// package_set.go -- package.set transaction adapter: snapshot types, boundary
+// parsing, Propose snapshot reads, and Apply/Rollback paths (process helpers in
+// package_set_exec.go, registration in adapter.go).
 //
-// 关键不变量: desired_state 冻结三值 present|absent|latest(表外拒绝); dnf
-// history id **不**进 packageSetBefore, 跨步骤传递走 sidecar(缺失/读失败/不可
-// 解析一律 error, 不猜 id, fail-closed); 生产调用点必须经五个包级 var(dnfExecFn/
-// readDnfHistoryIDFn/writeDnfHistorySidecarFn/rpmQueryFn/geteuid)注入而绝不
-// 直调原函数——调用点从第一行起就用 var 名, 测试覆写才生效。
+// Key invariants: desired_state is frozen to three values present|absent|latest
+// (anything else rejected); the dnf history id does **not** live in
+// packageSetBefore and crosses steps via sidecar (missing/read-failure/
+// unparseable all fail closed without guessing the id); production call sites
+// must go through the package-level function vars (dnfExecFn/readDnfHistoryIDFn/
+// writeDnfHistorySidecarFn/rpmQueryFn/geteuid) rather than calling originals
+// directly -- call sites use the var names from the start so test overrides
+// take effect.
 
 import (
 	"bytes"
@@ -23,16 +27,17 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/pkgquery"
 )
 
-// packageSetVerbs 显式定义: desired_state → dnf 子命令的冻结映射;
-// missing key 由 desiredStateOK 拒。
+// packageSetVerbs explicitly defines the frozen desired_state -> dnf subcommand
+// mapping; desiredStateOK rejects missing keys.
 var packageSetVerbs = map[string]string{
 	"present": "install",
 	"absent":  "remove",
 	"latest":  "upgrade",
 }
 
-// 以下函数 var 是 mock 注入缝: 生产调用点一律经 var 名调用, 测试在 _test.go 里
-// 覆写 + defer/t.Cleanup 还原。
+// The following function vars are mock injection seams: production calls them
+// through the var names, and tests override them in _test.go then restore via
+// defer/t.Cleanup.
 var (
 	dnfExecFn                = dnfExec
 	readDnfHistoryIDFn       = readDnfHistoryID
@@ -41,18 +46,20 @@ var (
 	dnfHistoryExistsFn       = dnfHistoryExists
 )
 
-// geteuid 是 os.Geteuid 的包级 var 注入缝(函数本身不可 mock,
-// 必须包级 var)。root 守门一律经本 var 调用, 绝不直用 os.Geteuid。
+// geteuid is the package-level var seam for os.Geteuid (a function cannot be
+// mocked directly). The root gate always calls this var, never os.Geteuid.
 var geteuid = os.Geteuid
 
-// txIDCtxKey 镜像 unitguard.go 的 unitDirCtxKey 惯例: 私有空 struct 键型
-// (绝不用内置类型当键, 防跨包碰撞)。Adapter 接口签名与 tx.Step 六键线上契约
-// 均不动, tx-id 经 ctx 侧路到达 Apply/Rollback。
+// txIDCtxKey mirrors unitguard.go's unitDirCtxKey convention: a private empty
+// struct key type (never a built-in type, preventing cross-package collisions).
+// The Adapter interface and tx.Step six-key wire contract stay unchanged; tx-id
+// reaches Apply/Rollback via ctx.
 type txIDCtxKey struct{}
 
-// withTxID 把事务 id 挂进 ctx。唯一写入点是 commands.go 的 cmdApply/cmdRollback
-// 两处编排; 空串原样返回(与 withUnitDir 同款防御——调用方语义上永不传空, 传了
-// 即视作未透传, 读侧 fail-closed)。
+// withTxID attaches the transaction id to ctx. The only writers are
+// cmdApply/cmdRollback in commands.go; an empty string returns ctx unchanged
+// (same defense as withUnitDir -- callers never pass empty semantically, and an
+// empty value counts as not passed, fail-closed on the read side).
 func withTxID(ctx context.Context, id string) context.Context {
 	if id == "" {
 		return ctx
@@ -60,9 +67,10 @@ func withTxID(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, txIDCtxKey{}, id)
 }
 
-// txIDFromCtx 读取 ctx 内透传的事务 id; 未设置/空串 → ok=false。Apply 的
-// fail-closed 守门(dnf 副作用之前)与 Rollback 的 sidecar 寻址共用本缝;
-// 读不到绝不写空 txID 命名的 sidecar、绝不让 dnf 先跑。
+// txIDFromCtx reads the transaction id passed through ctx; unset/empty ->
+// ok=false. Apply's fail-closed gate (before any dnf side effect) and Rollback's
+// sidecar lookup share this seam: if unreadable, never write a sidecar named by
+// an empty txID and never run dnf first.
 func txIDFromCtx(ctx context.Context) (string, bool) {
 	id, ok := ctx.Value(txIDCtxKey{}).(string)
 	if !ok || id == "" {
@@ -71,57 +79,59 @@ func txIDFromCtx(ctx context.Context) (string, bool) {
 	return id, true
 }
 
-// packageSetArgs 是步骤 args 的线上形态(v1 两键 schema, 未知键拒绝)。
+// packageSetArgs is the wire shape of step args (v1 two-key schema, unknown keys rejected).
 type packageSetArgs struct {
 	Name         string `json:"name"`
 	DesiredState string `json:"desired_state"`
 }
 
-// packageSetBefore 是 Propose 期的现状快照: installed 恒在; version 未装时
-// 空串 + omitempty 整键缺席。已废的 dnf history id 字段绝不
-// 在这里 —— adapter 不能回写 step.BeforeState, dnf history id 跨步骤传递走
-// sidecar 文件。
+// packageSetBefore is the Propose-time snapshot: installed is always present;
+// version is empty and omitted (omitempty) when not installed. The obsolete dnf
+// history id field must never live here -- the adapter cannot write back to
+// step.BeforeState, and dnf history id crosses steps via the sidecar file.
 type packageSetBefore struct {
 	Name      string `json:"name"`
 	Installed bool   `json:"installed"`
 	Version   string `json:"version,omitempty"`
 }
 
-// packageSetAfter 提议的目标态视图: verb 为映射后的 dnf 子命令
-// (install|remove|upgrade); 表外 desired_state 由守卫先拒, omitempty
-// 只是防御性兜底。
+// packageSetAfter is the proposed target-state view: verb is the mapped dnf
+// subcommand (install|remove|upgrade); guards reject off-table desired_state
+// first, omitempty is only defensive.
 type packageSetAfter struct {
 	Name         string `json:"name"`
 	DesiredState string `json:"desired_state"`
 	Verb         string `json:"verb,omitempty"`
 }
 
-// packageSetAdapter 无状态空壳: 生命周期三段已全部落地(Propose, Apply,
-// Rollback); RegisterAdapter 进 registry。
+// packageSetAdapter is a stateless shell; all three lifecycle stages (Propose,
+// Apply, Rollback) are implemented here.
 type packageSetAdapter struct{}
 
-// desiredStateOK 报告 state 是否属于 v1 package.set 的 desired_state 集合
-// (membership check on packageSetVerbs; 集合外延只随映射表演进)。
+// desiredStateOK reports whether state belongs to the v1 package.set desired_state set (membership check on packageSetVerbs; the set evolves only with the mapping table).
 func desiredStateOK(state string) bool {
 	_, ok := packageSetVerbs[state]
 	return ok
 }
 
-// immutableNodeRejectMsg 是 immutable(bootc)节点的逐字拒绝串, 三段共用。
-// 文案必须同时点出「为什么不可用」与「正确通道」—— 验收探针按这些词判定
-// 「清晰 fail-closed」而不是 Python traceback。
+// immutableNodeRejectMsg is the verbatim rejection string for immutable (bootc)
+// nodes, shared by all three stages. The wording must name both why it is
+// unavailable and the right channel -- acceptance probes check these words for
+// a clear fail-closed rather than a traceback.
 const immutableNodeRejectMsg = "package.set 在 immutable(bootc)节点上不可用:atomic 节点的包变更走 bootc upgrade(新部署 + bootc rollback);package kind 仅适用于 daedalus-agent 节点"
 
-// immutableNode 报告本节点是否由 bootc/ostree 接管: 只看标记文件存在, 不读内容。
-// 路径经 bootcMarkerPath 注入, 绝不在此硬编码。
+// immutableNode reports whether this node is managed by bootc/ostree: only the
+// marker's existence matters, contents are not read. The path comes from
+// bootcMarkerPath, never hardcoded here.
 func immutableNode() bool {
 	_, err := os.Stat(bootcMarkerPath)
 	return err == nil
 }
 
-// rejectImmutableNode 是 package.set 三段共用的 fail-closed 门: 在 immutable
-// 节点上 dnf 的持久变更没有意义(下一次部署即被替换), 正解是 bootc upgrade +
-// bootc rollback。拒绝必须发生在任何 dnf/rpm 副作用之前。
+// rejectImmutableNode is the fail-closed gate shared by all three package.set
+// stages: persistent dnf changes on an immutable node are meaningless (replaced
+// by the next deployment); the right path is bootc upgrade + bootc rollback.
+// Rejection must happen before any dnf/rpm side effect.
 func rejectImmutableNode() error {
 	if immutableNode() {
 		return errors.New(immutableNodeRejectMsg)
@@ -129,8 +139,7 @@ func rejectImmutableNode() error {
 	return nil
 }
 
-// parsePackageSetArgs 边界解析(严格镜像 service_set.go 的 parseServiceSetArgs;
-// DisallowUnknownFields: 手改注入的多余键即拒)。
+// parsePackageSetArgs parses the boundary strictly (mirroring parseServiceSetArgs in service_set.go; DisallowUnknownFields rejects injected extra keys).
 func parsePackageSetArgs(raw json.RawMessage) (packageSetArgs, error) {
 	var in packageSetArgs
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -141,22 +150,23 @@ func parsePackageSetArgs(raw json.RawMessage) (packageSetArgs, error) {
 	if dec.More() {
 		return in, errors.New(`invalid package.set args: JSON 文档后有尾随数据`)
 	}
-	// name 空串**不**在此拒(交给 sanitizePackageName 统一以
-	// "Invalid package name or pattern" 形态拒绝 —— 名称门只有一个出口,
-	// apply/rollback 侧同字)。
+	// An empty name is **not** rejected here (sanitizePackageName rejects it as
+	// "Invalid package name or pattern" -- the name gate has a single exit used
+	// by apply/rollback too).
 	if in.DesiredState == "" {
 		return in, errors.New(`invalid package.set args: 缺 "desired_state" 字段`)
 	}
 	return in, nil
 }
 
-// sanitizePackageName 包名门的唯一出口: (1) 字符集校验走
-// pkgquery.IsValidPackageName(单一事实源, 绝不内联白名单 regex 副本);
-// (2) post-checks 必需 —— 白名单字符类允许 `.`,
-// 光靠 regex 挡不住 "a..b" 路径回溯与 ".hidden" 隐藏文件语义; `/` 与 `\`
-// 虽已在字符类外, ContainsAny 仍显式钉住路径分隔符契约(防未来字符类放宽漏口);
-// (3) set 域在白名单之外拒通配星号(理由详见函数体内注释)。
-// 错误串与 pkgquery.sanitizeQuery 逐字一致。
+// sanitizePackageName is the sole package name gate: (1) charset validation
+// uses pkgquery.IsValidPackageName (single source of truth, never an inlined
+// allowlist regex copy); (2) post-checks are required -- the allowlist class
+// permits `.`, so regex alone cannot block "a..b" path backtracking or ".hidden"
+// file semantics; `/` and `\` are already outside the class, but ContainsAny
+// still pins the path separator contract against future class loosening;
+// (3) the set domain rejects wildcard * beyond the allowlist (see the in-function
+// comment). Error strings match pkgquery.sanitizeQuery verbatim.
 func sanitizePackageName(name string) error {
 	if !pkgquery.IsValidPackageName(name) {
 		return fmt.Errorf("Invalid package name or pattern: %s", name)
@@ -164,22 +174,25 @@ func sanitizePackageName(name string) error {
 	if strings.Contains(name, "..") || strings.HasPrefix(name, ".") || strings.ContainsAny(name, `/\`) {
 		return fmt.Errorf("Invalid package name or pattern: %s", name)
 	}
-	// 查询域字符类含通配星号是 dnf_query 的合法 pattern 面；
-	// package.set 的 name 是精确操作对象，glob 展开=批量变更（违背 v1 单段精确
-	// 语义与 preview 规模可信性），故 set 域在白名单之外拒通配星号。
-	// 加号与冒号无 dnf 展开语义，保留。
+	// The query domain's charset includes wildcard * for dnf_query patterns;
+	// package.set targets an exact package, and glob expansion means bulk
+	// changes (violating v1 single-target semantics and trustworthy preview
+	// sizing), so the set domain rejects * beyond the allowlist. Plus and colon
+	// have no dnf expansion semantics and stay allowed.
 	if strings.Contains(name, "*") {
 		return fmt.Errorf("Invalid package name or pattern: %s", name)
 	}
 	return nil
 }
 
-// Propose (镜像 serviceSetAdapter.Propose): 解析 → 名称门 → desired_state
-// 门 → rpm 现状查询 → 双快照序列化。与 service.set 的关键差异: 表外 desired_state
-// 在 Propose 即拒(service.set 放行、Apply 才拒)——package 域 v1 三值封闭, 没有
-// "先提议后拒绝"的中间语义。全程零副作用: 不跑 dnf、不写文件、不查 dnf history、
-// 不做 root 守门(那是 Apply 的职责); 任何拒绝都发生在 rpm 查询之前,
-// rpm 查询自身失败时如实上抛 error, 绝不谎报现状。
+// Propose (mirrors serviceSetAdapter.Propose): parse -> name gate ->
+// desired_state gate -> rpm status query -> serialize both snapshots. Key
+// difference from service.set: off-table desired_state is rejected during
+// Propose (service.set accepts it and rejects in Apply) -- the package domain's
+// v1 three values are closed, with no "propose then reject" interim semantics.
+// Zero side effects throughout: no dnf, no file writes, no dnf history query, no
+// root gate (that is Apply's job); all rejections happen before the rpm query,
+// and an rpm query failure is raised truthfully rather than misreporting state.
 func (packageSetAdapter) Propose(ctx context.Context, args json.RawMessage) (json.RawMessage, json.RawMessage, error) {
 	in, err := parsePackageSetArgs(args)
 	if err != nil {
@@ -191,8 +204,9 @@ func (packageSetAdapter) Propose(ctx context.Context, args json.RawMessage) (jso
 	if !desiredStateOK(in.DesiredState) {
 		return nil, nil, fmt.Errorf(`unknown desired_state %q (v1 支持 present|absent|latest)`, in.DesiredState)
 	}
-	// immutable 节点在 Propose 即拒: package kind 的目标节点是普通发行版,
-	// atomic 节点的包生命周期归 bootc upgrade, propose 阶段的 rpm 查询也不该跑。
+	// Immutable nodes are rejected already in Propose: the package kind targets
+	// regular distributions, atomic package lifecycle belongs to bootc upgrade,
+	// and the Propose rpm query should not run either.
 	if err := rejectImmutableNode(); err != nil {
 		return nil, nil, err
 	}
@@ -200,7 +214,7 @@ func (packageSetAdapter) Propose(ctx context.Context, args json.RawMessage) (jso
 	if err != nil {
 		return nil, nil, err
 	}
-	// before: 未装时 version 为空串, 由 omitempty 消化整键缺席(已废的 dnf history id 字段绝不进这里, 跨步骤传递走 sidecar 文件)。
+	// before: version is empty when not installed and omitted via omitempty (the obsolete dnf history id never enters here; it crosses steps via the sidecar file).
 	before, err := json.Marshal(packageSetBefore{Name: in.Name, Installed: installed, Version: version})
 	if err != nil {
 		return nil, nil, fmt.Errorf("序列化 before_state 失败: %w", err)
@@ -212,13 +226,15 @@ func (packageSetAdapter) Propose(ctx context.Context, args json.RawMessage) (jso
 	return before, after, nil
 }
 
-// Apply: 三连重校验(args/名称/desired_state, 手改日志纵深防御, 每次独立跑完)→
-// root 守门 → txID 透传守门(位于 euid 之后、dnf 直发之前, 拿不到 txID 时绝不先跑
-// dnf)→ 动词映射 → dnf 直发 → history 捕获与 sidecar 落盘任一失败都整体判 Apply
-// 失败——杜绝"Apply 成功但 Rollback 不可用"。两个 "rollback unavailable" 错误前缀
-// 逐字锁定(守门消费)。
-// dnf 失败直接透传其 OpResult(rc/Stdout/Stderr/Error 原样), 绝不进 sidecar
-// 路径; 成功时 Stdout/Stderr 透传 dnf 输出(service.set Apply 同款惯例)。
+// Apply: re-validate all three (args/name/desired_state, defense in depth
+// against a hand-edited log, each run independently) -> root gate -> txID pass-
+// through gate (after euid, before direct dnf, so dnf never runs without txID)
+// -> verb mapping -> direct dnf -> any failure capturing history or writing the
+// sidecar fails Apply as a whole, preventing "Apply succeeded but Rollback
+// unavailable". The two "rollback unavailable" error prefixes are pinned
+// verbatim for the gate. A dnf failure passes through its OpResult unchanged
+// (rc/Stdout/Stderr/Error) and never touches the sidecar path; on success
+// Stdout/Stderr carry dnf output (same convention as service.set Apply).
 func (packageSetAdapter) Apply(ctx context.Context, step tx.Step) tx.OpResult {
 	in, err := parsePackageSetArgs(step.Args)
 	if err != nil {
@@ -230,24 +246,26 @@ func (packageSetAdapter) Apply(ctx context.Context, step tx.Step) tx.OpResult {
 	if !desiredStateOK(in.DesiredState) {
 		return tx.OpResult{Returncode: 1, Error: fmt.Sprintf(`unknown desired_state %q (v1 支持 present|absent|latest)`, in.DesiredState)}
 	}
-	// 纵深防御: 手改 journal 可以绕过 Propose, 故 Apply 在任何 dnf 副作用之前
-	// 重判一次 immutable 节点。
+	// Defense in depth: a hand-edited journal can bypass Propose, so Apply
+	// rechecks the immutable node before any dnf side effect.
 	if err := rejectImmutableNode(); err != nil {
 		return tx.OpResult{Returncode: 1, Error: err.Error()}
 	}
-	// root 守门: dnf install/remove/upgrade 是系统域写操作, v1 只允许
-	// root 经 sudo 走本通道; 经 geteuid var 判定(注入契约, 测试翻非零)。
+	// Root gate: dnf install/remove/upgrade are system-domain writes; v1 allows
+	// only root via sudo through this channel, checked via the geteuid var
+	// (injection contract for tests).
 	if geteuid() != 0 {
 		return tx.OpResult{Returncode: 1, Error: "package.set requires root (euid=0); re-run via sudo"}
 	}
-	// txID 透传守门: sidecar 以 txID+step.Index 命名, 缺失即回滚材料
-	// 无处落——在一切 dnf 副作用之前 fail-closed 拒绝, 错误串逐字锁定。
+	// txID pass-through gate: the sidecar is named txID+step.Index; without it
+	// rollback material has nowhere to go -- fail-closed before any dnf side
+	// effect, error string pinned verbatim.
 	txID, ok := txIDFromCtx(ctx)
 	if !ok {
 		return tx.OpResult{Returncode: 1, Error: "rollback unavailable: tx id 未透传"}
 	}
-	// 三连重校验的第三连(desiredStateOK)已把表外值拒在上方, 本映射查是双保险
-	// 防御兜底。
+	// The third re-validation (desiredStateOK) already rejected off-table values
+	// above; this map lookup is defensive backup.
 	verb, ok := packageSetVerbs[in.DesiredState]
 	if !ok {
 		return tx.OpResult{Returncode: 1, Error: fmt.Sprintf("unknown desired_state %q", in.DesiredState)}
@@ -256,17 +274,17 @@ func (packageSetAdapter) Apply(ctx context.Context, step tx.Step) tx.OpResult {
 	if res.Returncode != 0 {
 		return res
 	}
-	// 透传本次实发的 verb 与包名: history 捕获经末行
-	// Command line 列的相关性校验确认捕获的是自己的事务, 并发窗口内他人
-	// 提交的事务会被判"捕获不可信"而 fail-closed。
+	// Pass the actual verb and package name: history capture correlates the last
+	// Command line column to confirm it is our transaction; another transaction
+	// committed in the race window is judged untrusted and fails closed.
 	historyID, err := readDnfHistoryIDFn(ctx, verb, in.Name)
 	if err != nil {
 		res.Returncode = 1
 		res.Error = fmt.Sprintf("rollback unavailable: dnf history cannot be captured: %v", err)
 		return res
 	}
-	// sidecar 落盘是 Apply 成功的必要条件:
-	// 写失败绝不吞错续行返成功——Rollback 全靠这份文件寻址回滚。
+	// Writing the sidecar is required for Apply success: a write failure must
+	// never be swallowed into success -- Rollback locates history solely via this file.
 	if err := writeDnfHistorySidecarFn(txID, step.Index, historyID); err != nil {
 		res.Returncode = 1
 		res.Error = fmt.Sprintf("rollback unavailable: dnf history sidecar write failed: %v", err)
@@ -275,15 +293,18 @@ func (packageSetAdapter) Apply(ctx context.Context, step tx.Step) tx.OpResult {
 	return res
 }
 
-// Rollback: 三连重校验 → root 守门 → txID 透传守门(与 Apply 逐字同串)→ sidecar
-// 读取门 → dnf history 探测分流。sidecar 缺失/读失败 → 严格 fail-closed, 不探测、
-// 不兜底、绝不猜 history id; history 已被清理时按 desired_state 分流 best-effort:
-// present/latest → remove 兜底; absent → **严格 error 且 dnf 物理零调用**——dnf
-// remove 对已 absent 包是空操作会误报回滚成功, dnf install 又需要版本信息,
-// 强制人工处理。
-// 纯消费侧契约: 不写 sidecar、不回写 BeforeState、不重建 history; undo/兜底的
-// dnf 结果原样透传(rc!=0 即失败, 不吞)。sidecar 读取门必须排在探测之前
-// (顺序即契约)。诊断细节走 OpResult.Stderr, Error 保持逐字。
+// Rollback: re-validate all three -> root gate -> txID pass-through gate (same
+// verbatim string as Apply) -> sidecar read gate -> dnf history probe branch.
+// Missing/unreadable sidecar is strict fail-closed: no probe, no fallback, never
+// guess the history id; when history was purged, branch best-effort by
+// desired_state: present/latest -> remove fallback; absent -> **strict error
+// with zero dnf calls** (dnf remove on an absent package is a no-op and would
+// falsely report success, while dnf install needs version info), forcing manual
+// handling.
+// Pure consumer contract: no sidecar writes, no BeforeState write-back, no
+// history rebuilds; undo/fallback dnf results pass through unchanged (rc!=0 is
+// failure, never swallowed). The sidecar read gate must precede probing (order
+// is contract). Diagnostics go to OpResult.Stderr; Error stays verbatim.
 func (packageSetAdapter) Rollback(ctx context.Context, step tx.Step) tx.OpResult {
 	in, err := parsePackageSetArgs(step.Args)
 	if err != nil {
@@ -295,8 +316,8 @@ func (packageSetAdapter) Rollback(ctx context.Context, step tx.Step) tx.OpResult
 	if !desiredStateOK(in.DesiredState) {
 		return tx.OpResult{Returncode: 1, Error: fmt.Sprintf(`unknown desired_state %q (v1 支持 present|absent|latest)`, in.DesiredState)}
 	}
-	// 与 Apply 同款纵深防御: bootc 节点上的 dnf history undo 同样改写不了
-	// 部署, 任何 dnf 动作都不该发生。
+	// Same defense in depth as Apply: dnf history undo cannot alter a bootc
+	// deployment either, so no dnf action may occur.
 	if err := rejectImmutableNode(); err != nil {
 		return tx.OpResult{Returncode: 1, Error: err.Error()}
 	}
@@ -307,15 +328,15 @@ func (packageSetAdapter) Rollback(ctx context.Context, step tx.Step) tx.OpResult
 	if !ok {
 		return tx.OpResult{Returncode: 1, Error: "rollback unavailable: tx id 未透传"}
 	}
-	// sidecar 读取门: 该文件是 Apply 成功的必要条件产物,
-	// 缺失本身即回滚材料不存在——到此为止, 后续任何 dnf 动作都不许发生。
+	// Sidecar read gate: this file is a required artifact of successful Apply;
+	// missing means no rollback material -- stop here, no dnf action may follow.
 	historyID, err := readDnfHistorySidecar(txID, step.Index)
 	if err != nil {
 		return tx.OpResult{Returncode: 1, Error: "rollback 缺少 dnf history id（sidecar 不存在或不可读）", Stderr: err.Error()}
 	}
 	exists, err := dnfHistoryExistsFn(ctx, historyID)
 	if err != nil {
-		// 探测不可靠: 存在性未知即不动 dnf, fail-closed 上抛。
+		// Unreliable probe: existence unknown, so do not touch dnf; fail-closed raise.
 		return tx.OpResult{Returncode: 1, Error: fmt.Sprintf("回滚前置探测失败（dnf history 状态未知）: %v", err)}
 	}
 	if exists {
@@ -323,15 +344,16 @@ func (packageSetAdapter) Rollback(ctx context.Context, step tx.Step) tx.OpResult
 	}
 	switch in.DesiredState {
 	case "present", "latest":
-		// install/upgrade 路径兜底: 装回来的东西直接卸掉即回到 absent 现状。
+		// install/upgrade path fallback: remove what was installed to return to absent.
 		res := dnfExecFn(ctx, "remove", "-y", in.Name)
 		if res.Returncode != 0 {
 			res.Error = fmt.Sprintf("rollback 依赖的 dnf history 已清理（id=%d），且 remove 兜底失败：%s", historyID, firstNonEmpty(res.Stderr, res.Error))
 		}
 		return res
 	default:
-		// absent(及任何理论外值, desiredStateOK 已拦, 双保险方向仍是 fail-closed):
-		// 不可逆严格 error, dnf 物理零调用。
+		// absent (and any theoretical off-table value; desiredStateOK already
+		// blocks it, but the double guard still fails closed): strict irreversible
+		// error with zero dnf calls.
 		return tx.OpResult{Returncode: 1, Error: "rollback 不可逆：desired_state=absent 的 rollback 在 dnf history 清理后无可靠回滚手段（dnf remove 对已 absent 包是空操作会误报 success，dnf install 又需要版本信息；强制要求人工处理）"}
 	}
 }

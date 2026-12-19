@@ -1,13 +1,16 @@
 package main
 
-// container_set.go —— container.set 事务适配器(rootless podman 生命周期)。
+// container_set.go -- container.set transaction adapter (rootless podman lifecycle).
 //
-// desired_state 四值封闭 present|absent|started|stopped;present/started/stopped
-// 要求容器已存在(absent 允许不存在,idempotent)。absent:容器存在时走 rm --force,
-// 容器不存在时 Apply 判定已在目标态 ⇒ no-op rc=0(幂等,2026-12-18 修:原先无条件
-// rm,容器不在时 rm 失败 rc≠0,人工批准已被消费)。absent 不可回滚(podman rm 后无
-// run-spec 无法 recreate)。euid==0 拒:只管理当前用户 rootless 域。
-// shared / rootful 容器走 quadlet + service.set,不归本适配器。
+// desired_state is frozen to present|absent|started|stopped; present/started/
+// stopped require the container to exist (absent allows it to be missing and is
+// idempotent). For absent: rm --force when present; when absent, Apply treats
+// the target state as already reached and returns no-op rc=0 (idempotent;
+// fixed 2026-12-18: unconditional rm failed with rc!=0 when the container was
+// gone, after human approval had already been consumed). absent is not
+// reversible (no run-spec remains after podman rm to recreate it). euid==0 is
+// rejected: only the current user's rootless domain is managed. Shared /
+// rootful containers use quadlet + service.set, not this adapter.
 
 import (
 	"bytes"
@@ -19,14 +22,16 @@ import (
 	"github.com/Daedalusys/daedalus-core/internal/tx"
 )
 
-// containerScopeRejectMsg 三段共用 euid==0 拒串(逐字锁定;测试与
-// AGENTS.md "shared 容器走 quadlet+service.set" 描述引用)。
+// containerScopeRejectMsg is the euid==0 rejection shared by all three stages;
+// strings are pinned verbatim (tests and AGENTS.md reference the quadlet +
+// service.set path for shared containers).
 const containerScopeRejectMsg = "container.set requires rootless (euid=0 indicates rootful path; use quadlet + service.set for rootful containers)"
 
-// containerSetVerbs A-form desired_state → podman 子命令的冻结映射:
-// present 映射空 verb(no-op), absent=rm, started=start, stopped=stop. 表外
-// 由 containerSetArgs 解析前的 containerStateOK 拒; Propose 提前拒,与
-// package.set / task.set 同款.
+// containerSetVerbs is the frozen A-form mapping from desired_state to podman
+// subcommand: present maps to an empty verb (no-op), absent=rm, started=start,
+// stopped=stop. Values outside the table are rejected by containerStateOK
+// before containerSetArgs parsing and early in Propose, same as package.set /
+// task.set.
 var containerSetVerbs = map[string]string{
 	"present": "",
 	"absent":  "rm",
@@ -34,24 +39,25 @@ var containerSetVerbs = map[string]string{
 	"stopped": "stop",
 }
 
-// containerSetInverseVerbs 恢复语义: before.StateRunning=true (字符串 "true") →
-// start; =false ("false") → stop; 缺失 → no-op + stdout reason(spec 镜 task.set).
+// containerSetInverseVerbs defines restore semantics: before.StateRunning=true
+// (string "true") -> start; =false ("false") -> stop; missing -> no-op with a
+// stdout reason (mirrors task.set).
 var containerSetInverseVerbs = map[string]string{
 	"true":  "start",
 	"false": "stop",
 }
 
-// containerSetArgs 步骤 args 的线上形态(锁定两键 schema, 未知键拒绝).
+// containerSetArgs is the wire shape of step args (two-key schema, unknown fields rejected).
 type containerSetArgs struct {
 	Name         string `json:"name"`
 	DesiredState string `json:"desired_state"`
 }
 
-// containerSetBefore Propose 期的现状快照:
-//   - ContainerName 恒在;
-//   - ContainerID / StateRunning / Image / Status 在 idempotent absent 路径
-//     上整键缺席(omitempty).
-//   - 容器存在时全部填充.
+// containerSetBefore is the before-snapshot taken in Propose:
+//   - ContainerName is always present;
+//   - ContainerID / StateRunning / Image / Status are all omitted on the
+//     idempotent absent path (omitempty);
+//   - all fields are populated when the container exists.
 type containerSetBefore struct {
 	ContainerName string `json:"container_name"`
 	ContainerID   string `json:"container_id,omitempty"`
@@ -60,24 +66,23 @@ type containerSetBefore struct {
 	Status        string `json:"status,omitempty"`
 }
 
-// containerSetAfter 提议的目标态视图: verb 为 podman 子命令或空(present).
+// containerSetAfter is the proposed target-state view: verb is the podman subcommand or empty (present).
 type containerSetAfter struct {
 	Container    string `json:"container"`
 	DesiredState string `json:"desired_state"`
 	Verb         string `json:"verb,omitempty"`
 }
 
-// containerSetAdapter 无状态空壳(三段均在本文件实现).
+// containerSetAdapter is a stateless shell (all three stages live in this file).
 type containerSetAdapter struct{}
 
-// containerStateOK 报告 state 是否属于 v1 container.set 的 desired_state 集合
-// (A-form 四值封闭).
+// containerStateOK reports whether state belongs to the v1 container.set desired_state set (four closed A-form values).
 func containerStateOK(state string) bool {
 	_, ok := containerSetVerbs[state]
 	return ok
 }
 
-// parseContainerSetArgs 严格解析(DisallowUnknownFields 镜像 parseServiceSetArgs).
+// parseContainerSetArgs parses strictly (DisallowUnknownFields, mirroring parseServiceSetArgs).
 func parseContainerSetArgs(raw json.RawMessage) (containerSetArgs, error) {
 	var in containerSetArgs
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -94,14 +99,15 @@ func parseContainerSetArgs(raw json.RawMessage) (containerSetArgs, error) {
 	return in, nil
 }
 
-// Propose (a-c 全段): 三连重校验 → euid gate → 词表门 → 名称门 → observeContainerState
-// → 容器是否存在 / desired_state 组合 fail-closed 分流 → 双快照序列化.
+// Propose (stages a-c): triple re-validation -> euid gate -> verb table gate ->
+// name gate -> observeContainerState -> fail-closed branch on existence x
+// desired_state -> serialize both snapshots.
 func (containerSetAdapter) Propose(ctx context.Context, args json.RawMessage) (json.RawMessage, json.RawMessage, error) {
 	in, err := parseContainerSetArgs(args)
 	if err != nil {
 		return nil, nil, err
 	}
-	// euid gate(euid==0 = rootful,本 kind rootless-only).
+	// euid gate (euid==0 means rootful; this kind is rootless-only).
 	if geteuid() == 0 {
 		return nil, nil, errors.New(containerScopeRejectMsg)
 	}
@@ -117,10 +123,10 @@ func (containerSetAdapter) Propose(ctx context.Context, args json.RawMessage) (j
 	}
 	if !exists {
 		if in.DesiredState != "absent" {
-			// present/started/stopped 在不存在时 = A-form strict 拒
+			// present/started/stopped reject a missing container (A-form strict).
 			return nil, nil, fmt.Errorf("container %q not found; create out of v1 scope", in.Name)
 		}
-		// absent + 不存在 → idempotent(snapshot 全空字段).
+		// absent + missing -> idempotent (snapshot has only the name).
 		before, _ := json.Marshal(containerSetBefore{ContainerName: in.Name})
 		after, _ := json.Marshal(containerSetAfter{
 			Container:    in.Name,
@@ -129,7 +135,7 @@ func (containerSetAdapter) Propose(ctx context.Context, args json.RawMessage) (j
 		})
 		return before, after, nil
 	}
-	// 存在时:四状态都放行 Propose;StateRunning 用指针记录 true/false.
+	// When present, all four states pass Propose; StateRunning records true/false via pointer.
 	before, err := json.Marshal(containerSetBefore{
 		ContainerName: in.Name,
 		ContainerID:   id,
@@ -151,13 +157,15 @@ func (containerSetAdapter) Propose(ctx context.Context, args json.RawMessage) (j
 	return before, after, nil
 }
 
-// Apply: 三连重校验(args / name / euid / 词表)→ 按 desired_state 路由:
-//   - present: 二次 inspect 确认仍存在(纵深防御); 存在 → rc=0 no-op; 不存在 → rc=1.
-//   - absent:  二次 inspect 判存在性; 不存在 → rc=0 no-op; 存在 → podman rm --force,rc 原值透传.
-//   - started: 若 before.StateRunning==false → podman start; 已 running → no-op.
-//   - stopped: 若 before.StateRunning==true → podman stop; 已 stopped → no-op.
+// Apply re-validates args / name / euid / verb table, then routes on desired_state:
+//   - present: second inspect confirms it still exists (defense in depth);
+//     present -> rc=0 no-op; missing -> rc=1.
+//   - absent: second inspect decides existence; missing -> rc=0 no-op;
+//     present -> podman rm --force with rc passed through.
+//   - started: if before.StateRunning==false -> podman start; already running -> no-op.
+//   - stopped: if before.StateRunning==true -> podman stop; already stopped -> no-op.
 //
-// default 不可达(词表门已拦);兜底返 rc=1.
+// default is unreachable (the verb table gate already rejected it); fallback returns rc=1.
 func (containerSetAdapter) Apply(ctx context.Context, step tx.Step) tx.OpResult {
 	in, err := parseContainerSetArgs(step.Args)
 	if err != nil {
@@ -187,17 +195,18 @@ func (containerSetAdapter) Apply(ctx context.Context, step tx.Step) tx.OpResult 
 		return tx.OpResult{}
 
 	case "absent":
-		// 幂等兑现:容器不存在 = 目标态已达成 ⇒ 不做任何变更,rc=0。
-		// 用 Apply 期的观测而不是 Propose 期的快照:两者之间容器可能已被别人
-		// 删掉(此时 rm 会失败),也可能被别人建起来(此时必须删)。
-		// 观测口径与 present 分支同款(纵深防御)。
+		// Idempotent fulfillment: missing container means the target state is
+		// already reached, so make no change and return rc=0. Observe at Apply
+		// time, not the Propose snapshot: the container may have been removed
+		// (rm would fail) or created (must be removed) in between. Same
+		// observation rule as the present branch (defense in depth).
 		_, _, _, _, exists, err := observeContainerState(ctx, in.Name)
 		if err != nil {
-			// podman 本身坏了 ≠ 容器不存在:fail-closed,不放行任何删除动作。
+			// Broken podman is not a missing container: fail-closed, allow no removal.
 			return tx.OpResult{Returncode: 1, Error: err.Error()}
 		}
 		if !exists {
-			return tx.OpResult{} // no-op: 已在目标态
+			return tx.OpResult{} // no-op: target state already reached
 		}
 		res := podmanExec(ctx, "rm", "--force", in.Name)
 		if res.Returncode != 0 && res.Error == "" {
@@ -206,7 +215,7 @@ func (containerSetAdapter) Apply(ctx context.Context, step tx.Step) tx.OpResult 
 		return res
 
 	case "started", "stopped":
-		// started/stopped 需要 before.StateRunning 判定是否 no-op.
+		// started/stopped need before.StateRunning to decide whether this is a no-op.
 		var before containerSetBefore
 		if len(step.BeforeState) == 0 {
 			return tx.OpResult{Returncode: 1, Error: "apply 缺少 before_state 快照"}
@@ -220,7 +229,7 @@ func (containerSetAdapter) Apply(ctx context.Context, step tx.Step) tx.OpResult 
 		}
 		wantRunning := in.DesiredState == "started"
 		if *before.StateRunning == wantRunning {
-			return tx.OpResult{} // 已处于目标态,no-op
+			return tx.OpResult{} // already in target state, no-op
 		}
 		verb := containerSetVerbs[in.DesiredState]
 		res := podmanExec(ctx, verb, in.Name)
@@ -232,12 +241,15 @@ func (containerSetAdapter) Apply(ctx context.Context, step tx.Step) tx.OpResult 
 	return tx.OpResult{Returncode: 1, Error: fmt.Sprintf("unknown desired_state %q", in.DesiredState)}
 }
 
-// Rollback: 三连重校验 + 快照解析 + G8 absent 单向不可逆分支 + 双状态恢复.
-//   - absent 路径(快照的 ContainerID 空,表明 Propose 期容器不存在):返 rc=0
-//   - stdout note,不调 podman(单向不可逆,B-form 才能 recreate).
-//   - before.StateRunning == nil: 返 rc=0 + stdout reason("状态未知, skip restore verb").
-//   - before.StateRunning 已知: 映射到 start/stop(被 containerSetInverseVerbs 锁),
-//     调 podman;rc 原值透传.
+// Rollback re-validates all three checks, parses the snapshot, handles the G8
+// one-way absent branch, then restores running state:
+//   - absent path (ContainerID empty in snapshot, meaning absent at Propose):
+//     returns rc=0 with a stdout note and does not invoke podman (one-way
+//     irreversible; only B-form can recreate).
+//   - before.StateRunning == nil: returns rc=0 with a stdout reason
+//     ("state unknown, skip restore verb").
+//   - before.StateRunning known: mapped to start/stop by
+//     containerSetInverseVerbs, invokes podman, and passes rc through.
 func (containerSetAdapter) Rollback(ctx context.Context, step tx.Step) tx.OpResult {
 	in, err := parseContainerSetArgs(step.Args)
 	if err != nil {
@@ -261,16 +273,18 @@ func (containerSetAdapter) Rollback(ctx context.Context, step tx.Step) tx.OpResu
 		return tx.OpResult{Returncode: 1, Error: fmt.Sprintf("before_state 解析失败: %v", err)}
 	}
 
-	// (G8) absent 路径 = 单向不可逆, 与 before 详情无关.
-	// Apply 调了 rm --force 后,容器在 daedalus 视角下已消失;recreate 需要 run-spec,
-	// 不在 v1 范围(B-form plan).本路径返 rc=0 + stdout note,不调 podman.
-	// idempotent absent(Propose 期容器不存在)也归此路径(快照空字段,无需区分).
+	// (G8) absent path is one-way irreversible regardless of before details.
+	// After Apply's rm --force the container is gone from Daedalus's view;
+	// recreation needs a run-spec, which is out of v1 scope (B-form plan).
+	// Return rc=0 with a stdout note and do not invoke podman. Idempotent absent
+	// (container missing at Propose) also takes this path (empty snapshot
+	// fields, no distinction needed).
 	if in.DesiredState == "absent" {
 		return tx.OpResult{Returncode: 0, Stdout: fmt.Sprintf(
 			"container %q was removed; recreation requires run-spec not in v1 scope",
 			in.Name)}
 	}
-	// before.StateRunning 缺失(理论上不该发生, 防御性):不发动词.
+	// Missing before.StateRunning (should not happen; defensive): skip the verb.
 	if before.StateRunning == nil {
 		return tx.OpResult{Returncode: 0, Stdout: fmt.Sprintf(
 			"container %q present state unknown (no StateRunning snapshot); skip restore verb",
