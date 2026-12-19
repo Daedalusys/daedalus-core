@@ -1,41 +1,42 @@
 #!/usr/bin/env bash
 #
-# agent 侧 file 类 intent 的真机验收驱动(与 agent-e2e.sh 同构,但只跑 file kind)。
+# Agent-side real-machine acceptance driver for file intents (same shape as agent-e2e.sh, but only file kind).
 #
-# 为什么另起一个驱动:agent-e2e.sh 只跑 package 类。spec §7 要求 file intent
-# 在 **ext4 与 xfs** 上各跑一次真机用例,而 file 类特有的判据是"文件在目标机上
-# 真的被写成了逐字相符的内容、且 mode 正确"——这条判据与 package 类的
-# "包管理器说装上了"完全不同,塞进同一个脚本只会让两条判据互相稀释。
+# Why a separate driver: agent-e2e.sh only runs package. Spec §7 requires file intent
+# on **ext4 and xfs** once each, and the file-specific criterion is "the file on the
+# target really has byte-exact content and the right mode" -- completely unlike package's
+# "the package manager says installed", so putting both in one script would dilute both.
 #
-# 判定纪律与 agent-e2e.sh 相同:**不采信控制面 / agent 的自我汇报**
-# (plan submit 的 status / result / tx_id 都不算数),只采信在目标机上跑出来的
-# 文件系统事实(存在性 / sha256 / mode / 内容原文)。
+# Same judgement discipline as agent-e2e.sh: **trust no control-plane / agent self-report**
+# (plan submit status / result / tx_id do not count); trust only filesystem facts measured
+# on the target (existence / sha256 / mode / raw content).
 #
-# 用法:
-#   tests/fleet/agent-file-e2e.sh --hosts ubuntu=<ssh别名>[@<可拨地址>] [debian12=... rhel9=...]
-#       真机矩阵:逐台 node add → 造 file 类 Plan → plan submit → 回目标机
-#       独立核实文件内容 / mode。三条腿:
-#         1. ext4 宿主:低危路径 /tmp/daedalus-e2e-file.conf
-#         2. xfs  宿主:低危路径 /tmp/daedalus-e2e-file.conf
-#         3. ext4 宿主:高危路径 /etc/daedalus-e2e.conf(声明 low,运行时被
-#            判定表判成 high;file 在 agent 节点上有内建单文件快照,故应放行)
-#       需要:
-#         - 控制面 mTLS 客户端凭证:DAEDALUS_FLEET_CLIENT_CERT / _KEY / DAEDALUS_FLEET_CA
-#         - 目标机已装好 daedalus-agent 且控制面能拨通它的转发口
-#         - 目标机 ssh 可达(用来独立核实与读 agent_id)
+# Usage:
+#   tests/fleet/agent-file-e2e.sh --hosts ubuntu=<ssh-alias>[@<dial-address>] [debian12=... rhel9=...]
+#       Real matrix: node add per host -> build file Plan -> plan submit -> verify content /
+#       mode independently. Three legs:
+#         1. ext4 host: low-risk path /tmp/daedalus-e2e-file.conf
+#         2. xfs  host: low-risk path /tmp/daedalus-e2e-file.conf
+#         3. ext4 host: high-risk path /etc/daedalus-e2e.conf (declared low, judged high at
+#            runtime by the table; file has a built-in single-file snapshot on agent nodes, so
+#            it should be admitted)
+#       Requires:
+#         - control-plane mTLS client credentials: DAEDALUS_FLEET_CLIENT_CERT / _KEY / DAEDALUS_FLEET_CA
+#         - target has daedalus-agent installed and the control plane can dial its forwarder
+#         - target is ssh-reachable (for independent verification and agent_id read)
 #
-# 退出码:0 全部断言通过;非 0 表示有断言失败(逐条打印)。
+# Exit codes: 0 all assertions pass; non-zero means some assertion failed (printed per line).
 #
-# 证据:真机跑完把观察照实填进 tests/fleet/EVIDENCE/<日期>-agent-file-e2e.md。
-# 与期望不符之处不隐瞒。
+# Evidence: after a real-machine run fill observations truthfully into tests/fleet/EVIDENCE/<date>-agent-file-e2e.md; hide nothing.
 
 set -euo pipefail
-# -E 让 ERR 线索进入函数体:没有它,函数内部的意外失败只会让整轮**静默中断**
-# (真机上撞过一次:探一个不存在的文件,日志停在半截,没有任何线索)。
+# -E lets the ERR clue enter function bodies: without it an unexpected failure
+# inside a function would **silently abort** the run (hit once on a real machine:
+# probing a non-existent file, the log stopped mid-way with no clue).
 set -E
 
-# 真机驱动最怕"静默中断":set -e 下任何意外失败都会让整轮以半截日志收场。
-# 留一条 ERR 线索指名出错行,便于事后定位。
+# A real-machine driver fears "silent abort": under set -e any unexpected failure
+# ends the run with a partial log. Leave an ERR clue naming the failing line.
 trap 'echo "agent-file-e2e: 第 $LINENO 行意外失败(exit=$?)" >&2' ERR
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -43,16 +44,16 @@ HOST_BIN="${DAEDALUS_HOST_BIN:-$ROOT/bin/daedalus-host}"
 SSH="${DAEDALUS_SSH:-ssh}"
 JQ="${DAEDALUS_JQ:-jq}"
 AGENT_PORT="${DAEDALUS_AGENT_PORT:-9443}"
-# 低危腿的落地路径(两台宿主各写自己的一份,内容互不相同)。
+# Low-risk leg landing path (each of the two hosts writes its own, with different contents).
 LOW_TARGET="/tmp/daedalus-e2e-file.conf"
-# 高危路径腿:只写这一个文件,跑完删掉。
+# High-risk path leg: writes only this file and deletes it afterwards.
 HIGH_TARGET="/etc/daedalus-e2e.conf"
-# 新建文件期望的 mode(agent 的 file 执行器显式 chmod,不受 umask 影响)。
+# Expected mode for a newly created file (agent's file executor chmods explicitly, independent of umask).
 WANT_MODE="644"
 POLICY_FILE="$ROOT/files/system/opt/daedalus/shared/policy.toml"
 
-# 用仓内那份真实 policy.toml 判风险,而不是回退内置默认值 —— 判定表本身就是
-# 单一事实源。操作者已显式指定 DAEDALUS_POLICY_PATH 时不覆盖。
+# Judge risk with the repo's real policy.toml instead of built-in defaults -- the
+# decision table is the single source of truth. Do not override an explicit DAEDALUS_POLICY_PATH.
 if [ -z "${DAEDALUS_POLICY_PATH:-}" ] && [ -r "$POLICY_FILE" ]; then
     export DAEDALUS_POLICY_PATH="$POLICY_FILE"
 fi
@@ -64,68 +65,71 @@ ok()   { echo "  ok   - $*"; pass=$((pass + 1)); }
 bad()  { echo "  FAIL - $*" >&2; fail=$((fail + 1)); }
 step() { echo; echo "== $*"; }
 
-# ------------------------------------------------------------- 目标机事实 ----
+# ------------------------------------------------------------- target facts ----
 
-# os_field <os-release 全文> <字段名>:取 /etc/os-release 的某个字段。
+# os_field <full os-release> <field>: read one field of /etc/os-release.
 os_field() {
     printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -1 | tr -d '"'
 }
 
-# remote_os_release <ssh>:读目标机的 /etc/os-release(原文,进证据文件)。
+# remote_os_release <ssh>: read the target's /etc/os-release (verbatim, into the evidence file).
 remote_os_release() {
     "$SSH" -n "$1" 'cat /etc/os-release' 2>/dev/null
 }
 
-# remote_fs_type <ssh>:目标机根文件系统的类型(ext4 / xfs …)。
-# spec §7 要求 file intent 在 ext4 与 xfs 上各跑一次,故腿的划分按它来,
-# 不按发行版来。
+# remote_fs_type <ssh>: target root filesystem type (ext4 / xfs ...).
+# Spec §7 requires file intent on both ext4 and xfs, so legs are split by
+# filesystem, not by distro.
 remote_fs_type() {
     "$SSH" -n "$1" "df -T / 2>/dev/null | awk 'NR==2 {print \$2}'" 2>/dev/null || true
 }
 
-# remote_agent_id <ssh>:agent 的身份来自它自己的配置(install.sh 的 postinstall
-# 写 /etc/daedalus-agent/config.yaml);控制面发起 Register 时用同一个值。
+# remote_agent_id <ssh>: agent identity comes from its own config (install.sh postinstall
+# writes /etc/daedalus-agent/config.yaml); the control plane uses the same value when issuing Register.
 remote_agent_id() {
     "$SSH" -n "$1" 'sudo sed -n "s/^agent_id:[[:space:]]*//p" /etc/daedalus-agent/config.yaml' 2>/dev/null
 }
 
-# remote_first_addr <ssh>:目标机第一个非回环 IPv4(可拨地址缺省时的取值)。
+# remote_first_addr <ssh>: target's first non-loopback IPv4 (value when dial address is omitted).
 remote_first_addr() {
     "$SSH" -n "$1" "hostname -I 2>/dev/null | awk '{print \$1}'" 2>/dev/null || true
 }
 
-# remote_file_stat <ssh> <path>:目标机上文件的 mode / size / 类型。
-# 读不到就是读不到(输出里带错误原文),不猜 —— 故末尾 `|| true`:探"文件不存在"
-# 是本驱动的**正常**步骤,不能让它把整轮按意外失败打断。
+# remote_file_stat <ssh> <path>: mode / size / type of a file on the target.
+# Unreadable is unreadable (output carries the original error), never guessed --
+# hence the trailing `|| true`: probing a "file absent" is a **normal** step of
+# this driver and must not abort the round as an unexpected failure.
 remote_file_stat() {
     "$SSH" -n "$1" "sudo stat -c '%a %s %F' '$2' 2>&1" 2>&1 || true
 }
 
-# remote_file_sha <ssh> <path>:目标机上文件的 sha256(字节级判据)。
+# remote_file_sha <ssh> <path>: sha256 of a file on the target (byte-level criterion).
 remote_file_sha() {
     "$SSH" -n "$1" "sudo sha256sum '$2' 2>&1 | cut -d' ' -f1" 2>&1 || true
 }
 
-# remote_file_raw <ssh> <path>:目标机上文件内容的原文(cat -A:行尾显示为 $,
-# 能看出有没有多余的尾随换行 / 制表符)。
+# remote_file_raw <ssh> <path>: raw content of a file on the target (cat -A shows
+# line ends as $, so extra trailing newlines / tabs are visible).
 remote_file_raw() {
     "$SSH" -n "$1" "sudo cat -A '$2' 2>&1" 2>&1 || true
 }
 
-# remote_remove <ssh> <path>:删掉本驱动自己写下的文件(收尾用)。
+# remote_remove <ssh> <path>: delete files this driver wrote (cleanup).
 remote_remove() {
     "$SSH" -n "$1" "sudo rm -f '$2' 2>&1; echo rc=\$?" 2>&1 || true
 }
 
-# ------------------------------------------------------------- Plan 生成 ----
+# ------------------------------------------------------------- Plan render ----
 
 # render_file_plan <plan-id> <node_id> <support_level> <target> <content>
 #
-# 形状照 tests/fleet/fixtures/plan-low-nginx.json,只把 intent 换成 file 类:
-# spec 只有 content 一个键(agent 的 file 执行器用 DisallowUnknownFields 校验,
-# 多一个键就整条被拒)。expected_diff 留空:file 类是整体覆盖,没有可比对的
-# 差异基线。risk_class 一律声明 low —— 高危路径那条的**实际**风险由控制面的
-# 判定表按路径前缀算出来(取声明与判定里更严的一侧),声明 low 不是绕过。
+# Same shape as tests/fleet/fixtures/plan-low-nginx.json, with the intent switched
+# to file kind: spec holds only content (the agent's file executor validates with
+# DisallowUnknownFields, one extra key rejects the whole intent). expected_diff is
+# empty: file kind overwrites wholesale, no diff baseline to compare. risk_class
+# always declares low -- the high-risk path leg's **actual** risk is computed by
+# the control plane's table from the path prefix (the stricter of declared and
+# judged), declaring low is not a bypass.
 render_file_plan() {
     local plan_id="$1" node_id="$2" level="$3" target="$4" content="$5"
     "$JQ" -n --arg id "$plan_id" --arg nid "$node_id" --arg lv "$level" \
@@ -149,17 +153,18 @@ render_file_plan() {
         }'
 }
 
-# expect_sha <content>:期望内容的 sha256(本地算,与目标机上的 sha256sum 同算法)。
+# expect_sha <content>: sha256 of the expected content (computed locally, same algorithm as sha256sum on the target).
 expect_sha() {
     printf '%s' "$1" | sha256sum | cut -d' ' -f1
 }
 
-# ------------------------------------------------------- 一条腿的完整判定 ----
+# ----------------------------------------------------- one leg's full check ----
 
-# run_file_leg <key> <ssh别名> <node_id> <support_level> <target> <content> <期望mode|"-">
+# run_file_leg <key> <ssh-alias> <node_id> <support_level> <target> <content> <expected-mode|"-">
 #
-# 判据全在目标机侧:存在 / 是普通文件 / sha256 逐字节相符 / mode 相符。
-# plan submit 的返回只作上下文打印,不参与判定。
+# All criteria are on the target side: exists / is a regular file / sha256 matches
+# byte for byte / mode matches. plan submit's return is only printed as context,
+# not used for judgement.
 run_file_leg() {
     local key="$1" alias="$2" node_id="$3" level="$4" target="$5" content="$6" want_mode="$7"
     local planfile plan_json stat_out sha_out raw_out want_sha got_mode got_sha got_type rc=0
@@ -167,7 +172,7 @@ run_file_leg() {
     echo "  [腿] ${key}: target=${target} content=$(printf '%s' "$content" | od -c | head -1 | sed 's/^0000000 //')"
     want_sha="$(expect_sha "$content")"
 
-    # 基线:目标机上这个文件此刻在不在(本驱动只写自己的测试路径)。
+# Baseline: is this file present on the target right now (this driver only writes its own test path).
     stat_out="$(remote_file_stat "$alias" "$target")"
     echo "    [基线] \$ sudo stat -c '%a %s %F' ${target}"
     printf '%s\n' "$stat_out" | sed 's/^/      /'
@@ -184,7 +189,7 @@ run_file_leg() {
     echo "    [控制面自报(exit=${rc},不作判据)] ${plan_json}"
     rm -f "$planfile"
 
-    # ★ 独立核实:回目标机读文件,不信上面那行 status。
+# ★ Independent verification: read the file back on the target, trust nothing from the status above.
     stat_out="$(remote_file_stat "$alias" "$target")"
     sha_out="$(remote_file_sha "$alias" "$target")"
     raw_out="$(remote_file_raw "$alias" "$target")"
@@ -217,7 +222,7 @@ run_file_leg() {
     fi
 }
 
-# -------------------------------------------------------------- 真机矩阵 ----
+# --------------------------------------------------------------- matrix ----
 
 run_matrix() {
     local specs=("$@") n="${#specs[@]}"
@@ -302,8 +307,9 @@ run_matrix() {
     fi
 
     if [ "$ext4_i" -ge 0 ]; then
-        # 内容里带尾随换行,且**必须真的落进文件** —— 命令替换会吃掉尾随换行,
-        # 故用 $'...' 拼接赋值,不用 $(printf ...)。
+        # Content carries a trailing newline and it **must really land in the file**
+        # -- command substitution eats trailing newlines, so assign with $'...'
+        # concatenation, not $(printf ...).
         ext4_content=$'e2e-file-'"${sshs[$ext4_i]}"$'\n'
         run_file_leg "ext4-${keys[$ext4_i]}" "${sshs[$ext4_i]}" "${node_ids[$ext4_i]}" \
             "${levels[$ext4_i]}" "$LOW_TARGET" "$ext4_content" "$WANT_MODE"
@@ -365,8 +371,9 @@ case "$mode" in
                 exit 2
             fi
         done
-        # fleet 根:调用方指定就用调用方的(与 agent-e2e.sh 的"每次矩阵独立根"
-        # 不同 —— 本驱动按需追加节点,复用同一个根更方便对照),没指定就临时造一个。
+        # Fleet root: use the caller's if given (differs from agent-e2e.sh's "fresh
+        # root per matrix" -- this driver appends nodes on demand and reusing one root
+        # makes comparison easier); otherwise create a temporary one.
         if [ -z "${DAEDALUS_FLEET_DIR:-}" ]; then
             DAEDALUS_FLEET_DIR="$(mktemp -d)"
         fi
@@ -380,7 +387,7 @@ case "$mode" in
         ;;
 esac
 
-# 汇总之后就不是"意外失败"了:关掉 ERR 线索,免得把正常的非零退出也报成异常。
+# After summarising, this is no longer an "unexpected failure": clear the ERR clue so a normal non-zero exit is not reported as an anomaly.
 trap - ERR
 echo
 echo "agent-file-e2e: $pass 通过 / $fail 失败"

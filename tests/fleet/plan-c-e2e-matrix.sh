@@ -3,17 +3,19 @@
 # Real-machine matrix helpers for tests/fleet/plan-c-e2e.sh: guest ssh
 # probes, plan rendering/registration and the per-leg drivers. Sourced by the
 # main script; moved verbatim from plan-c-e2e.sh.
-# -------------------------------------------------------------- 真机矩阵 ----
+# --------------------------------------------------------------- matrix ----
 
 declare -A NODE_IDS=()
 declare -A ADDRS=()
 
-# ---------------------------------------------------- 目标机独立核实(ssh) ----
+# --------------------------------------------------- target verification (ssh) ----
 #
-# 控制面回报的 tx_id / status 只证明"控制面认为成功了"。下面这组助手直连目标机,
-# 用包管理器实况与 agent 自己的审计链核实 —— 控制面说谎或只是落后时才看得出来。
+# The control plane's tx_id / status only prove "the control plane thinks it
+# succeeded". The helpers below connect straight to the target and verify with
+# live package manager state and the agent's own audit chain -- only then is a
+# lying or lagging control plane visible.
 
-# guest_alias <夹具机器名>:从 DAEDALUS_FLEET_GUEST_ALIASES 取 ssh 主机别名。
+# guest_alias <fixture machine name>: look up the ssh host alias from DAEDALUS_FLEET_GUEST_ALIASES.
 guest_alias() {
     local name="$1" pair
     for pair in ${DAEDALUS_FLEET_GUEST_ALIASES:-}; do
@@ -25,7 +27,7 @@ guest_alias() {
     printf ''
 }
 
-# guest_exec <夹具机器名> <远端命令>:别名缺失即返回非 0(调用方据此记 FAIL)。
+# guest_exec <fixture machine name> <remote-command>: missing alias returns non-zero (caller records FAIL).
 guest_exec() {
     local name="$1" cmd="$2" alias
     alias="$(guest_alias "$name")"
@@ -36,12 +38,13 @@ guest_exec() {
     ssh -o BatchMode=yes -o ConnectTimeout=10 "$alias" "$cmd"
 }
 
-# guest_audit_count <夹具机器名>:agent 本地哈希链的行数。
+# guest_audit_count <fixture machine name>: line count of the agent's local hash chain.
 #
-# 「这条 intent 到没到过这台机」在 agent 侧唯一可信的凭据就是这条链:链上没有
-# 新行 = RPC 没到(fail-closed 的拒绝也会写一行,故"没有记录"本身就是证据)。
-# 文件不存在(一次都没写过)按 0 行算。实现本体在 lib/agent-audit.sh,
-# agent-e2e 的高危腿用的是同一份。
+# "Did this intent reach this machine" has only one trustworthy agent-side
+# credential: this chain -- no new line = RPC did not arrive (a fail-closed
+# rejection also writes a line, so "no record" is itself evidence). A missing
+# file (never written) counts as 0 lines. The implementation lives in
+# lib/agent-audit.sh; agent-e2e's high-risk leg uses the same one.
 guest_audit_count() {
     local alias
     alias="$(guest_alias "$1")"
@@ -52,10 +55,11 @@ guest_audit_count() {
     agent_audit_count "$alias" ssh -o BatchMode=yes -o ConnectTimeout=10
 }
 
-# reset_nginx_baseline <夹具机器名>:把 nginx 从目标机摘干净(幂等)。
+# reset_nginx_baseline <fixture machine name>: strip nginx cleanly from the target (idempotent).
 #
-# 要证明"这一次真的装上了",目标机上留着上一轮的 nginx 会把断言变成 no-op 的
-# 空过。卸载完再复核一次现状:复核不通就返回非 0,绝不假装基线干净。
+# To prove "this run really installed it", leaving the previous run's nginx on the
+# target turns the assertion into a no-op pass. Re-check state after removal:
+# return non-zero if the check fails, never pretend the baseline is clean.
 reset_nginx_baseline() {
     local name="$1" cmd
     case "$name" in
@@ -70,9 +74,10 @@ exit 0'
 }
 
 # render_plan <src> <dst> [snapshotless_first]
-# 夹具是模板:机器名由夹具自定,真 node_id 由 agent 在 Register 时自报
-# (控制面 Registry.Get 只认 node_id,不认机器名)。映射不全时拒提交 ——
-# 把未映射的原名交上去只会换来一条"未注册",掩盖真正的拼写错误。
+# Fixtures are templates: machine names are fixture-defined and the real node_id is
+# self-reported by the agent at Register (control-plane Registry.Get knows only
+# node_id, not machine name). Reject incomplete mapping -- submitting an unmapped
+# original name only earns a "not registered" that masks the real typo.
 render_plan() {
     local src="$1" dst="$2" first="${3:-}" map missing
     map="${NODE_ID_MAP:-}"
@@ -88,7 +93,7 @@ render_plan() {
         | if $first == "" then .
           else .machines |= (map(select(.machine_id == $first)) + map(select(.machine_id != $first)))
           end' "$src" > "$dst" || return 1
-    # 替换后才校验:调用方传的是 node_id,夹具里写的是模板名,只有渲染后两者才对得上。
+    # Validate only after replacement: callers pass node_id while the fixture holds template names, and they only match after rendering.
     if [ -n "$first" ] && ! jq -e --arg f "$first" \
         '[.machines[].machine_id] | index($f) != null' "$dst" >/dev/null; then
         echo "render_plan: 要排第一批的机器 $first 不在夹具里" >&2
@@ -96,7 +101,7 @@ render_plan() {
     fi
 }
 
-# build_node_id_map 把登记回读到的 node_id 拼成 jq 用的映射:机器名 → node_id。
+# build_node_id_map builds the jq map from registered node_ids: machine name -> node_id.
 build_node_id_map() {
     NODE_ID_MAP="$(for k in "${!NODE_IDS[@]}"; do
         jq -cn --arg k "$k" --arg v "${NODE_IDS[$k]}" '{($k):$v}'
@@ -104,13 +109,14 @@ build_node_id_map() {
     export NODE_ID_MAP
 }
 
-# register_hosts <name=addr>...:逐台 node add(控制面主动 Register)。
+# register_hosts <name=addr>...: node add per host (control-plane initiated Register).
 register_hosts() {
     step "登记被控机(daedalus-host node add)"
     for pair in "$@"; do
         local name="${pair%%=*}" addr="${pair#*=}"
-        # agent_id 用机器名:真机上应换成本机 /var/lib/daedalus-agent/state/agent_id 的值。
-        # support_level 需要操作者给发行版(proto 的 Register 响应不回带 OsInfo)。
+        # agent_id uses the machine name: on a real machine replace it with the local
+        # /var/lib/daedalus-agent/state/agent_id value. support_level needs a distro from
+        # the operator (the proto Register response carries no OsInfo).
         local distro version
         case "$name" in
             ubuntu24*) distro=ubuntu; version=24.04 ;;
@@ -131,12 +137,14 @@ register_hosts() {
     build_node_id_map
 }
 
-# register_atomic <name> <addr>:把同一台机按 atomic 形态重新登记。
+# register_atomic <name> <addr>: re-register the same machine as atomic.
 #
-# 准入看的是注册表里的节点形态(intentHasRollbackPoint 读 n.Kind),不是 Plan 里
-# 声明的 kind;要演示 atomic 分支就必须让注册行真的写着 atomic。同一 agent 进程
-# 未重启 → node_id 不变,registry 行被覆盖,不会多出一台。
-# support_level 故意不给 --distro:不知道发行版分级就不打 supported(与首轮登记同款)。
+# Admission looks at the node kind in the registry (intentHasRollbackPoint reads
+# n.Kind), not the kind declared in the Plan; to demo the atomic branch the
+# registry row must really say atomic. Same agent process not restarted -> node_id
+# unchanged, registry row overwritten, no extra machine.
+# support_level deliberately omits --distro: unknown distro grading means no
+# supported (same as the first registration).
 register_atomic() {
     local name="$1" addr="$2" out
     if out="$("$HOST_BIN" node add "$addr" --agent-id "$name" --kind atomic --hostname "$name")"; then
@@ -150,11 +158,11 @@ register_atomic() {
     fi
 }
 
-# verify_node_list:node list 的台数与 support_level 诚实度。
+# verify_node_list: node list count and support_level honesty.
 verify_node_list() {
     step "node list 契约"
     local want="$1" json
-    # 控制面报错时记 FAIL 并继续:整轮中断会让后面的断言一条都不跑,红跑看不出卡在哪。
+    # On a control-plane error record FAIL and continue: aborting the whole round would skip every later assertion, and a red run would not show where it stuck.
     if ! json="$("$HOST_BIN" node list)"; then
         bad "node list 失败(控制面报错)"
         return 0
@@ -165,7 +173,7 @@ verify_node_list() {
     echo "  node list: $json"
 }
 
-# submit_and_check <已渲染的 Plan 文件> <期望 status> <额外 jq 断言>
+# submit_and_check <rendered Plan file> <expected status> <extra jq assertion>
 submit_and_check() {
     local planfile="$1" want="$2" extra="$3" json name
     name="$(basename "$planfile")"
@@ -179,9 +187,10 @@ submit_and_check() {
     LAST_PLAN_JSON="$json"
 }
 
-# run_recovery_skip <被 skip 的 node_id> <advance 输出落盘路径>
-# 人审恢复腿:高危腿没提交就没什么可 skip 的 —— 此时直接记 FAIL,
-# 不能拿上一次的 PlanRun 接着演练(会把"低危腿的 plan_id"当成高危腿的)。
+# run_recovery_skip <node_id to skip> <advance output path>
+# Human-review recovery leg: if the high-risk leg did not submit, there is nothing
+# to skip -- record FAIL directly instead of rehearsing on the previous PlanRun
+# (that would treat the low-risk leg's plan_id as the high-risk one).
 run_recovery_skip() {
     local legacy="$1" out="$2" plan_id
     if [ -z "${LAST_PLAN_JSON:-}" ]; then
@@ -203,12 +212,14 @@ run_recovery_skip() {
     fi
 }
 
-# run_version_mismatch_leg <临时目录>:口径 C 的正面证据(daedalus-agent#32)。
+# run_version_mismatch_leg <tmpdir>: positive evidence for criterion C (daedalus-agent#32).
 #
-# 声明 version=9.9.9 是必然不满足的诉求:agent 照常安装(Ubuntu 24.04 源里是
-# 1.24.0,声明并不改变装什么),装完核对实际版本主干,不符就如实报
-# PERSISTENT_FAILURE —— 不换源、不降级、不自动回滚。断言全部落在 agent 端
-# (包管理器实况 + agent 审计链),不采信控制面的 status 文案。
+# Declaring version=9.9.9 is a necessarily unsatisfied demand: the agent installs
+# anyway (Ubuntu 24.04 repo has 1.24.0; the declaration does not change what gets
+# installed), checks the actual version stem after install, and reports
+# PERSISTENT_FAILURE honestly if mismatched -- no repo swap, no downgrade, no auto
+# rollback. All assertions land on the agent side (package manager facts + agent
+# audit chain), trusting no control-plane status text.
 run_version_mismatch_leg() {
     local tmp="$1" machine=ubuntu24-a json ver line
     step "口径 C 腿:声明版本与实际不符 → 如实 PERSISTENT(包仍被装上)"
@@ -216,7 +227,7 @@ run_version_mismatch_leg() {
         bad "口径 C 腿缺少目标机 $machine(--hosts 少了它)"
         return 0
     fi
-    # 先清基线:nginx 已装时这条腿会退化成 no-op,"装上了"就不再是证据。
+    # Clean the baseline first: with nginx already installed this leg degrades to a no-op and "installed" is no longer evidence.
     if ! reset_nginx_baseline "$machine"; then
         bad "口径 C 腿:清理 $machine 的 nginx 基线失败(断言会退化成空过,故记 FAIL)"
         return 0
@@ -244,7 +255,7 @@ run_version_mismatch_leg() {
         '(.results[0].message | contains("declared=9.9.9")) and (.results[0].message | contains("actual="))' \
         "$json"
 
-    # 独立核实①:包确实被装上了 —— 口径 C 是"装完再核对",失败不撤销安装。
+    # Independent check 1: the package really got installed -- criterion C is "check after install", the failure does not undo the install.
     if ver="$(guest_exec "$machine" 'dpkg-query -W -f="\${Version}" nginx' 2>&1)" && [ -n "$ver" ]; then
         ok "目标机实况:$machine 的 nginx 版本 = $ver"
         case "$ver" in
@@ -254,8 +265,9 @@ run_version_mismatch_leg() {
     else
         bad "目标机实况:nginx 没装上($ver)—— 那就不是「装完核对版本」的证据"
     fi
-    # 独立核实②:agent 审计链上有这次失败,且原因就是版本比对。
-    # 按本 Plan 的 id 过滤,旧轮次留下的同名文案不算数。
+    # Independent check 2: the agent audit chain has this failure, and the cause is
+    # the version compare. Filter by this Plan's id; same-named text from an older
+    # round does not count.
     if line="$(guest_exec "$machine" "sudo grep -h \"$pid\" /var/lib/daedalus-agent/audit/chain.jsonl | grep \"declared=9.9.9\" | tail -n 1")" &&
         [ -n "$line" ]; then
         ok "agent 审计链留痕(原文):$line"
@@ -264,14 +276,17 @@ run_version_mismatch_leg() {
     fi
 }
 
-# run_mixed_leg <临时目录>:混合 Plan —— agent 那台真落地,atomic 那台在下发前停手。
+# run_mixed_leg <tmpdir>: mixed Plan -- the agent host really lands, the atomic host stops before dispatch.
 #
-# 准入用的是**注册表里的节点形态**(intentHasRollbackPoint 读 n.Kind),所以先把
-# vmc 按 atomic 重新登记一次;vmu 保持 agent。atomic 那台一次 RPC 都不该收到 ——
-# 用 agent 侧审计链的行数证明,而不是只信控制面"没下发"的说法。
+# Admission uses the **registry node kind** (intentHasRollbackPoint reads n.Kind),
+# so first re-register vmc as atomic; vmu stays agent. The atomic host must
+# receive not one RPC -- proven by the agent-side audit chain line count, not only
+# by trusting the control plane's "not dispatched" claim.
 #
-# 前提:agent 那台的 nginx 必须未装。高危 package 若是 no-op(包已到位),执行器
-# 产不出回滚句柄,agent 会按"高危无句柄"拒绝 —— 那条腿就变成了另一件事。
+# Prerequisite: nginx must be absent on the agent host. If the high-risk package
+# is a no-op (package already there), the executor cannot produce a rollback
+# handle and the agent rejects as "high-risk with no handle" -- that leg becomes
+# a different thing.
 run_mixed_leg() {
     local tmp="$1" agent_m=ubuntu24-a atomic_m=legacy-no-snapshot
     local agent atomic addr json before after agent_ver lines
@@ -325,7 +340,7 @@ run_mixed_leg() {
     assert_jq "混合腿 → 只有这两条结果(没有第三个节点被动过)" \
         "(.results | length) == 2" "$json"
 
-    # 独立核实①:atomic 那台 0 次 RPC —— agent 审计链行数不变,且链上找不到本 Plan。
+    # Independent check 1: 0 RPC to the atomic host -- agent audit chain line count unchanged, and the chain has no entry for this Plan.
     after="$(guest_audit_count "$atomic_m")"
     if [ "$before" = "$after" ]; then
         ok "atomic 那台 0 次 RPC:agent 审计链 $before → $after 行(未增长)"
@@ -339,7 +354,7 @@ run_mixed_leg() {
         bad "atomic 那台审计链里出现了本 Plan($pid)的记录(计数 ${lines:-?})"
     fi
 
-    # 独立核实②:agent 那台真的装上了,且 agent 审计链有这次 apply。
+    # Independent check 2: the agent host really installed it, and the agent audit chain has this apply.
     if agent_ver="$(guest_exec "$agent_m" 'dpkg-query -W -f="\${Version}" nginx' 2>&1)" && [ -n "$agent_ver" ]; then
         ok "agent 那台实况:nginx 已装 = $agent_ver"
     else

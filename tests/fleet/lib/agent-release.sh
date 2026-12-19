@@ -1,44 +1,46 @@
 #!/usr/bin/env bash
 #
-# 靶场取件层:从 GitHub Release 取 daedalus-agent 出货包,并断言被控端装出来的
-# 版本就是这个 tag。被 tests/fleet/agent-e2e.sh source;也可直接执行跑自检。
+# Fetch layer: download the daedalus-agent shipping package from GitHub Release and assert the target's installed
+# version is this tag. Sourced by tests/fleet/agent-e2e.sh; also executable directly to run selftest.
 #
-# 为什么要有这一层:agent 包曾经靠"开发机 go build + tar + scp 到各台机器"分发,
-# 产物与脚本都散在机器上,装错版本也看不出来 —— 裸构建自报 `0.1.0-dev`,与发布版
-# 长得像亲戚。取件只留一条正路(release 资产 + SHA256SUMS 比对),本地 tarball
-# 降级为开发态旁路;装完再用二进制自报的 `version` 反证:能拼出 `commit=` 才说明
-# 机器上跑的是带 ldflags 的发布产物。
+# Why this layer: the agent package was once distributed by "go build on the dev box + tar + scp to each machine",
+# with artifacts and scripts scattered and a wrong version invisible -- a bare build reports `0.1.0-dev`, looking
+# like a release. Fetching keeps one proper path (release asset + SHA256SUMS compare); local tarball is demoted to
+# a dev bypass. After install the binary's own `version` is the counter-proof: only `commit=` proves the machine
+# runs an ldflags release artifact.
 #
-# 三个函数:
-#   agent_asset_name <version> <arch>     → daedalus-agent_<version>_linux_<arch>.tar.gz
-#   fetch_agent_release <version> <dir>   → 下载 + 校验和比对,stdout 只打印本地
-#                                           tarball 的绝对路径(可直接进 $(...))
-#   assert_agent_version <ssh别名> <版本>  → 目标机上跑 version,输出须含 "<版本> commit="
+# Three functions:
+#   agent_asset_name <version> <arch>     -> daedalus-agent_<version>_linux_<arch>.tar.gz
+#   fetch_agent_release <version> <dir>   -> download + checksum compare; stdout prints only the local tarball's
+#                                           absolute path (usable directly in $(...))
+#   assert_agent_version <ssh-alias> <version>  -> run version on the target; output must contain "<version> commit="
 #
-# 版本号的两种写法在这里抹平:资产名用**不带 v** 的版本(`0.1.0`),release 查找用
-# **带 v** 的 tag(`v0.1.0`)。调用方两种都能传,不必自己剥前缀。
+# The two version spellings are flattened here: asset names use the version **without v** (`0.1.0`), release lookup
+# uses the **v-prefixed** tag (`v0.1.0`). Callers may pass either without stripping the prefix themselves.
 #
-# 用法: bash tests/fleet/lib/agent-release.sh --selftest
+# Usage: bash tests/fleet/lib/agent-release.sh --selftest
 #
-# 退出码:0 通过;1 断言/取件失败;2 用法错误。
+# Exit codes: 0 pass; 1 assertion/fetch failure; 2 usage error.
 
-# release 仓、命令名、目标机二进制路径都可覆写:自检靠 PATH 前置的假 gh/ssh 驱动,
-# 真机靠真命令;把这三处抽成变量是为了让自检不真的联网、也不真的 ssh。
+# Release repo, command name and target binary path are overridable: selftest drives fake gh/ssh prepended to PATH,
+# real runs use real commands; extracting these three into variables keeps selftest offline and ssh-free.
 AGENT_RELEASE_REPO="${DAEDALUS_AGENT_RELEASE_REPO:-Daedalusys/daedalus-agent}"
 AGENT_GH="${DAEDALUS_GH:-gh}"
 AGENT_SSH="${DAEDALUS_SSH:-ssh}"
 AGENT_BIN="${DAEDALUS_AGENT_BIN:-/opt/daedalus-agent/bin/daedalus-agent}"
 
-# 自检用的临时目录。走全局变量而非 run_selftest 的 local:trap 在函数返回之后才
-# 触发,那时 local 已经出作用域,单引号 trap 里的 $SELFTEST_TMP 只能指向全局。
+# Temp dir for the selftest. A global rather than run_selftest's local: the trap
+# fires after the function returns, when local is out of scope, so the
+# single-quoted trap's $SELFTEST_TMP can only point to a global.
 SELFTEST_TMP=""
 
-# ------------------------------------------------------------- 命名与取件 ----
+# --------------------------------------------------------- naming and fetch ----
 
-# agent_asset_name <version> <arch>:release 资产名。
+# agent_asset_name <version> <arch>: release asset name.
 #
-# 命名只存在这一处:取件(download 的 --pattern)、断言脚本、评测口径都从这里取,
-# 名字漂开就会 404,而人看到的只有"取件失败"。
+# The naming exists only here: fetch (download --pattern), assertion script and
+# evaluation criteria all take it from here; if the name drifts we get a 404 and
+# the human sees only "fetch failed".
 agent_asset_name() {
     local version="${1:-}" arch="${2:-}"
     if [ -z "$version" ] || [ -z "$arch" ]; then
@@ -50,8 +52,9 @@ agent_asset_name() {
         echo "agent_asset_name: 版本号为空(只给了 v 前缀)" >&2
         return 1
     fi
-    # uname -m 说 x86_64/aarch64,release 资产说 amd64/arm64 —— 两套词表各自都对,
-    # 直接拼接就拼出一个不存在的名字,故在入口处归一,全套逻辑只认 release 那套。
+    # uname -m says x86_64/aarch64, release assets say amd64/arm64 -- both
+    # vocabularies are right, but concatenating them yields a nonexistent name, so
+    # normalise at the entry; all logic recognises only the release vocabulary.
     case "$arch" in
         amd64 | x86_64) arch=amd64 ;;
         arm64 | aarch64) arch=arm64 ;;
@@ -63,10 +66,10 @@ agent_asset_name() {
     printf 'daedalus-agent_%s_linux_%s.tar.gz\n' "$version" "$arch"
 }
 
-# fetch_agent_release <version> <destdir>:取件 + 校验,成功时 stdout 只留绝对路径。
+# fetch_agent_release <version> <destdir>: fetch + verify; on success stdout contains only the absolute path.
 #
-# 任何一步失败都 return 1,绝不 `|| true`:校验和比对被吞掉等于把截断/篡改的包
-# 装到机器上,而调用方还会以为"取到了"。
+# Any step failing returns 1, never `|| true`: swallowing a checksum failure
+# installs a truncated/tampered package while the caller thinks it fetched fine.
 fetch_agent_release() {
     local rawver="${1:-}" destdir="${2:-}"
     if [ -z "$rawver" ] || [ -z "$destdir" ]; then
@@ -76,19 +79,23 @@ fetch_agent_release() {
     local version tag asset
     version="${rawver#v}"
     tag="v${version}"
-    # 取件跑在驱动机上,故按驱动机的 arch 取:被控机与驱动机同架构是靶场的前提。
-    # DAEDALUS_AGENT_ARCH 可在跨架构取件时改写。
+    # Fetching runs on the driver machine, so use the driver's arch: target and
+    # driver sharing an arch is a range assumption. DAEDALUS_AGENT_ARCH overrides
+    # for cross-arch fetches.
     asset="$(agent_asset_name "$version" "${DAEDALUS_AGENT_ARCH:-$(uname -m)}")" || return 1
 
     mkdir -p "$destdir" || return 1
-    # 同一个 destdir 二次取件时,上一轮的残包会让 sha256sum 去校验旧文件(比对
-    # 通过,但内容不是这一次下载的)。先清掉这两个名字,让"校验通过"只覆盖本轮。
+    # On a second fetch into the same destdir, leftovers from the last run would make
+    # sha256sum verify old files (compare passes, but content is not this download).
+    # Clear both names first so "checksum passes" covers only this run.
     rm -f "$destdir/$asset" "$destdir/SHA256SUMS" || return 1
 
-    # 为什么连另一个 arch 的包一起下:SHA256SUMS 是一次发布的**全量**清单(amd64
-    # + arm64),只下一个包时 `sha256sum -c --strict` 会因"清单里另一行读不到文件"
-    # 整体判失败(coreutils:列为失败即 exit 1),把一次正常取件误报成校验失败。
-    # 下全量再整体 -c 顺带把另一个 arch 也核了,代价只是几十 MB 流量。
+    # Why download the other arch package too: SHA256SUMS is the **full** list of a
+    # release (amd64 + arm64), and with only one tarball `sha256sum -c --strict`
+    # fails as a whole because "another line in the list cannot read its file"
+    # (coreutils: a missing listed file exits 1), misreporting a normal fetch as a
+    # checksum failure. Downloading all and running -c also verifies the other arch,
+    # at the cost of a few tens of MB of traffic.
     if ! "$AGENT_GH" release download "$tag" --repo "$AGENT_RELEASE_REPO" \
         --pattern '*.tar.gz' --pattern SHA256SUMS -D "$destdir"; then
         echo "fetch_agent_release: 从 release ${tag} 取件失败(该 tag 无 release,或资产缺失)" >&2
@@ -105,8 +112,8 @@ fetch_agent_release() {
         return 1
     fi
 
-    # LC_ALL=C:让成功/失败行固定成英文,证据文件才能跨宿主逐字比对(与
-    # agent-e2e.sh 的 pkg_probe_cmd 同一条理由)。
+    # LC_ALL=C: pin success/failure lines to English so evidence files can be
+    # compared verbatim across hosts (same reason as agent-e2e.sh's pkg_probe_cmd).
     local out rc=0
     out="$(cd "$destdir" && LC_ALL=C sha256sum -c --strict SHA256SUMS 2>&1)" || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -118,13 +125,14 @@ fetch_agent_release() {
     printf '%s/%s\n' "$(cd "$destdir" && pwd)" "$asset"
 }
 
-# ------------------------------------------------------------- 版本断言 ----
+# ------------------------------------------------------------- version assert ----
 
-# assert_agent_version <ssh别名> <expect-version>:在**目标机**上跑已安装二进制
-# 的 version 子命令,要求输出含 "<版本> commit="。
+# assert_agent_version <ssh-alias> <expect-version>: run the version subcommand
+# of the installed binary on the **target**; output must contain "<version> commit=".
 #
-# 为什么非要 commit=:裸构建(不带 ldflags)只会自报 `0.1.0-dev`,拼不出 commit;
-# 能拼出 commit= 才同时证明两件事 —— 机器上装的是这个 tag,且是发布产物。
+# Why commit= is mandatory: a bare build (no ldflags) only reports `0.1.0-dev` and
+# cannot produce commit; being able to produce commit= proves both things -- the
+# machine installed this tag, and it is a release artifact.
 assert_agent_version() {
     local alias="${1:-}" expect="${2:-}"
     if [ -z "$alias" ] || [ -z "$expect" ]; then
@@ -157,7 +165,7 @@ run_selftest() {
     ok() { printf '  PASS  %s\n' "$*"; pass=$((pass + 1)); }
     bad() { printf '  FAIL  %s\n' "$*"; fail=$((fail + 1)); }
 
-    # --- 夹具:两个 arch 的真 tar.gz(与 release 版式一致)+ 同形 SHA256SUMS ---
+    # --- fixtures: real tar.gz for both arches (same layout as release) + matching SHA256SUMS ---
     local fx="$tmp/fixtures" ver="0.1.0" a mk
     mkdir -p "$fx"
     for a in amd64 arm64; do
@@ -170,14 +178,14 @@ run_selftest() {
     done
     (cd "$fx" && LC_ALL=C sha256sum ./*.tar.gz | sed 's|\./||' >SHA256SUMS)
 
-    # --- 假 gh / 假 ssh,PATH 前置;不联网、不真 ssh ---
+    # --- fake gh / fake ssh prepended to PATH; no network, no real ssh ---
     mkdir -p "$tmp/bin"
     cat >"$tmp/bin/gh" <<'EOG'
 #!/usr/bin/env bash
-# 假 gh:只实现本层用到的那一种调用 ——
+# Fake gh: implements only the one call this layer uses --
 #   gh release download <tag> --repo <R> --pattern <P>... -D <DIR>
-# 只把 pattern 命中的夹具 cp 进 DIR,与真 gh 的取件语义一致,好让"资产缺失"
-# 这件事在自检里能被真的触发(而不是靠假 gh 直接返回 1 假装)。
+# Copies only fixtures matching pattern into DIR, matching real gh's fetch
+# semantics, so "asset missing" can be truly triggered in the selftest.
 set -uo pipefail
 if [ "${FAKE_GH_FAIL:-0}" = 1 ]; then
     echo "release not found (假 gh 注入的失败)" >&2
@@ -213,8 +221,9 @@ done
 EOG
     cat >"$tmp/bin/ssh" <<'EOS'
 #!/usr/bin/env bash
-# 假 ssh:真机那侧本脚本只读被控端 stdout,故这里原样吐出预置的 version 输出。
-# 参数(-n / 别名 / 远端命令)全部忽略 —— 被测的是"怎么判输出",不是 ssh 本身。
+# Fake ssh: on the real machine this script only reads the target's stdout, so
+# echo the preset version output verbatim. All arguments (-n / alias / remote
+# command) are ignored -- what is tested is "how output is judged", not ssh.
 printf '%s\n' "${FAKE_SSH_OUT:-daedalus-agent 0.1.0 commit=abc1234 built=2026-11-15T04:00:00Z}"
 EOS
     chmod +x "$tmp/bin/gh" "$tmp/bin/ssh"
@@ -223,7 +232,7 @@ EOS
 
     local out rc
 
-    # --- 用例 1/5:资产名 ---
+    # --- case 1/5: asset name ---
     out="$(agent_asset_name 0.1.0 arm64)" && rc=0 || rc=$?
     if [ "$rc" -eq 0 ] && [ "$out" = "daedalus-agent_0.1.0_linux_arm64.tar.gz" ]; then
         ok "用例 1/5 资产名 = $out"
@@ -231,7 +240,7 @@ EOS
         bad "用例 1/5 资产名(rc=$rc,实际 ${out:-<空>})"
     fi
 
-    # --- 用例 2/5:取件成功,返回的是存在的本地 tarball ---
+    # --- case 2/5: fetch succeeds, returns an existing local tarball ---
     out="$(fetch_agent_release 0.1.0 "$tmp/dl")" && rc=0 || rc=$?
     local want_name
     want_name="$(agent_asset_name 0.1.0 "$(uname -m)")"
@@ -241,7 +250,7 @@ EOS
         bad "用例 2/5 取件(rc=$rc,返回 ${out:-<空>},期望 basename $want_name)"
     fi
 
-    # --- 用例 3/5:资产缺失(假 gh 返回 1)→ 非零,文案点名 release ---
+    # --- case 3/5: asset missing (fake gh returns 1) -> non-zero, message names release ---
     out="$(FAKE_GH_FAIL=1 fetch_agent_release 0.1.0 "$tmp/dl-missing" 2>&1)" && rc=0 || rc=$?
     if [ "$rc" -ne 0 ] && [[ "$out" == *release* ]]; then
         ok "用例 3/5 资产缺失 → rc=$rc,文案含 release"
@@ -249,12 +258,13 @@ EOS
         bad "用例 3/5 资产缺失未按预期失败(rc=$rc,输出 ${out:-<空>})"
     fi
 
-    # --- 用例 4/5:SHA256SUMS 里改掉一位中的整段哈希 → 非零,文案点名 checksum ---
+    # --- case 4/5: replace one segment of the hash in SHA256SUMS -> non-zero, message names checksum ---
     local fxbad="$tmp/fixtures-bad"
     cp -r "$fx" "$fxbad"
-    # 把第一行(amd64)的哈希换成 64 个 0:任何真包的哈希都不会恰好是全零,故这是
-    # 一次确定的"篡改一位以上"。用 awk 重写而不是 sed 替换首字符 —— 首字符本身
-    # 就可能已经是 0,那样等于没改,用例会假绿。
+    # Replace the first line's (amd64) hash with 64 zeros: no real package hash is
+    # all zeros, so this is a certain "tamper by one or more bits". Rewrite with
+    # awk rather than sed-replacing the first char -- the first char may already
+    # be 0, which would be no change and the case would be a false green.
     LC_ALL=C awk 'NR==1 { printf "%064d  %s\n", 0, $2; next } { print }' \
         "$fxbad/SHA256SUMS" >"$fxbad/SHA256SUMS.tmp" && mv "$fxbad/SHA256SUMS.tmp" "$fxbad/SHA256SUMS"
     out="$(FAKE_GH_FIXTURES="$fxbad" fetch_agent_release 0.1.0 "$tmp/dl-bad" 2>&1)" && rc=0 || rc=$?
@@ -264,7 +274,7 @@ EOS
         bad "用例 4/5 校验和不符未被拦住(rc=$rc,输出 ${out:-<空>})"
     fi
 
-    # --- 用例 5/5:版本断言(正:含 `<版本> commit=`;负:期望别的版本必须拒) ---
+    # --- case 5/5: version assertion (positive: contains `<version> commit=`; negative: expecting another version must reject) ---
     local pos=0 neg=0
     FAKE_SSH_OUT="daedalus-agent 0.1.0 commit=abc1234 built=2026-11-15T04:00:00Z" \
         assert_agent_version 假机 0.1.0 >/dev/null 2>&1 && pos=1
@@ -285,8 +295,9 @@ EOS
     return 1
 }
 
-# 只有**直接执行**时才跑自检;被 agent-e2e.sh source 时本文件只贡献函数,
-# 不动调用方的 shell 选项(它自己已有 set -euo pipefail)。
+# Only run selftest when executed **directly**; when sourced by agent-e2e.sh this
+# file only contributes functions and leaves the caller's shell options untouched
+# (it already has set -euo pipefail).
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     set -euo pipefail
     case "${1:-}" in

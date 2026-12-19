@@ -3,35 +3,42 @@
 # Landing-check leg for tests/fleet/plan-c-e2e.sh: pick a target package whose
 # files land under /boot and verify the agent refuses before install. Sourced
 # by the main script; moved verbatim from plan-c-e2e.sh.
-# ------------------------------------------------------- 落点体检腿(真机) ----
+# ------------------------------------------------- landing check leg (real) ----
 #
-# 这一腿验的是:控制面按**包名**把一条 package intent 判成 low 之后,agent 在装
-# 之前按**落点**再兜一层 —— 包会落到 /boot(内核/引导器/固件/init)就拒绝。
+# This leg verifies: after the control plane judges a package intent low by
+# **package name**, the agent taps a second layer by **landing path** before
+# install -- if the package would land on /boot (kernel/bootloader/firmware/init)
+# it rejects.
 #
-# 为什么必须真机:落点清单来自目标机自己的包管理器(rpm -ql / dpkg-query -L),
-# 假宿主只能证明解析逻辑,证明不了"这台机上这个包的清单里真的有 /boot"。
+# Why a real machine: the landing list comes from the target's own package manager
+# (rpm -ql / dpkg-query -L); a fake host can only prove the parsing logic, not
+# that "this package on this machine really has /boot in its list".
 #
-# 为什么目标包要现查、不能写死:BIOS 与 UEFI 装的引导器包不同
-# (grub-pc / grub-efi-amd64 / grub2-efi-x64),写死必然有一半环境拿不到
-# "已装"的包 —— 那样会退化到下载路径,联网与"工具缺失即跳过体检"都会让这一腿
-# 失去意义(甚至可能真的把引导器装上去)。
+# Why the target package is probed live, not hard-coded: BIOS and UEFI install
+# different bootloader packages (grub-pc / grub-efi-amd64 / grub2-efi-x64), and a
+# hard-coded choice necessarily misses the "installed" package on half the
+# environments -- that degrades to the download path, where network and "tool
+# missing means skip the check" make this leg meaningless (it might even really
+# install the bootloader).
 
-# pick_landing_target:在已登记的目标机里挑一台,返回 "机器名<TAB>包名"。
+# pick_landing_target: pick one of the registered targets, returning "machine<TAB>package".
 #
-# 挑选条件:已装 + 落点清单含 /boot + 包名不在控制面高危前缀表里。
-# 命中高危前缀表的包会被控制面判 high,走的是"有回滚点才放行"的通道,不做落点
-# 体检 —— 这一腿要的是"控制面判 low、agent 拒绝"这个组合,必须排除。
-# try_landing_pkg <机器名> <包名>:命中条件就打印 "机器名<TAB>包名" 并返回 0。
+# Selection conditions: installed + landing list contains /boot + package name not
+# in the control plane's high-risk prefix table. A package hitting the high-risk
+# prefix table is judged high by the control plane and goes down the "rollback
+# point required" path without the landing check -- this leg wants "control plane
+# judges low, agent rejects", so those must be excluded.
+# try_landing_pkg <machine> <package>: on match print "machine<TAB>package" and return 0.
 try_landing_pkg() {
     local machine="$1" pkg="$2"
-    # 控制面高危前缀表里的包会被判 high,走"有回滚点才放行"的通道,不体检。
+    # Packages in the control-plane high-risk prefix table are judged high, take the "rollback point required" path and skip the landing check.
     case "$pkg" in
         kernel*|linux-image*|linux-headers*|linux-modules*|linux-firmware*|linux-generic*|linux-signed*|systemd*|dbus*|NetworkManager*|selinux*|polkit*|policykit*|openssh*) return 1 ;;
     esac
-    # 已装 + 落点归属两步都要核:
-    #   - dpkg -S 认的包未必仍在 installed 状态(removed-but-not-purged 留在文件库);
-    #   - dpkg -S 是子串匹配,会把 /usr/lib/bootloader 这类也带进来,所以"这个包
-    #     自己的清单里真有 /boot 或 /boot/..."必须单独确认。
+    # Both steps must be checked: installed + landing ownership:
+    #   - a package known to dpkg -S may not be in installed state (removed-but-not-purged stays in the files db);
+    #   - dpkg -S is a substring match that also pulls in /usr/lib/bootloader and such, so "this package's
+    #     own list really has /boot or /boot/..." must be confirmed separately.
     if ! guest_exec "$machine" "rpm -q '$pkg' >/dev/null 2>&1 || dpkg-query -W -f='\${Status}' '$pkg' 2>/dev/null | grep -q 'install ok installed'" >/dev/null 2>&1; then
         return 1
     fi
@@ -52,21 +59,23 @@ else
 fi
 REMOTE
 )"
-    # 目标机顺序可由 DAEDALUS_LANDING_MACHINE 覆盖(默认 rhel9-a → ubuntu24-a →
-    # debian12-a)。apt 分支与 rpm 分支的落点来源不同(本地清单 vs 下载后列),
-    # 要分别取证时用它指定一台机器。
+    # Target order can be overridden by DAEDALUS_LANDING_MACHINE (default rhel9-a ->
+    # ubuntu24-a -> debian12-a). The apt and rpm branches have different landing
+    # sources (local list vs post-download listing); use it to target one machine
+    # when gathering separate evidence.
     local machines="${DAEDALUS_LANDING_MACHINE:-rhel9-a ubuntu24-a debian12-a}"
     for machine in $machines; do
         [ -n "${NODE_IDS[$machine]:-}" ] || continue
         out="$(guest_exec "$machine" "$probe_cmd" 2>/dev/null)" || out=""
-        # 先按固定顺序试引导器主包:它们的 /boot 落点是**真文件**(grubx64.efi /
-        # shimx64.efi),证据比"只落一个目录"的配置包直观。
+        # First try bootloader main packages in a fixed order: their /boot landings
+        # are **real files** (grubx64.efi / shimx64.efi), more direct evidence than
+        # config packages that land only a directory.
         for pkg in shim-x64 shim grub2-efi-x64 grub-efi-amd64 grub2-pc grub-pc \
                    grub2-common grub-common efi-filesystem; do
             printf '%s\n' "$out" | grep -qx "$pkg" || continue
             try_landing_pkg "$machine" "$pkg" && return 0
         done
-        # 兜底:该机上任意"已装 + 落点含 /boot + 不在高危表"的包。
+        # Fallback: any package on this machine that is "installed + landing includes /boot + not in high-risk table".
         while IFS= read -r pkg; do
             [ -n "$pkg" ] || continue
             try_landing_pkg "$machine" "$pkg" && return 0
@@ -75,13 +84,13 @@ REMOTE
     return 1
 }
 
-# run_landing_check_leg <临时目录>:控制面判 low、agent 按落点拒。
+# run_landing_check_leg <tmpdir>: control plane judges low, agent rejects by landing.
 #
-# 判据分两半:
-#   控制面侧 —— status=dirty、outcome=persistent、文案点名 critical path
-#               且**不是**「无回滚点」(那是控制面准入拒的,不是落点体检);
-#   目标机侧 —— 包版本与 /boot 下文件的 mtime 都没变(RPC 到了,执行器没动它),
-#               agent 审计链**增长了**(与 atomic 那台的零增长相反)且留着原文。
+# The criterion has two halves:
+#   control-plane side -- status=dirty, outcome=persistent, message names critical path
+#               and is **not** the "no rollback point" message (that is control-plane admission rejection, not the landing check);
+#   target side -- package version and mtime of files under /boot unchanged (RPC arrived, executor did not touch it),
+#               agent audit chain **grew** (opposite of the atomic host's zero growth) and keeps the original text.
 run_landing_check_leg() {
     local tmp="$1" picked machine target node json pid
     local before_ver before_mtime after_ver after_mtime b_lines a_lines line probe
@@ -99,11 +108,13 @@ run_landing_check_leg() {
     fi
     ok "落点体检腿:目标 = $target @ $machine(已装、落点含 /boot、不在控制面高危包名表)"
 
-    # 前置快照:版本 + /boot 下第一个文件的 mtime。这一腿的硬要求是"包没被动过",
-    # 快照拍在提交之前,改没改由提交后重拍对照。
-    # 包管理器两套查询用 if/else,不用 "A || B":管道里 head 的退出码永远是 0,
-    # A 命令根本不存在时也会静默吞掉,B 一条都不会跑 —— 第一版就栽在这里
-    # (apt 机上 probe 恒为空,腿直接判"前置条件不成立")。
+    # Pre-snapshot: version + mtime of the first file under /boot. The hard
+    # requirement of this leg is "the package was not touched"; snapshot before
+    # submit, compare after to see whether anything changed.
+    # Use if/else for the two package-manager queries, not "A || B": head in a
+    # pipeline always exits 0, so a missing A command is silently swallowed and B
+    # never runs -- the first version fell into this (probe always empty on apt
+    # machines and the leg judged "precondition failed").
     local q_ver q_list
     q_ver="if command -v rpm >/dev/null 2>&1; then rpm -q --qf '%{VERSION}-%{RELEASE}' $target; else dpkg-query -W -f='\${Version}' $target; fi"
     q_list="if command -v rpm >/dev/null 2>&1; then rpm -ql $target; else dpkg-query -L $target; fi"
@@ -113,8 +124,9 @@ run_landing_check_leg() {
         bad "落点体检腿:取不到 $target 的 /boot 落点(前置条件不成立)"
         return 0
     fi
-    # /boot 与 /boot/efi 在 RHEL 上是 700 root:root,非 root 连 stat 都读不到 ——
-    # 读不到就会把"查不了"伪装成"没变",故必须 sudo,且读不到直接判 FAIL。
+    # /boot and /boot/efi are 700 root:root on RHEL; non-root cannot even stat
+    # them -- unreadable would disguise "cannot check" as "unchanged", so sudo is
+    # required and unreadable means immediate FAIL.
     before_mtime="$(guest_exec "$machine" "sudo stat -c %Y '$probe'" 2>/dev/null || true)"
     ok "前置快照:$target = ${before_ver:-?};$probe mtime = ${before_mtime:-?}"
 
@@ -155,11 +167,12 @@ run_landing_check_leg() {
         '(.results[0].message | contains("critical path"))' "$json"
     assert_jq "落点体检腿 → 文案不含控制面准入的中文措辞「无回滚点」" \
         '(.results[0].message | contains("无回滚点")) | not' "$json"
-    # 判据是 critical path:agent 的失败外壳里**也会**带一句英文
-    # "no rollback point for kind=package"(所有 apply 失败都有),那不是
-    # 控制面准入拒的信号 —— 控制面准入拒的是中文「无回滚点」。
+    # The criterion is critical path: the agent's failure envelope **also** carries
+    # the English "no rollback point for kind=package" (every apply failure does),
+    # and that is not the control-plane admission rejection signal -- the latter is
+    # the Chinese wording.
 
-    # 独立核实①:目标机上包没被动过(版本与 /boot 下文件的 mtime 都未变)。
+    # Independent check 1: the package was not touched on the target (version and mtime of the file under /boot unchanged).
     after_ver="$(guest_exec "$machine" "$q_ver" 2>/dev/null || true)"
     after_mtime="$(guest_exec "$machine" "sudo stat -c %Y '$probe'" 2>/dev/null || true)"
     if [ -n "$before_ver" ] && [ "$before_ver" = "$after_ver" ]; then
@@ -173,8 +186,9 @@ run_landing_check_leg() {
         bad "目标机实况:$probe mtime 变了(${before_mtime:-?} → ${after_mtime:-?})"
     fi
 
-    # 独立核实②:审计链**增长**了(这条 intent 确实到过那台机),且留痕里点名落点。
-    # 与 atomic 那台"零增长"正好相反 —— 那条是"没发出去",这条是"到了但被挡住"。
+    # Independent check 2: the audit chain **grew** (this intent really reached the
+    # machine) and the trace names the landing. Opposite of the atomic host's "zero
+    # growth" -- that one was "not sent", this one is "arrived but blocked".
     a_lines="$(guest_audit_count "$machine" 2>/dev/null || true)"
     if [ -n "$a_lines" ] && [ "$a_lines" -gt "$b_lines" ]; then
         ok "agent 审计链 $b_lines → $a_lines 行:intent 确实到过那台机(与 atomic 那台的零增长相反)"

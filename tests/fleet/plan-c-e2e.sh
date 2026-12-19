@@ -1,31 +1,31 @@
 #!/usr/bin/env bash
 #
-# Plan C 异构被控 E2E:控制面(fleet 客户端 / node registry / 分桶调度器 / plan CLI)
-# 对三台异构被控机发起并跟踪一次跨机 Plan。
+# Plan C heterogeneous managed E2E: the control plane (fleet client / node registry / bucketed scheduler / plan CLI)
+# initiates and tracks one cross-machine Plan across three heterogeneous managed hosts.
 #
-# 用法:
+# Usage:
 #   tests/fleet/plan-c-e2e.sh --selftest
-#       不 ssh、不依赖真机:校验夹具 + 跑 core 里的真 mTLS 端到端判据
-#       (tests/integration/fleet_e2e_test.go:loopback TCP + 双向证书 + 真
-#       Scheduler + 真夹具)。CI 与开发机都能跑。
+#       No ssh, no real machine: fixture checks + the core's real mTLS end-to-end
+#       criterion (tests/integration/fleet_e2e_test.go: loopback TCP + mutual certs + real
+#       Scheduler + real fixtures). Runs on CI and dev machines.
 #   tests/fleet/plan-c-e2e.sh --hosts ubuntu24=10.0.0.11 debian12=10.0.0.12 rhel9=10.0.0.13
-#       真机矩阵:逐台登记 → 口径 C(声明版本不符)→ 低危 Plan → 落点体检
-#       (控制面判 low、agent 按包落点拒)→ 高危 Plan(含一台无回滚点)→ 人审恢复
-#       → 混合 Plan(agent 落地 + atomic 停手)。
-#       需要:各台机已按 daedalus-agent 的 install.sh 装好并 active;控制面本机
-#       有 mTLS 客户端凭证(DAEDALUS_FLEET_CLIENT_CERT / _KEY / DAEDALUS_FLEET_CA)。
+#       Real matrix: register each host -> criterion C (declared version mismatch) -> low-risk Plan -> landing check
+#       (control plane judges low, agent rejects by package landing) -> high-risk Plan (one host without rollback point)
+#       -> human-review recovery -> mixed Plan (agent lands + atomic stops).
+#       Requires: each machine installed and active via daedalus-agent's install.sh; this control-plane
+#       machine has mTLS client credentials (DAEDALUS_FLEET_CLIENT_CERT / _KEY / DAEDALUS_FLEET_CA).
 #
-# 环境变量:
+# Environment variables:
 #   DAEDALUS_FLEET_GUEST_ALIASES
-#       夹具机器名 → ssh 主机别名的映射(形如 "ubuntu24-a=vmu legacy-no-snapshot=vmc")。
-#       控制面地址(`--hosts`)指的是 agent gRPC 端口,与"怎么登进那台机核实"是两件事;
-#       口径 C 与混合两条腿要在目标机上独立核实(装没装上 / 收没收到 intent),
-#       缺别名即判 FAIL —— 核实不了就不算绿,不拿控制面回报顶替。
+#       fixture machine name -> ssh host alias map (of the form "ubuntu24-a=vmu legacy-no-snapshot=vmc").
+#       The control-plane address (--hosts) is the agent gRPC port; "how to log in and verify" is a separate
+#       concern. Criterion C and mixed legs verify independently on the target (installed? intent received?)
+#       and a missing alias is FAIL -- unverifiable is not green, and control-plane reports cannot substitute.
 #
-# 退出码:0 全部断言通过;非 0 表示某一步断言失败(逐条打印)。
+# Exit codes: 0 all assertions pass; non-zero means some assertion step failed (printed per line).
 #
-# 证据:真机跑完请把观察填进 tests/fleet/EVIDENCE/ 下的模板文件(照实写,
-# 含与期望不符之处与对应 issue 号)。
+# Evidence: after a real-machine run, fill observations into the template under tests/fleet/EVIDENCE/ (truthfully,
+# including deviations from expectations and the corresponding issue number).
 
 set -euo pipefail
 
@@ -33,8 +33,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 FIXTURES="$ROOT/tests/fleet/fixtures"
 HOST_BIN="${DAEDALUS_HOST_BIN:-$ROOT/bin/daedalus-host}"
 
-# 目标机审计链取证(数行数)与 agent-e2e 高危腿共用同一份实现:两边都靠"链上
-# 有没有新行"证明 intent 到没到过那台机,口径不许各写一套。
+# Target-machine audit-chain evidence (count lines) shares one implementation with
+# agent-e2e's high-risk leg: both prove "intent reached that machine" by whether
+# the chain grows, one implementation only.
 # shellcheck source=tests/fleet/lib/agent-audit.sh
 . "$ROOT/tests/fleet/lib/agent-audit.sh"
 
@@ -45,7 +46,7 @@ ok()   { echo "  ok   - $*"; pass=$((pass + 1)); }
 bad()  { echo "  FAIL - $*" >&2; fail=$((fail + 1)); }
 step() { echo; echo "== $*"; }
 
-# assert_jq <描述> <jq 表达式> <stdin 的 JSON>
+# assert_jq <desc> <jq expression> <JSON on stdin>
 assert_jq() {
     local desc="$1" expr="$2" json="$3"
     if echo "$json" | jq -e "$expr" >/dev/null 2>&1; then
@@ -70,13 +71,15 @@ run_matrix() {
     local TMPD
     TMPD="$(mktemp -d)"
 
-    # 口径 C 腿放在低危腿前面:此时 vmu 的 nginx 还是基线(未装),"装上后才核对
-    # 版本"才是干净的证据;跑过一次之后 vmu 上已有 nginx,再做就只能算 no-op。
+    # Criterion C leg runs before the low-risk leg: at this point vmu's nginx is
+    # still baseline (absent), so "verify version after install" is clean evidence;
+    # after one run vmu already has nginx and doing it again is just a no-op.
     run_version_mismatch_leg "$TMPD"
 
-    # 低危腿不带版本诉求:Plan 的 intents 是**全局的**(一套 intents 对所有机器),
-    # Ubuntu 24.04 是 1.24.0 / Debian 12 是 1.22.1 / RHEL 9 是 1.20.1 —— 声明任何一个
-    # 版本都等于让其余两台在口径 C 下如实失败。要验版本口径就走上面那条专门的腿。
+    # The low-risk leg carries no version demand: Plan intents are **global** (one
+    # intent set for all machines), while Ubuntu 24.04 is 1.24.0 / Debian 12 is
+    # 1.22.1 / RHEL 9 is 1.20.1 -- declaring any version makes the other two fail
+    # honestly under criterion C. To test the version criterion use the dedicated leg above.
     step "低危腿:package.set nginx(low)"
     if render_plan "$FIXTURES/plan-low-nginx.json" "$TMPD/low.json"; then
         submit_and_check "$TMPD/low.json" complete \
@@ -85,8 +88,8 @@ run_matrix() {
         bad "渲染低危夹具失败"
     fi
 
-    # 落点体检腿排在低危腿之后:它不装也不卸任何东西(拒绝发生在执行器之前),
-    # 与前后两条腿都不抢状态。
+    # The landing-check leg runs after the low-risk leg: it installs and removes
+    # nothing (rejection happens before the executor) and does not race the other legs.
     run_landing_check_leg "$TMPD"
 
     step "高危腿:container(high,该 kind 既无内建回滚点也无执行器凭据 → 下发前拒)"
@@ -101,14 +104,16 @@ run_matrix() {
     fi
 
     step "人审恢复(spec §4.3 三选一;本脚本演练 --skip)"
-    # --skip 收的是 Plan 里的 machine_id,渲染后它就是被控机的 node_id。
+    # --skip takes a machine_id from the Plan, which after rendering is the managed host's node_id.
     run_recovery_skip "${nosnap:-}" "$TMPD/advance.json"
     echo
     echo "  提示:回滚路径由人执行(控制面不代跑远程回滚)。dirty 时 plan status 会给出"
     echo "        每台已成功节点的本地命令:daedalus-tx rollback <tx_id>。"
 
-    # 混合腿必须排在 container 腿之后:两条腿都用 vmc,前者要求它按 agent 登记,
-    # 后者要把它重登记成 atomic(行按 node_id 覆盖,顺序反了 container 腿就换了分支)。
+    # The mixed leg must come after the container leg: both use vmc; the former
+    # requires it registered as agent, the latter re-registers it as atomic (rows
+    # are overwritten by node_id, so reversed order sends the container leg down
+    # another branch).
     run_mixed_leg "$TMPD"
 }
 
