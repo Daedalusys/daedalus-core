@@ -1,15 +1,16 @@
 #!/bin/bash
 # 80-daedalus-controller.sh:
-#   启用 P4 controller runtime 的 systemd unit(daedalus-host-controller.service)。
-#   与 host unit 解耦(Wants= 而非 Requires=):controller 失败不拖死 host。
-#   本脚本幂等:systemctl enable 在镜像构建期把符号链写入 preset,后续 image
-#   启动时由 systemd 自动启动。
+#   Enable the controller runtime systemd unit (daedalus-host-controller.service).
+#   Decoupled from the host unit (Wants= rather than Requires=): a controller
+#   failure does not drag the host down.
+#   Idempotent: systemctl enable writes the symlink during image build, and
+#   systemd starts it automatically on later image boots.
 set -euo pipefail
 
 UNIT="daedalus-host-controller.service"
 
-# unit 文件本身由 files/system/usr/lib/systemd/system/ 提供,build stage 0
-# 已 cp -avf 到 /;这里只确保 enable。
+# The unit file itself is provided by files/system/usr/lib/systemd/system/ and
+# build stage 0 has already cp -avf'd it to /; this step only ensures enable.
 if [ ! -f "/usr/lib/systemd/system/$UNIT" ]; then
     echo "80-daedalus-controller.sh: 缺少 $UNIT unit 文件(应由 Stage 0 引入)" >&2
     exit 1

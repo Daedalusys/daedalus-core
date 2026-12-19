@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# T5 Step 1 — 批开 P0.5 新 issue(per spec §5.2)
+# Batch-open P0.5 issues (per spec §5.2)
 set -euo pipefail
 
 OPEN() { gh issue create --repo "$1" --title "$2" --body "$3" "${@:4}"; }
@@ -84,13 +84,13 @@ OPEN Daedalusys/daedalus-plugins "[P0.5] daedalus.snapshot 插件" \
 **落点**: Plan B 中
 " --label "area:plugins"
 
-# 关闭 plugins#6 的"阻塞"注解
+# Mark plugins#6's blocked-by annotation
 gh issue edit 6 --repo Daedalusys/daedalus-plugins --add-label "blocked-by:daedalus-sdk#2" 2>/dev/null || true
 
-# 关 sdk#1 (P3 Object Model 已完成,见 spec §5.1)
+# Close sdk#1 (P3 Object Model done, see spec §5.1)
 gh issue close 1 --repo Daedalusys/daedalus-sdk --comment "P3 Object Model 已交付(2026-10-10 PR);按 spec §5.1 关闭。相关消费者(controller reconcile / finalizer GC)归 P4,见 daedalus-core#2。" 2>/dev/null || true
 
-# 改 spec#36 / plugins#8 的描述(原 KDE 验法 / 含被控 scope)
+# Update spec#36 / plugins#8 descriptions (old KDE check / managed-node scope)
 gh issue edit 36 --repo Daedalusys/daedalus-core --body "按 spec §5.1,scope 缩到 daedalus-atomic headless 验证;异构被控 E2E 是新 issue (本批 [P0.5] daedalus-agent 异构被控 E2E)。原 KDE variant 验证已废(2026-10-17 fleet 改造)。" 2>/dev/null || true
 
 gh issue edit 8 --repo Daedalusys/daedalus-plugins --body "按 spec §5.1,scope 只管 daedalus 本体的 bootc 状态;异构被控 OS 状态归 [P0.5] daedalus.os-state 插件(同批新开)。" 2>/dev/null || true

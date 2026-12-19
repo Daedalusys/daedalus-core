@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
-# 发布资产命名的纯函数:release_asset_name <kind> <path> → `<kind>-<version>.<ext>`
+# Pure function for release asset naming: release_asset_name <kind> <path> ->
+# `<kind>-<version>.<ext>`
 #
-# 版本标识与资产名一一对应,是"按这个 URL 拉"能拉对东西的前提;把它单独成函数,
-# 是为了让命名规则只存在一处 —— 散进 workflow 里的名字迟早与 Release tag 漂开。
-# 上游 CI 卖 Release 资产有三处硬约束,故这里必须把它们变成可断言的行为:
-#   * version:有 tag 用 tag(与创建的 Release tag 同名),否则用本次 commit 的短 sha;
-#   * ext:按产物后缀判定,不信调用方给的 kind(名字对不上就等于拉错文件);
-#   * 2GiB:GitHub Release 单文件上限,超限退出码 2 —— 上传前拦住,绝不静默跳过。
+# The version identifier corresponds 1:1 to the asset name, which is what makes
+# "fetch by this URL" fetch the right artifact; keeping it as a single function
+# makes the naming rule live in one place -- names scattered across workflows
+# eventually drift from the Release tag.
+# Upstream CI shipping Release assets has three hard constraints, so they must
+# become assertable behaviour here:
+#   * version: use the tag when present (same name as the created Release tag),
+#     otherwise the short sha of this commit;
+#   * ext: decided from the artifact suffix, not trusting the caller's kind (a
+#     mismatched name equals fetching the wrong file);
+#   * 2GiB: GitHub Release per-file limit; over-limit exits 2 -- block before
+#     upload, never silently skip.
 #
-# 退出码:0 成功 / 1 参数或环境缺失 / 2 产物超过 2GiB 上限。
+# Exit codes: 0 success / 1 missing argument or environment / 2 artifact exceeds
+# the 2GiB limit.
 set -uo pipefail
 
 kind="${1:-}"
@@ -22,9 +30,12 @@ if [ ! -f "$path" ]; then
     exit 1
 fi
 
-# stat 而非 du:占位/稀疏产物的真实长度由字节数决定,块数会漏判上限。
-# 边界取"under 2 GiB"(避免 -le 把恰好 2147483648 放行) —— 守卫的职责是上传前拦住,
-# 严一个字节的代价是零,漏放一个字节的代价是上传步骤在出货档上红。
+# stat rather than du: the true length of a sparse/placeholder artifact comes
+# from bytes; block counts can miss the limit.
+# Boundary is "under 2 GiB" (avoid -le letting exactly 2147483648 through) --
+# the guard's job is to block before upload; being one byte strict costs
+# nothing, letting one extra byte through turns the upload step red on the
+# shipping tier.
 size="$(stat -c %s "$path")"
 if [ "$size" -ge 2147483648 ]; then
     echo "产物 ${size} 字节达到或超过 GitHub Release 单文件上限 2GiB(under 2147483648)" >&2

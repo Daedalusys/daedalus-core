@@ -1,34 +1,39 @@
 #!/usr/bin/env bash
-# fetch-plugins.sh: 跨仓 release 流水线的插件拉取腿。
+# fetch-plugins.sh: the plugin fetch leg of the cross-repo release pipeline.
 #
-# 从 daedalus-plugins 仓的 GitHub release 拉**全部** *.plugin.zip,经
-# daedalus-plugin-pack -verify 解压(解压即校验,任一 checksum 不符拒绝安装,
-# fail-closed)到镜像树安装态 daedalus-core/files/system/opt/daedalus/plugins/,
-# 供 just build 的 sync 腿同步进镜像 /opt/daedalus/plugins。
+# Pull **all** *.plugin.zip from the daedalus-plugins GitHub release and
+# extract-verify them with daedalus-plugin-pack -verify (verify on extract: any
+# checksum mismatch refuses install, fail-closed) into the image-tree installed
+# state daedalus-core/files/system/opt/daedalus/plugins/ for just build's sync
+# leg to copy into the image /opt/daedalus/plugins.
 #
-# 不写死 cap 名单 —— 名单的唯一事实源是 daedalus-plugins release 的资产集。
-# (写死名单正是「release 出 11 个、镜像只解 6 个」这类漂移的成因。)
+# No hardcoded cap list -- the single source of truth is the daedalus-plugins
+# release asset set. (A hardcoded list is exactly what causes drift like
+# "release ships 11, image only unpacks 6".)
 #
-# 本机无 gh / 无网络时用 --local-zip-dir 指向本地已有全部 zip 的目录兜底
-# (本地等价全链见 scripts/local-cross-repo-test.sh)。
+# On a host without gh / network, use --local-zip-dir pointing at a directory
+# already containing all zips as a fallback (local full-chain equivalent in
+# scripts/local-cross-repo-test.sh).
 #
-# 用法:
+# Usage:
 #   fetch-plugins.sh [--local-zip-dir <dir>] [--dest <dir>] [--help]
 #
-# 选项:
-#   --local-zip-dir <dir>  目录内已有全部 *.plugin.zip 时直接解压,跳过
-#                          gh release download(本地兜底;V3 构建机/CI 默认走 gh)
-#   --dest <dir>           解压目标目录(默认 = 镜像树安装态
-#                          daedalus-core/files/system/opt/daedalus/plugins/)
-#   --help                 打印本帮助并 exit 0
+# Options:
+#   --local-zip-dir <dir>  extract directly when the dir already has all
+#                          *.plugin.zip, skipping gh release download (local
+#                          fallback; V3 build machines/CI use gh by default)
+#   --dest <dir>           extraction target dir (default = image-tree installed
+#                          state daedalus-core/files/system/opt/daedalus/plugins/)
+#   --help                 print this help and exit 0
 set -euo pipefail
 
-# 解析脚本真实路径(防 /home/lofibass/code → /var/lofibass_ssd/code symlink 陷阱)
+# Resolve the script's real path (guards against the /home/lofibass/code ->
+# /var/lofibass_ssd/code symlink trap)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
-# 定位 daedalus-core 仓根:兼容两种落位——
-#   mono-repo 布局:脚本在 <root>/daedalus-core/scripts/,仓根 = SCRIPT_DIR/../..
-#   post-split 布局:脚本在 <core 仓根>/scripts/,仓根 = SCRIPT_DIR/..
+# Locate the daedalus-core repo root: supports two layouts --
+#   mono-repo layout: script in <root>/daedalus-core/scripts/, root = SCRIPT_DIR/../..
+#   post-split layout: script in <core repo root>/scripts/, root = SCRIPT_DIR/..
 if [ -f "${SCRIPT_DIR}/../../daedalus-core/go.mod" ]; then
     CORE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd -P)/daedalus-core"
 elif [ -f "${SCRIPT_DIR}/../go.mod" ]; then
@@ -38,9 +43,11 @@ else
     exit 1
 fi
 
-# 跨仓制品边钉版本:SDK / plugins 的唯一事实源(与 .github/workflows/build.yml 同源)。
-# 不 source 它就没有 PLUGINS_VERSION,下面的下载会退化成 latest —— 那正是本脚本
-# 2026-11-17 之前的行为,也是「同一个 sha 的镜像隔天重建不出来」的成因。
+# Pin the cross-repo artifact edge: the single source of truth for SDK / plugins
+# versions (shared with .github/workflows/build.yml).
+# Without sourcing it there is no PLUGINS_VERSION and the download falls back to
+# latest -- which was this script's behaviour before 2026-11-17 and why "the
+# same sha image could not be rebuilt the next day".
 if [ ! -f "${CORE_ROOT}/files/scripts/cross-repo-pins.env" ]; then
     echo "错误: 找不到 ${CORE_ROOT}/files/scripts/cross-repo-pins.env(跨仓版本事实源),拒绝继续" >&2
     exit 1
@@ -89,19 +96,22 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# 打包器二进制:与脚本同仓的 daedalus-core/bin/(先 just go-build / plugin-pack 构建)
+# Packer binary: daedalus-core/bin/ in the same repo as the script (build first
+# via just go-build / plugin-pack)
 PACK_BIN="${CORE_ROOT}/bin/daedalus-plugin-pack"
 if [ ! -x "${PACK_BIN}" ]; then
     echo "错误: 找不到打包器 ${PACK_BIN};请先构建(cd daedalus-core && go build -trimpath -o bin/daedalus-plugin-pack ./cmd/daedalus-plugin-pack 或 just go-build)" >&2
     exit 1
 fi
 
-# 解压目标:默认镜像树安装态(just build 的 sync 腿同步进镜像 /opt/daedalus/plugins)
+# Extraction target: defaults to the image-tree installed state (just build's
+# sync leg copies it into the image /opt/daedalus/plugins)
 if [ -z "${DEST}" ]; then
     DEST="${CORE_ROOT}/files/system/opt/daedalus/plugins"
 fi
 
-# zip 来源:--local-zip-dir 显式指定(本地兜底)或 gh release download(V3 构建机/CI)
+# Zip source: explicit --local-zip-dir (local fallback) or gh release download
+# (V3 build machines/CI)
 if [ -z "${ZIP_DIR}" ]; then
     ZIP_DIR="/tmp/plugins-release"
     if ! command -v gh >/dev/null 2>&1; then
@@ -110,20 +120,26 @@ if [ -z "${ZIP_DIR}" ]; then
     fi
     mkdir -p "${ZIP_DIR}"
     echo "== 从 daedalus-plugins 仓 release v${PLUGINS_VERSION} 拉取插件 zip → ${ZIP_DIR}"
-    # tag 是位置参数(gh release download 没有 --tag);不带它 gh 取 latest。
+    # The tag is a positional argument (gh release download has no --tag);
+    # without it gh picks latest.
     gh release download "v${PLUGINS_VERSION}" --repo Daedalusys/daedalus-plugins --pattern '*.plugin.zip' --dir "${ZIP_DIR}/"
 fi
 
-# 逐个解压 release 里的每个 *.plugin.zip(解压即校验:任一 checksum 不符拒绝安装,fail-closed)。
-# 名单的唯一事实源是 daedalus-plugins 的 release 资产集(不写死 cap 名)。
+# Extract each *.plugin.zip from the release one by one (verify on extract: any
+# checksum mismatch refuses install, fail-closed).
+# The single source of truth for the list is the daedalus-plugins release asset
+# set (no hardcoded cap names).
 shopt -s nullglob
 zips=("${ZIP_DIR}"/*.plugin.zip)
 [ "${#zips[@]}" -gt 0 ] || { echo "错误: ${ZIP_DIR} 下没有任何 *.plugin.zip" >&2; exit 1; }
 
-# 通配的反面:目录里**不该有**的东西必须显式拦下。历史 cap 的 zip 残留在复用的
-# --local-zip-dir 里被一并解进镜像,正是「有 manifest 没二进制」那类漂移的镜像侧变体。
-# 允许集合的唯一事实源 = 76 构建脚本的 CAPS(镜像接线面);copilot 是预置的非能力插件
-# (type=copilot,无 systemd 单元),允许一并供料。
+# The flip side of the glob: things that **must not** be in the directory have
+# to be rejected explicitly. Leftover zips of historical caps in a reused
+# --local-zip-dir get unpacked into the image too, an image-side variant of
+# "manifest without binary" drift.
+# The single source of truth for the allowed set = CAPS in the 76 build script
+# (the image wiring surface); copilot is a preset non-capability plugin
+# (type=copilot, no systemd unit) and may be supplied alongside.
 CAPS_SRC="${CORE_ROOT}/files/scripts/76-daedalus-plugin-gen.sh"
 [ -f "${CAPS_SRC}" ] || { echo "错误: 找不到 ${CAPS_SRC}(镜像接线面 cap 名单的事实源),拒绝继续" >&2; exit 1; }
 allowed="$(sed -n 's/^CAPS="\(.*\)"$/\1/p' "${CAPS_SRC}" | head -n 1) copilot"
@@ -141,7 +157,9 @@ for zip in "${zips[@]}"; do
     id="$(basename "$zip" .plugin.zip)"
     dest="${DEST}/${id}"
     mkdir -p "$dest"
-    # 解压器要求空目录(O_EXCL 不覆盖既有文件);本机权限面禁 rm,用 find -delete 清空
+    # The extractor requires an empty dir (O_EXCL does not overwrite existing
+    # files); rm is disallowed on this host's permission surface, so empty it
+    # with find -delete
     find "$dest" -mindepth 1 -delete
     "${PACK_BIN}" -verify "$zip" --keep "$dest"
     echo "已安装: ${id} <- ${zip}"

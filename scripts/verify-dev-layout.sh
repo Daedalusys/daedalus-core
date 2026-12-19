@@ -1,23 +1,25 @@
 #!/usr/bin/env bash
-# 3 仓平级布局守门:检查 daedalus-core 的兄弟仓
-# daedalus-sdk / daedalus-plugins 是否以平级目录形态就位,供 go.work 本地 dev 桥使用。
-# 任一缺失/不匹配即 exit 1,并逐项报告缺哪个。
+# 3-repo sibling layout gate: check that daedalus-core's sibling repos
+# daedalus-sdk / daedalus-plugins are present as sibling directories for the
+# go.work local dev bridge. Any missing/mismatched item exits 1 and reports each
+# one missing.
 #
-# 布局约定(与 daedalus-core/go.work 的 use 路径对应):
+# Layout convention (matches daedalus-core/go.work use paths):
 #   ~/work/daedalusys/
-#   ├── daedalus-core/      # 本仓(go.work 在此)
-#   ├── daedalus-sdk/       # 兄弟仓(module github.com/Daedalusys/daedalus-sdk)
-#   └── daedalus-plugins/   # 兄弟仓(13 个 sub-module,各含独立 go.mod)
+#   ├── daedalus-core/      # this repo (go.work lives here)
+#   ├── daedalus-sdk/       # sibling repo (module github.com/Daedalusys/daedalus-sdk)
+#   └── daedalus-plugins/   # sibling repo (13 sub-modules, each with its own go.mod)
 set -u
 
-# 解析脚本真实路径(防 symlink 陷阱:本机 /home/lofibass/code → /var/lofibass_ssd/code)
+# Resolve the script's real path (guards against the symlink trap: on this
+# host /home/lofibass/code -> /var/lofibass_ssd/code)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CORE_ROOT="$(dirname "$SCRIPT_DIR")"   # daedalus-core 仓根
 PARENT="$(dirname "$CORE_ROOT")"       # 3 仓平级父目录
 
 fail=0
 
-# 1) 兄弟仓目录存在
+# 1) Sibling repo directories exist
 for repo in daedalus-sdk daedalus-plugins; do
     if [ ! -d "$PARENT/$repo" ]; then
         echo "MISSING: 兄弟仓目录 $PARENT/$repo 不存在"
@@ -28,9 +30,9 @@ for repo in daedalus-sdk daedalus-plugins; do
     fi
 done
 
-# 2) 各仓 go.mod 存在 + module 路径匹配 github.com/Daedalusys/...
+# 2) Each repo's go.mod exists + module path matches github.com/Daedalusys/...
 check_module() {
-    # $1 = 模块目录, $2 = 期望 module 前缀
+    # $1 = module directory, $2 = expected module prefix
     local dir="$1" prefix="$2"
     if [ ! -f "$dir/go.mod" ]; then
         echo "MISSING: $dir/go.mod 不存在"
