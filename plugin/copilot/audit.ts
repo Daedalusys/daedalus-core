@@ -1,8 +1,9 @@
 /**
- * Daedalus OS Copilot 哈希链审计日志记录器：经 Deno.Command 调用 Go 审计
- * CLI（daedalus-audit）写入，保证 SHA-256 哈希链与文件锁契约（与 Python 版
- * 逐字节兼容）；/var/log/daedalus 不可写时回退 $HOME/.local/share/daedalus。
- * 严禁使用 Deno 文件系统 API 直接写入审计文件。
+ * Daedalus OS Copilot hash-chained audit logger: invokes the Go audit CLI
+ * (daedalus-audit) via Deno.Command so the SHA-256 hash chain and file-lock
+ * contract hold byte-for-byte with the Python reference; falls back to
+ * $HOME/.local/share/daedalus when /var/log/daedalus is not writable.
+ * Never write the audit file directly with Deno filesystem APIs.
  */
 
 export const ALLOWED_AUDIT_TOOLS = new Set([
@@ -12,9 +13,10 @@ export const ALLOWED_AUDIT_TOOLS = new Set([
   "copilot_edit",
   "copilot_cancel",
   "copilot_error",
-  // 事务通道专属审计事件族(由 main.ts runTxTurn 发出):
-  // copilot_tx_propose = 事务开账并快照步骤提议;copilot_tx_apply = 用户授权后真实应用;
-  // copilot_tx_reject = 用户在 y/n 处放弃(日志留 proposed 态,零副作用)。
+  // Tx-channel audit event family (emitted by main.ts runTxTurn):
+  // copilot_tx_propose = open tx and snapshot proposed steps;
+  // copilot_tx_apply = actually apply after user approval;
+  // copilot_tx_reject = user declines at y/n (log stays proposed, zero side effects).
   "copilot_tx_propose",
   "copilot_tx_apply",
   "copilot_tx_reject",
@@ -43,14 +45,15 @@ function pathExists(target: string): boolean {
       return true;
     }
   } catch {
-    // 不存在或不可访问
+    // missing or inaccessible
   }
   return false;
 }
 
 /**
- * 审计 CLI（daedalus-audit）路径解析：DAEDALUS_AUDIT_BIN → 生产默认
- * /usr/local/bin/daedalus-audit → 仓库构建产物；全部探测失败回退生产路径。
+ * Audit CLI (daedalus-audit) path resolution: DAEDALUS_AUDIT_BIN -> production
+ * default /usr/local/bin/daedalus-audit -> repo build artifact; fall back to
+ * the production path when every probe fails.
  */
 export function getAuditBinary(): string {
   const envBinary = Deno.env.get("DAEDALUS_AUDIT_BIN");
@@ -84,19 +87,22 @@ export function getAuditBinary(): string {
 }
 
 /**
- * 审计日志路径解析：DAEDALUS_AUDIT_LOG_PATH → /var/log/daedalus/audit.jsonl
- * → $HOME/.local/share/daedalus/audit.jsonl；两条都不可写返回空串。
+ * Audit log path resolution: DAEDALUS_AUDIT_LOG_PATH ->
+ * /var/log/daedalus/audit.jsonl -> $HOME/.local/share/daedalus/audit.jsonl;
+ * returns an empty string when neither directory is writable.
  *
- * 判据是"当前用户能否真正写入"：实测创建并删除一个探测文件。仅看目录存在
- * 或 mode 位会被 root 与 ACL 骗过（非 root 对 /var/log/daedalus 可读可进不可写
- * 却 stat 成功），导致写入静默失败、哈希链审计丢失。
+ * The decision rule is "can the current user actually write here": probe by
+ * creating and removing a file. Checking only directory existence or mode
+ * bits is fooled by root and ACLs (a non-root user can stat /var/log/daedalus
+ * and traverse it without write permission), which would let writes fail
+ * silently and lose hash-chain audit records.
  */
 export interface ResolveAuditPathOptions {
   primaryDir?: string;
   home?: string;
 }
 
-/** 实际落一个探测文件再删除；写不进去就是不可用（探测文件残留不影响判定）。 */
+/** Probe with a real file create+remove; failure means unwritable (leftover probe files do not affect the verdict). */
 function directoryWritable(dir: string): boolean {
   const pid = (globalThis as any).Deno?.pid ?? 0;
   const probe = `${dir}/.daedalus-audit-write-probe-${pid}-${
@@ -110,13 +116,13 @@ function directoryWritable(dir: string): boolean {
     try {
       Deno.removeSync(probe);
     } catch {
-      // 写入失败时文件可能从未创建；清理失败不改变可写性判定
+      // If the write failed the file may never exist; cleanup failure does not change the writability verdict
     }
   }
   return true;
 }
 
-/** mkdir -p；目录已存在视为成功，创建失败留给可写性探测判定。 */
+/** mkdir -p; an existing directory counts as success; creation failure is left to the writability probe. */
 function ensureDirectory(dir: string): boolean {
   try {
     Deno.mkdirSync(dir, { recursive: true });
@@ -129,7 +135,7 @@ function ensureDirectory(dir: string): boolean {
 export function resolveAuditPath(opts: ResolveAuditPathOptions = {}): string {
   const envPath = Deno.env.get("DAEDALUS_AUDIT_LOG_PATH");
   if (envPath) {
-    // 显式覆盖原样返回：不探测、不改写调用方的意图（探测失败也照样交给 CLI 报错）。
+    // Explicit override is returned verbatim: do not probe or rewrite the caller's intent (a failing path still reaches the CLI and reports its error).
     return envPath;
   }
 
@@ -143,13 +149,14 @@ export function resolveAuditPath(opts: ResolveAuditPathOptions = {}): string {
   if (ensureDirectory(fallbackDir) && directoryWritable(fallbackDir)) {
     return `${fallbackDir}/audit.jsonl`;
   }
-  // 空串 = 明确"审计不可用"信号；绝不返回一条必然写入失败的路径。
+  // Empty string = explicit "audit unavailable" signal; never return a path whose write is bound to fail.
   return "";
 }
 
 /**
- * 经 daedalus-audit CLI 记录一条审计条目；捕获全部子进程故障与异常、
- * 记至 console.error 并返回 false，绝不抛出（tool 必须在 ALLOWED_AUDIT_TOOLS 中）。
+ * Record one audit entry through the daedalus-audit CLI; catches every
+ * subprocess failure and exception, logs to console.error and returns false,
+ * and never throws (tool must be in ALLOWED_AUDIT_TOOLS).
  */
 export async function recordAudit(
   tool: string,

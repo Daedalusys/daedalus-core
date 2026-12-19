@@ -55,7 +55,7 @@ function createMockProcess(_cmd: string, _options: any) {
 
   const handleStdinMessage = (msg: any) => {
     if (behavior.hang) {
-      return; // 不响应，模拟挂起
+      return; // no response, simulating a hang
     }
 
     if (msg.method === "initialize" && msg.id === 1) {
@@ -70,7 +70,7 @@ function createMockProcess(_cmd: string, _options: any) {
       };
       pushStdout(resp);
     } else if (msg.method === "notifications/initialized") {
-      // 无需响应
+      // No response needed
     } else if (msg.method === "tools/call" && msg.id === 2) {
       if (behavior.mcpError) {
         const resp = {
@@ -163,7 +163,7 @@ function createMockProcess(_cmd: string, _options: any) {
             const msg = JSON.parse(line.trim());
             handleStdinMessage(msg);
           } catch {
-            // 测试 mock 中忽略 JSON 解析错误
+            // Ignore JSON parse errors in the test mock
           }
         }
       }
@@ -255,15 +255,15 @@ Deno.test("Copilot Exec - spawns Go daedalus-shell binary and runs MCP handshake
 
     expect(mockSpawnedCommands.length).toBe(1);
     const spawned = mockSpawnedCommands[0];
-    // 直接派生 Go 二进制（不再经 deno run 包装）
+    // Spawn the Go binary directly (no deno run wrapper)
     expect(spawned.cmd).toBe("/mock/bin/daedalus-shell");
 
     const args = spawned.options.args as string[];
     expect(args).toEqual([]);
-    // 不再向子进程注入 deno 权限旗标（沙箱由 systemd 单元承担）
+    // No deno permission flags are injected into the child (sandboxing is carried by the systemd unit)
     expect(args.some((a) => a.startsWith("--allow-"))).toBe(false);
 
-    // 检查 stdio 配置
+    // Check stdio configuration
     expect(spawned.options.stdin).toBe("piped");
     expect(spawned.options.stdout).toBe("piped");
     expect(spawned.options.stderr).toBe("piped");
@@ -341,11 +341,13 @@ Deno.test("Copilot Exec - supports configurable shell binary path via DAEDALUS_S
   }
 });
 
-// exec.ts resolveShellBinary() ④ 号开发态回退候选:与实现逐字 1:1 对齐
-// (顺序、字符串都不得漂移)。3 仓拆分后 core bin/daedalus-shell 死链与
-// 10 层向上回溯均已删除;唯一活候选 = plugin-pack 现构落位的安装态
-// (不入库,跑本套件前须先 just plugin-pack),三种形态覆盖不同调用 cwd
-// (仓库根 / 物理根软链 / 平级仓)。
+// Dev fallback candidates of exec.ts resolveShellBinary(), 1:1 with the
+// implementation (order and strings must not drift). After the three-repo
+// split, the dead core bin/daedalus-shell link and 10-level walk-up were
+// removed; the only live candidate is the install state materialized by
+// plugin-pack (not committed; run just plugin-pack before this suite). The
+// three forms cover different caller cwds (repo root / symlinked root / sibling
+// repo).
 const SHELL_DEV_CANDIDATES = [
   "files/system/usr/local/bin/daedalus-shell",
   "daedalus-core/files/system/usr/local/bin/daedalus-shell",
@@ -364,13 +366,16 @@ function statExists(target: string): boolean {
 }
 
 Deno.test("Copilot Exec - default resolution finds the real Go daedalus-shell binary on disk", () => {
-  // 不 mock Deno.Command:验证默认解析链(生产路径 → 仓内安装态候选)
-  // 在开发态真实文件系统上能解析到一个可 stat 的 Go 二进制。
-  // 三仓拆分(5353931)后 core `./cmd/...` 不再构建 shell(主源在
-  // ../daedalus-plugins/shell),旧 daedalus-core/bin/ 候选与向上回溯链
-  // 已整体移除;仓内真实存在的 Go 二进制实物是安装态
-  // files/system/usr/local/bin/daedalus-shell —— just plugin-pack 现构产物,
-  // 不入库,故本断言要求先跑过 plugin-pack(CI 由 workflow 的现构步骤补上)。
+  // Do not mock Deno.Command: verify the default resolution chain (production
+  // path -> in-repo install-state candidate) resolves to a stat-able Go binary
+  // on the real dev filesystem.
+  // After the three-repo split (5353931), core `./cmd/...` no longer builds
+  // shell (source lives in ../daedalus-plugins/shell), and the old
+  // daedalus-core/bin/ candidate and walk-up chain were removed entirely; the
+  // real Go binary in-repo is the install state
+  // files/system/usr/local/bin/daedalus-shell -- a just plugin-pack artifact,
+  // not committed, so this assertion requires plugin-pack to have run (CI adds
+  // it via the workflow materialization step).
   const origEnv = Deno.env.get("DAEDALUS_SHELL_BIN");
   try {
     Deno.env.delete("DAEDALUS_SHELL_BIN");
@@ -390,13 +395,16 @@ Deno.test("Copilot Exec - default resolution finds the real Go daedalus-shell bi
 });
 
 Deno.test("Copilot Exec - env-unset resolution order pins production-precedence then first live candidate", async () => {
-  // 锁定解析顺序:env 未设时,经 mock Deno.Command 捕获
-  // 实际被 spawn 的二进制路径,断言其逐字符等于按实现同款顺序计算出的期望:
-  //   生产路径存在 → 生产路径(② 字节冻结守护轨优先于一切开发态候选);
-  //   否则 devCandidates 序首个存在者(④ —— 开发机/CI 上 /usr/local/bin 无
-  //     实物、安装态由 plugin-pack 现构落位,故本断言实际锁定"仓库根 cwd
-  //     下解析返回 files/system/usr/local/bin/daedalus-shell");
-  //   全缺 → 回退生产路径(友好错误)。
+  // Pin resolution order: with env unset, capture the actual spawned binary
+  // path via mock Deno.Command and assert it equals the expected path computed
+  // with the same order:
+  //   production path exists -> production path (byte-frozen guardrail takes
+  //   precedence over all dev candidates);
+  //   otherwise the first existing devCandidates entry (on dev machines/CI
+  //     /usr/local/bin has no binary and install state is materialized by
+  //     plugin-pack, so this assertion actually pins "repo-root cwd resolves to
+  //     files/system/usr/local/bin/daedalus-shell");
+  //   all missing -> fall back to the production path (friendly error).
   setup();
   const origEnv = Deno.env.get("DAEDALUS_SHELL_BIN");
   try {
@@ -427,15 +435,16 @@ Deno.test("Copilot Exec - registers signal listener for process cleanup", () => 
 Deno.test("Copilot Exec - handles watchdog timeout triggering SIGKILL and returncode 124", async () => {
   setup();
   nextProcessBehavior = { hang: true };
-  // clamp 下限 1000:取合法最小值,让看门狗最快触发以验证行为
+  // Clamp lower bound 1000: use the legal minimum so the watchdog fires fastest for verification
   Deno.env.set("DAEDALUS_WATCHDOG_TIMEOUT_MS", "1000");
 
   try {
     const result = await execAllowlisted("df", ["-h"]);
     expect(result.returncode).toBe(124);
     expect(result.stderr).toContain("Timeout: command execution exceeded");
-    // 文案里的秒数取**生效值**而非缺省 40s:覆写成 1000ms 却报 40s 会把操作员
-    // 引向"看门狗没生效"的误判。
+    // The seconds in the message use the effective value, not the 40s default:
+    // an override of 1000ms reporting 40s would make operators think the
+    // watchdog did not apply.
     expect(result.stderr).toContain("exceeded 1s");
     expect(result.error).toBe("copilot exec timeout");
 
@@ -448,36 +457,39 @@ Deno.test("Copilot Exec - handles watchdog timeout triggering SIGKILL and return
 });
 
 // ===========================================================================
-// resolveWatchdogTimeoutMs 值域钳位(与 llm.ts parseTimeoutMs 同一模式)
+// resolveWatchdogTimeoutMs range clamping (same pattern as llm.ts parseTimeoutMs)
 //
-// ★ 守门测试:未设/非数字/非正一律回退缺省 40000,合法值 clamp 到
-// [1000, 300000]。防的是 Number("abc")=NaN 或 0 直接进 setTimeout——
-// 看门狗立即触发,每条正常命令被误判成 rc 124 假超时;超大值则让
-// 看门狗形同虚设。两条通道(execAllowlisted / execTx*)共用本函数。
+// Gate tests: unset/non-numeric/non-positive always fall back to default 40000;
+// valid values clamp to [1000, 300000]. This prevents Number("abc")=NaN or 0
+// from going straight into setTimeout -- the watchdog would fire immediately and
+// mark every normal command as a false rc 124 timeout; huge values make the
+// watchdog useless. Both channels (execAllowlisted / execTx*) share this function.
 // ===========================================================================
 
 Deno.test("TestResolveWatchdogTimeoutMs_Clamp - 非法值回退缺省、合法值钳位到 [1000, 300000]", () => {
   const orig = Deno.env.get("DAEDALUS_WATCHDOG_TIMEOUT_MS");
   try {
-    // 未设 → 缺省
+    // Unset -> default
     Deno.env.delete("DAEDALUS_WATCHDOG_TIMEOUT_MS");
     expect(resolveWatchdogTimeoutMs()).toBe(40000);
 
-    // 非数字 / 非十进制整数形状 / 0 / 负数 → 缺省(回退而非取钳位下限,与 llm.ts 语义一致)
-    // "1e5"/"30s"/"0x10" 是 parseInt 静默前缀解析的回归用例:旧实现会把它们读成
-    // 1/30/0,操作员写的覆写值被读成另一个数量级。
+    // Non-numeric / non-decimal-integer shape / 0 / negative -> default (fallback,
+    // not clamp lower bound, matching llm.ts semantics)
+    // "1e5"/"30s"/"0x10" are regression cases for parseInt's silent prefix
+    // parsing: the old implementation read them as 1/30/0, changing an operator
+    // override into another order of magnitude.
     for (const bad of ["abc", "0", "-5", "NaN", "1e5", "30s", "0x10", "+45000", " 45000", "45_000"]) {
       Deno.env.set("DAEDALUS_WATCHDOG_TIMEOUT_MS", bad);
       expect(resolveWatchdogTimeoutMs()).toBe(40000);
     }
 
-    // clamp 边界
+    // Clamp boundaries
     Deno.env.set("DAEDALUS_WATCHDOG_TIMEOUT_MS", "20");
     expect(resolveWatchdogTimeoutMs()).toBe(1000);
     Deno.env.set("DAEDALUS_WATCHDOG_TIMEOUT_MS", "999999");
     expect(resolveWatchdogTimeoutMs()).toBe(300000);
 
-    // 域内原值透传
+    // In-range value passes through unchanged
     Deno.env.set("DAEDALUS_WATCHDOG_TIMEOUT_MS", "45000");
     expect(resolveWatchdogTimeoutMs()).toBe(45000);
   } finally {
@@ -490,26 +502,29 @@ Deno.test("TestResolveWatchdogTimeoutMs_Clamp - 非法值回退缺省、合法�
 });
 
 // ===========================================================================
-// execTxPropose / execTxPreview / execTxApply —— daedalus-tx 事务原语调用层
+// execTxPropose / execTxPreview / execTxApply -- daedalus-tx primitive call layer
 //
-// ★ 与上面 shell_exec 桥接的本质区别: daedalus-tx 是**纯 CLI**,
-// stdout 即契约, 不是 MCP 服务器 —— 没有 JSON-RPC 握手、没有 result.content
-// 的 text 二次包裹。这些测试用**真实派生**的假 tx 二进制(Deno.makeTempDir +
-// 自描述 fixture 脚本)而非 mock Deno.Command: argv 形状与 stdout 单行 JSON
-// 文档的解析保真度只能在真实 spawn 边界上验证。
+// Key difference from the shell_exec bridge above: daedalus-tx is a pure CLI
+// whose stdout is the contract, not an MCP server -- no JSON-RPC handshake and
+// no result.content text double-wrapping. These tests use a really spawned fake
+// tx binary (Deno.makeTempDir + self-describing fixture script) instead of
+// mocking Deno.Command: argv shape and single-line JSON stdout parsing fidelity
+// can only be verified at a real spawn boundary.
 //
-// ★ MCP-wire 教训的镜像面: MCP tools/call 路径里结果
-// JSON 被嵌进 `text` 字符串字段, 线上是**双层转义**(grep 必须找 \"ActiveState\");
-// 本层直接解析 CLI stdout —— 文档级**单层转义**(非 ASCII 原样透传, 与 Go
-// json.Marshal 同策略), JSON.parse 一次即得终值。下面专门有一条测试锁定
-// 这个差异, 防止有人把 shell_exec 的二次解析照搬过来。
+// Mirror side of the MCP-wire lesson: on the MCP tools/call path, result JSON is
+// embedded in the `text` string field, so the wire uses double escaping (grep
+// must look for \"ActiveState\"); this layer parses CLI stdout directly -- one
+// layer of document-level escaping (non-ASCII passes through verbatim, same as
+// Go json.Marshal), so one JSON.parse yields final values. A dedicated test
+// below pins this difference so nobody copies shell_exec's double parsing here.
 // ===========================================================================
 
 const TX_FIXTURE_ID = "a1b2c3d4e5f60718";
 
-// 假 daedalus-tx: 按 stdout 契约吐 canned JSON 文档;
-// env TX_FIXTURE_MODE 选失败形态, argv 逐次落盘到 TX_FIXTURE_ARGV_LOG
-// (JSON 数组一行), 精确 stdout 字节落盘到 TX_FIXTURE_STDOUT_LOG 供转义审计。
+// Fake daedalus-tx: prints canned JSON documents per the stdout contract;
+// env TX_FIXTURE_MODE selects the failure form; argv is appended to
+// TX_FIXTURE_ARGV_LOG (one JSON array per line), and exact stdout bytes are
+// appended to TX_FIXTURE_STDOUT_LOG for escape auditing.
 const TX_FIXTURE_SRC = String.raw`#!/usr/bin/env -S deno run -A
 // 测试专用假 daedalus-tx: 捕获 argv + 吐 stdout 契约文档。
 const a = Deno.args;
@@ -616,7 +631,7 @@ function cleanupTxFixture(f: TxFixture): void {
   try {
     Deno.removeSync(f.dir, { recursive: true });
   } catch {
-    // 尽力而为的清理
+    // Best-effort cleanup
   }
 }
 
@@ -644,17 +659,17 @@ Deno.test("TestExecTxPropose - spawns tx binary with [propose,id,adapter,argsJso
     expect(result.step.index).toBe(0);
     expect(result.step.adapter).toBe("service.set");
     expect(result.step.op_result.returncode).toBe(0);
-    // BeforeState/AfterState 视图来自 propose 回吐的日志全文,此处验收实际取值
+    // BeforeState/AfterState views come from the full journal returned by propose; verify actual values here
     expect((result.beforeState as Record<string, unknown>).unit_file).toContain(
       "笔记@1.service",
     );
     expect((result.afterState as Record<string, unknown>).desired_state).toBe(
       "started",
     );
-    // args 经 argv(JSON 序列化)往返:发什么收什么, unicode/引号/反斜杠零损伤
+    // args round-trip through argv (JSON-serialized): whatever is sent comes back with unicode/quotes/backslashes intact
     expect(result.step.args).toEqual(args);
 
-    // argv 形状契约: ["propose", txId, adapter, JSON.stringify(args)]
+    // argv shape contract: ["propose", txId, adapter, JSON.stringify(args)]
     expect(capturedArgv(f)).toEqual([
       "propose",
       TX_FIXTURE_ID,
@@ -672,12 +687,12 @@ Deno.test("TestExecTxPropose - CLI stdout is single-level escaped JSON doc (cont
     await execTxPropose(TX_FIXTURE_ID, "service.set", { name: "n" });
 
     const raw = Deno.readTextFileSync(f.stdoutLog);
-    // 文档级单层转义: 引号 → \" 各一次; 单反斜杠 → \\; 非 ASCII 原样透传
+    // Document-level single escaping: quotes -> \" once; single backslash -> \\; non-ASCII passes through verbatim
     expect(raw.includes('Description=\\"原始备份\\"')).toBe(true);
     expect(raw.includes("笔记")).toBe(true);
-    // 若出现 4 连反斜杠则说明多套了一层字符串化(MCP text 字段形态)——必须没有
+    // Four consecutive backslashes would mean an extra stringify layer (MCP text field shape) -- must be absent
     expect(raw.includes("\\\\\\\\")).toBe(false);
-    // 一次 JSON.parse 即得终值(本层不经 MCP, 绝不二次解析)
+    // One JSON.parse yields final values (this layer bypasses MCP and never parses twice)
     const doc = JSON.parse(raw.trim()) as Record<string, any>;
     expect(doc.steps[0].before_state.file_content).toBe(
       '[Unit]\nDescription="原始备份"\\x\n',
@@ -789,7 +804,7 @@ Deno.test("TestExecTxPropose_UnparseableStdout - exit 0 non-JSON maps to kind tx
 
 Deno.test("TestExecTxApply_WatchdogTimeout - 40s watchdog (env-overridable) SIGKILLs and maps to kind tx_timeout", async () => {
   const f = await makeTxFixture("hang");
-  // clamp 下限 1000:取合法最小值触发看门狗
+  // Clamp lower bound 1000: use the legal minimum to trigger the watchdog
   Deno.env.set("DAEDALUS_WATCHDOG_TIMEOUT_MS", "1000");
   try {
     const start = Date.now();
@@ -801,7 +816,7 @@ Deno.test("TestExecTxApply_WatchdogTimeout - 40s watchdog (env-overridable) SIGK
     expect(result.kind).toBe("tx_timeout");
     expect(result.returncode).toBe(124);
     expect(result.error).toBe("copilot exec timeout");
-    // 超时确实发生(远小于 fixture 的 60s 阻塞, 证明看门狗生效)
+    // Timeout really occurred (far below the fixture's 60s hang, proving the watchdog works)
     expect(elapsed).toBeLessThan(30000);
   } finally {
     Deno.env.delete("DAEDALUS_WATCHDOG_TIMEOUT_MS");
@@ -810,8 +825,9 @@ Deno.test("TestExecTxApply_WatchdogTimeout - 40s watchdog (env-overridable) SIGK
 });
 
 Deno.test("TestResolveTxBinary - default resolution finds repo build artifact daedalus-core/bin/daedalus-tx on disk", () => {
-  // 不派生进程: 与 daedalus-shell 同款磁盘断言, 验证 dev 树回退链的实物存在
-  // (CI 先 just go-build, 与 shell 断言同等前置)。
+  // No process spawn: same disk assertion as daedalus-shell, verifying the dev
+  // fallback chain's artifact exists (CI runs just go-build first, same
+  // precondition as the shell assertion).
   const origEnv = Deno.env.get("DAEDALUS_TX_BIN");
   try {
     Deno.env.delete("DAEDALUS_TX_BIN");
@@ -827,7 +843,7 @@ Deno.test("TestResolveTxBinary - default resolution finds repo build artifact da
         found = true;
         break;
       } catch {
-        // 尝试下一个候选
+        // Try the next candidate
       }
     }
     expect(found).toBe(true);

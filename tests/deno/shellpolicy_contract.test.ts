@@ -1,12 +1,12 @@
-// 跨语言契约测试(Go ↔ Deno):copilot policy.ts 的冻结副本必须与
-// daedalus-sdk/shellpolicy 的默认常量、以及单一事实源
-// files/system/opt/daedalus/shared/policy.toml 三点一致。
-// (替代已随 task 5 删除的 py↔deno parity 测试。)
+// Cross-language contract test (Go <-> Deno): copilot policy.ts's frozen copy
+// must match three ways: daedalus-sdk/shellpolicy defaults and the single source
+// of truth files/system/opt/daedalus/shared/policy.toml.
 //
-// ⚠ 同步义务:任何人修改 Go 侧 daedalus-sdk/shellpolicy 或 policy.toml 的
-// 白名单/前缀/黑名单集合时,必须同步修改 policy.ts 冻结副本,否则本文件必红。
-// 本测试通过直接解析 Go 源文件与 TOML 的字符串字面量做集合比对,
-// 不依赖 Go 工具链,保证 `deno test` 单独可跑。
+// Sync obligation: anyone changing the allowlist / prefix / denylist sets on the
+// Go side (daedalus-sdk/shellpolicy or policy.toml) must update the frozen
+// policy.ts copy in lockstep, or this file turns red. This test parses string
+// literals directly from the Go source and TOML for set comparison, with no Go
+// toolchain dependency, so `deno test` runs standalone.
 import { expect } from "jsr:@std/expect@1";
 import {
   ALLOWED_PATH_PREFIXES,
@@ -16,7 +16,7 @@ import {
   NON_PATH_OPTION_VALUES,
 } from "../../plugin/copilot/policy.ts";
 
-// 仓库根:本文件位于 <root>/tests/deno/,上溯两级。
+// Repo root: this file lives at <root>/tests/deno/, two levels up.
 const repoRoot = new URL("../../", import.meta.url);
 const goSourceUrl = new URL(
   "../daedalus-sdk/shellpolicy/shellpolicy.go",
@@ -27,9 +27,9 @@ const policyTomlUrl = new URL(
   repoRoot,
 );
 
-/** 从 Go 源码中提取 `var <name> = map[string]struct{}{...}` 或 `[]string{...}` 内的字符串字面量。 */
+/** Extract string literals from `var <name> = map[string]struct{}{...}` or `[]string{...}` in Go source. */
 function extractGoLiterals(src: string, declName: string): string[] {
-  // 匹配 var <declName> = map[string]struct{}{ ... } 或 = []string{ ... } 直到闭合大括号。
+  // Match var <declName> = map[string]struct{}{ ... } or = []string{ ... } up to the closing brace.
   const re = new RegExp(
     `var\\s+${declName}\\s*=\\s*(?:map\\[string\\]struct\\{\\}|\\[\\]string)\\{([\\s\\S]*?)\\n\\}`,
   );
@@ -40,7 +40,7 @@ function extractGoLiterals(src: string, declName: string): string[] {
   return [...m[1].matchAll(/"([^"]*)"/g)].map((q) => q[1]);
 }
 
-/** 从 policy.toml 中提取 `<key> = [ ... ]` 行内数组的字符串字面量。 */
+/** Extract string literals from a `<key> = [ ... ]` inline array in policy.toml. */
 function extractTomlArray(src: string, key: string): string[] {
   const re = new RegExp(`^${key}\\s*=\\s*\\[([^\\]]*)\\]`, "m");
   const m = re.exec(src);
@@ -73,7 +73,7 @@ Deno.test("跨语言契约 - policy.ts ALLOWED_PATH_PREFIXES == Go AllowedPathPr
   const tomlSrc = await Deno.readTextFile(policyTomlUrl);
   const goPrefixes = extractGoLiterals(goSrc, "AllowedPathPrefixes");
   const tomlPrefixes = extractTomlArray(tomlSrc, "allowed_path_prefixes");
-  // 9 项前缀:TS 冻结副本与两侧事实源逐字一致(TS/Go 均为有序列表,按序比对)。
+  // 9 prefixes: the TS frozen copy matches both sources verbatim (TS/Go are ordered lists, compared in order).
   expect(ALLOWED_PATH_PREFIXES.length).toBe(9);
   expect(ALLOWED_PATH_PREFIXES).toEqual(goPrefixes);
   expect(ALLOWED_PATH_PREFIXES).toEqual(tomlPrefixes);
@@ -84,18 +84,20 @@ Deno.test("跨语言契约 - policy.ts BLOCKED_PATHS == Go BlockedPaths == polic
   const tomlSrc = await Deno.readTextFile(policyTomlUrl);
   const goBlocked = extractGoLiterals(goSrc, "BlockedPaths");
   const tomlBlocked = extractTomlArray(tomlSrc, "blocked_paths");
-  // 5 项敏感路径黑名单:三源逐字一致。
+  // 5 sensitive-path denylist entries: all three sources match verbatim.
   expect(BLOCKED_PATHS.length).toBe(5);
   expect(BLOCKED_PATHS).toEqual(goBlocked);
   expect(BLOCKED_PATHS).toEqual(tomlBlocked);
 });
 
 Deno.test("跨语言契约 - ALLOW_COMMANDS 环境变量为整体替换(REPLACE)语义,与 Go ResolveAllowCommands 一致", async () => {
-  // policy.ts 在模块加载时一次性解析 ALLOW_COMMANDS,因此必须在子进程
-  // 中注入环境变量后重新求值,才是对真实代码路径的断言(而非测试内复刻)。
-  // 语义契约(Go shellpolicy.ResolveAllowCommands 文档同源):
-  //   非空 env → 逗号分隔、逐项 trim、丢弃空项,整体替换默认集(不取并集);
-  //   空/缺省 env → 回退默认 16 项。
+  // policy.ts parses ALLOW_COMMANDS once at module load, so we must inject the
+  // env var into a child process and re-evaluate to assert the real code path
+  // (not a reimplementation in the test).
+  // Semantic contract (same as Go shellpolicy.ResolveAllowCommands):
+  //   non-empty env -> comma-separated, trim each item, drop empties, REPLACE
+  //   the default set as a whole (no union);
+  //   empty/absent env -> fall back to the default 16 commands.
   const policyUrl = new URL("plugin/copilot/policy.ts", repoRoot);
   const probe = `
     const { ALLOW_COMMANDS, DEFAULT_ALLOW_COMMANDS } = await import("${policyUrl.href}");
@@ -105,9 +107,9 @@ Deno.test("跨语言契约 - ALLOW_COMMANDS 环境变量为整体替换(REPLACE)
     }));
   `;
 
-  // 用例 1:显式 env(含空白项与尾随逗号)→ 精确替换集。
-  // 注:不清空继承环境(deno 子进程自身需要 HOME),但 ALLOW_COMMANDS 每次显式
-  // 设值,父进程中残留的同名变量不会污染断言。
+  // Case 1: explicit env (with blanks and trailing comma) -> exact replacement set.
+  // Note: the inherited env is not cleared (the deno child needs HOME), but
+  // ALLOW_COMMANDS is always set explicitly so any parent value cannot leak in.
   const replaced = await new Deno.Command(Deno.execPath(), {
     args: ["eval", probe],
     env: { ALLOW_COMMANDS: " rm , echo ,,cat" },
@@ -116,10 +118,10 @@ Deno.test("跨语言契约 - ALLOW_COMMANDS 环境变量为整体替换(REPLACE)
   }).output();
   expect(replaced.code).toBe(0);
   const replacedJson = JSON.parse(new TextDecoder().decode(replaced.stdout));
-  expect(replacedJson.allowed).toEqual(["cat", "echo", "rm"]); // REPLACE:df 等默认项不复存在
+  expect(replacedJson.allowed).toEqual(["cat", "echo", "rm"]); // REPLACE: default entries such as df are gone
   expect(replacedJson.defaultSize).toBe(16);
 
-  // 用例 2:env 为空字符串 → 与 Go(envValue == "" → 默认副本)一致的兜底语义。
+  // Case 2: empty env string -> fallback semantics matching Go (envValue == "" -> copy of defaults).
   const fallback = await new Deno.Command(Deno.execPath(), {
     args: ["eval", probe],
     env: { ALLOW_COMMANDS: "" },
@@ -131,7 +133,7 @@ Deno.test("跨语言契约 - ALLOW_COMMANDS 环境变量为整体替换(REPLACE)
   expect(fallbackJson.allowed).toEqual(sorted([...DEFAULT_ALLOW_COMMANDS]));
 });
 
-/** 解析 Go 的 `var nonPathOptionValues = map[string]map[string]struct{}{...}`。 */
+/** Parse Go's `var nonPathOptionValues = map[string]map[string]struct{}{...}`. */
 function extractGoNonPathTable(src: string): Record<string, string[]> {
   const decl = /var\s+nonPathOptionValues\s*=\s*map\[string\]map\[string\]struct\{\}\{([\s\S]*?)\n\}/.exec(
     src,
@@ -139,9 +141,9 @@ function extractGoNonPathTable(src: string): Record<string, string[]> {
   if (!decl) {
     throw new Error("在 Go 源码中找不到 nonPathOptionValues(格式变动需同步本解析器)");
   }
-  // 断言之一：gofmt 后每个命令占一行（一行一个顶层键）。
-  // 一行里的字符串字面量依次是「命令, 选项...」，内层 `{}` 不含字面量，
-  // 所以按行取字面量即可，不必真的解析嵌套 map。
+  // gofmt puts each command on one line (one top-level key per line). The
+  // literals in a line are "command, option..."; the inner `{}` has no literals,
+  // so taking literals per line suffices without parsing the nested map.
   const out: Record<string, string[]> = {};
   for (const line of decl[1].split("\n")) {
     if (!/^\t"/.test(line)) continue;
@@ -161,7 +163,7 @@ Deno.test("跨语言契约 - 选项取值豁免表 Go 与 policy.ts 一致", asy
   expect(tsTable).toEqual(goTable);
 });
 
-/** 解析 Go 的 `var DeniedArgs = map[string][]string{...}`（一行一个命令）。 */
+/** Parse Go's `var DeniedArgs = map[string][]string{...}` (one command per line). */
 function extractGoDeniedArgs(src: string): Record<string, string[]> {
   const decl = /var\s+DeniedArgs\s*=\s*map\[string\]\[\]string\{([\s\S]*?)\n\}/.exec(
     src,

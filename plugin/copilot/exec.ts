@@ -1,6 +1,8 @@
 /**
- * Daedalus OS Copilot 命令执行桥接器：启动沙箱化 daedalus-shell Go MCP 服务器（stdio JSON-RPC），
- * 按行分隔 JSON-RPC 2.0 握手调用 `shell_exec`；强制 40s 看门狗、stderr/stdout 分离、SIGINT 清理、结果二次解析。
+ * Daedalus OS Copilot command execution bridge: spawns the sandboxed
+ * daedalus-shell Go MCP server (stdio JSON-RPC) and calls `shell_exec` over
+ * newline-delimited JSON-RPC 2.0; enforces a 40s watchdog, separates stderr/
+ * stdout, cleans up on SIGINT, and parses the inner result.
  */
 
 export interface ExecResult {
@@ -8,12 +10,13 @@ export interface ExecResult {
   stderr: string;
   returncode: number;
   error?: string | null;
-  // 结局词表(ok/ran_and_failed/denied/timeout),由 daedalus-shell 产出:
-  // ran_and_failed 表示命令跑完但退出码非零,error 为 null,调用方看 returncode。
+  // Outcome vocabulary (ok/ran_and_failed/denied/timeout) produced by
+  // daedalus-shell: ran_and_failed means the command ran with a non-zero exit,
+  // error is null, and callers inspect returncode.
   outcome?: string;
 }
 
-// 跟踪活动子进程以便在信号终止时进行安全清理
+// Track active child processes for safe cleanup on signal termination
 const activeProcesses = new Set<{ kill(signo?: string): void }>();
 
 let signalHandlerRegistered = false;
@@ -29,7 +32,7 @@ function ensureSignalHandlerRegistered(): void {
       try {
         proc.kill("SIGKILL");
       } catch {
-        // 子进程可能已经退出(kill 失败即目标已死,忽略是安全的)。
+        // The child may already have exited (kill failure means it is dead; ignoring is safe).
       }
     }
     activeProcesses.clear();
@@ -45,7 +48,7 @@ function ensureSignalHandlerRegistered(): void {
     try {
       (globalThis as any).Deno.addSignalListener("SIGINT", handleSigint);
     } catch {
-      // 若 Deno 环境不支持信号监听器则回退
+      // Fall back if the Deno environment lacks signal listeners
       if (typeof process?.on === "function") {
         process.on("SIGINT", handleSigint);
       }
@@ -64,18 +67,20 @@ function pathExists(target: string): boolean {
   }
 }
 
-// 看门狗缺省 40s;env 覆写的合法值域 clamp 到 [1000, 300000]。
+// Watchdog default 40s; valid env override range is clamped to [1000, 300000].
 const DEFAULT_WATCHDOG_TIMEOUT_MS = 40000;
 
 /**
- * 读取看门狗超时毫秒数：DAEDALUS_WATCHDOG_TIMEOUT_MS 环境变量覆写 → 缺省 40000。
- * execAllowlisted（MCP 桥）与 tx CLI 调用层（execTx*）共用同一旋钮，
- * 保证两条执行通道的超时语义逐字节一致（rc 124 / SIGKILL / 同款提示文案）。
+ * Read the watchdog timeout in ms: DAEDALUS_WATCHDOG_TIMEOUT_MS env override ->
+ * default 40000. execAllowlisted (MCP bridge) and the tx CLI layer (execTx*)
+ * share this knob so both execution channels have byte-identical timeout
+ * semantics (rc 124 / SIGKILL / same message copy).
  *
- * 值域处理与 llm.ts parseTimeoutMs 同一模式:未设/非十进制整数/非正一律回退缺省,
- * 合法值 clamp 到 [1000, 300000]。防的是 `setTimeout(NaN|0)` 立即触发——
- * 那会让每条正常命令被误判超时、返回假的 rc 124,比无看门狗更危险;
- * 超大值则让看门狗形同虚设(进程可永久挂起)。
+ * Range handling matches llm.ts parseTimeoutMs: unset/non-decimal-integer/
+ * non-positive falls back to default; valid values clamp to [1000, 300000].
+ * This prevents `setTimeout(NaN|0)` from firing immediately -- which would mark
+ * every normal command as timed out with a false rc 124, worse than no watchdog;
+ * huge values would make the watchdog useless (a process could hang forever).
  */
 export function resolveWatchdogTimeoutMs(): number {
   const raw = typeof (globalThis as any).Deno?.env?.get === "function"
@@ -84,9 +89,10 @@ export function resolveWatchdogTimeoutMs(): number {
   if (raw === undefined || raw === "") {
     return DEFAULT_WATCHDOG_TIMEOUT_MS;
   }
-  // 严格十进制整数形状门。parseInt 会静默前缀解析:"1e5" → 1、"30s" → 30,
-  // 操作员写下的覆写值被读成另一回事(且撞上 clamp 下限,看门狗秒级触发),
-  // 形状不符就明确回退缺省,绝不猜意图。
+  // Strict decimal-integer shape gate. parseInt silently parses prefixes:
+  // "1e5" -> 1 and "30s" -> 30, reading an operator override as something else
+  // (and hitting the clamp lower bound, firing the watchdog in seconds); on a
+  // shape mismatch fall back to default explicitly, never guess intent.
   if (!/^\d+$/.test(raw)) {
     return DEFAULT_WATCHDOG_TIMEOUT_MS;
   }
@@ -98,16 +104,20 @@ export function resolveWatchdogTimeoutMs(): number {
 }
 
 /**
- * 解析 Go 版 daedalus-shell MCP 服务器（stdio JSON-RPC）二进制路径。
- * 顺序：① DAEDALUS_SHELL_BIN 环境变量覆写（仓外路径与 demo 布局位唯一通道，
- * `just dev-copilot` 的 scripts/copilot-prep.sh 即注入）→ ② 生产默认
- * /usr/local/bin/daedalus-shell（镜像出厂位；优先级恒在一切开发态候选之前
- * —— 生产解析顺序字节冻结的守护轨，勿动）→ ③ 开发态回退 = 仓内安装态
- * files/system/usr/local/bin/daedalus-shell（`just plugin-pack` 落位）。
- * demo 前缀重写通道不在本文件落码：宿主侧 cmd/daedalus-host/paths_demo.go
- * 构造 entrypoint 时重写镜像路径，其运行链路最终由 ① 承接。
- * 宿主构造 argv 铁律：候选只许落在本仓内，且绝不向上回溯父目录；
- * 全部探测失败回退生产路径（让用户看到友好错误）。
+ * Resolve the Go daedalus-shell MCP server (stdio JSON-RPC) binary path.
+ * Order: (1) DAEDALUS_SHELL_BIN env override (the only channel for out-of-repo
+ * paths and demo layout locations; scripts/copilot-prep.sh injects it for
+ * `just dev-copilot`) -> (2) production default /usr/local/bin/daedalus-shell
+ * (image shipping path; always takes precedence over all dev candidates --
+ * the production resolution order is a byte-frozen guardrail, do not touch) ->
+ * (3) dev fallback = in-repo install state
+ * files/system/usr/local/bin/daedalus-shell (materialized by `just plugin-pack`).
+ * Demo prefix rewriting does not live here: host-side
+ * cmd/daedalus-host/paths_demo.go rewrites image paths while constructing the
+ * entrypoint, and its runtime chain ends up in (1).
+ * Host argv rule: candidates must stay inside this repo and never climb parent
+ * directories; when every probe fails, fall back to the production path (so the
+ * user sees a friendly error).
  */
 function resolveShellBinary(): string {
   const envPath =
@@ -123,7 +133,7 @@ function resolveShellBinary(): string {
     return productionPath;
   }
 
-  // ④ 仓内安装态候选（与 tests/deno/exec.test.ts 枚举 1:1 对齐；铁律不探仓外）
+  // In-repo install-state candidates (1:1 with tests/deno/exec.test.ts enumeration; never probe outside the repo)
   const devCandidates = [
     "files/system/usr/local/bin/daedalus-shell",
     "daedalus-core/files/system/usr/local/bin/daedalus-shell",
@@ -138,11 +148,13 @@ function resolveShellBinary(): string {
 }
 
 /**
- * 解析 Go 版 daedalus-tx 事务原语 CLI（纯命令行, 非 MCP 服务器）二进制路径。
- * 与 resolveShellBinary 逐项镜像：DAEDALUS_TX_BIN 覆写 → 生产默认
- * /usr/local/bin/daedalus-tx → 仓内构建产物（含向上回溯 10 层父目录）；
- * 全部失败回退生产路径。manifest `--allow-run` 已放行该二进制；dev 态走
- * 覆写 + 回溯是约定合规开发流（v1: daedalus-tx 是调用用户自己的进程）。
+ * Resolve the Go daedalus-tx transaction primitive CLI (plain CLI, not an MCP
+ * server) binary path. Mirrors resolveShellBinary item by item:
+ * DAEDALUS_TX_BIN override -> production default /usr/local/bin/daedalus-tx ->
+ * in-repo build artifacts (including climbing up to 10 parent directories);
+ * on total failure fall back to the production path. The manifest
+ * `--allow-run` permits this binary; override + walk-up in dev is the agreed
+ * compliant dev flow (v1: daedalus-tx is the calling user's own process).
  */
 function resolveTxBinary(): string {
   const envPath = typeof (globalThis as any).Deno?.env?.get === "function"
@@ -167,7 +179,7 @@ function resolveTxBinary(): string {
     }
   }
 
-  // 向上回溯最多 10 层父目录查找仓库内构建产物
+  // Climb up to 10 parent directories looking for an in-repo build artifact
   let cwd = (globalThis as any).Deno.cwd();
   for (let i = 0; i < 10; i++) {
     const tryPath = `${cwd}/daedalus-core/bin/daedalus-tx`;
@@ -194,8 +206,9 @@ export async function execAllowlisted(
     throw new Error("Deno.Command is not available in the current runtime environment");
   }
 
-  // Go 二进制为自包含静态可执行文件，stdio MCP 协议握手保持不变；
-  // 运行时权限沙箱由 systemd 单元（DynamicUser/ProtectSystem/Landlock/seccomp）承担。
+  // The Go binary is a self-contained static executable; the stdio MCP
+  // handshake is unchanged. Runtime permission sandboxing is carried by the
+  // systemd unit (DynamicUser/ProtectSystem/Landlock/seccomp).
   const childCmd = new CommandConstructor(shellBinary, {
     args: [],
     stdin: "piped",
@@ -242,14 +255,14 @@ export async function execAllowlisted(
         }
       }
     } catch {
-      // 忽略 stderr 流传输错误
+      // Ignore stderr stream transfer errors
     }
   })();
 
   let timeoutId: any;
   let isTimedOut = false;
 
-  // 看门狗超时与 tx 调用层共用同一解析
+  // Watchdog timeout shares the same resolution as the tx call layer
   const timeoutMs = resolveWatchdogTimeoutMs();
 
   const watchdogPromise = new Promise<ExecResult>((resolve) => {
@@ -258,7 +271,7 @@ export async function execAllowlisted(
       try {
         childProcess.kill("SIGKILL");
       } catch {
-        // 如果已经终止则忽略
+        // Ignore if already terminated
       }
       resolve({
         stdout: "",
@@ -434,12 +447,12 @@ export async function execAllowlisted(
         error: msg,
       };
     } finally {
-      // 若未被看门狗终止，则清理子进程
+      // Clean up the child process unless it was terminated by the watchdog
       if (!isTimedOut) {
         try {
           childProcess.kill("SIGTERM");
         } catch {
-          // 子进程可能已经终止
+          // The child process may already be terminated
         }
       }
     }
@@ -458,21 +471,23 @@ export async function execAllowlisted(
 }
 
 // ===========================================================================
-// daedalus-tx 事务原语调用层。
+// daedalus-tx transaction primitive call layer.
 //
-// ★ 与 execAllowlisted 的本质区别: daedalus-tx 是**用户态一次性 CLI**,
-// 不是 stdio MCP 服务器 —— 每次调用 spawn argv、读 stdout **恰一份**机器可读
-// JSON 文档, 错误也走 {"error":...} + 非零退出码
-// (1 运行期 / 2 用法)。本层直接 JSON.parse CLI stdout, **不经 MCP 的
-// result.content[].text 二次包裹** —— 没有 MCP-wire 那层双反斜杠转义
-// (\"ActiveState\" 形态), 单层文档转义一次解析即得终值。
-// ★ 失败永不 throw: 非零退出 / stdout 不可解析 / spawn 失败 / 看门狗超时,
-// 一律归一化为结构化 TxFailure(kind 判别), 由调用方(main.ts)渲染。
-// ★ 看门狗与 shell 通道完全同源: resolveWatchdogTimeoutMs + SIGKILL +
-// rc 124 + "copilot exec timeout" 文案 + activeProcesses 清理链。
+// Key difference from execAllowlisted: daedalus-tx is a user-space one-shot CLI,
+// not a stdio MCP server -- each call spawns argv and reads exactly one
+// machine-readable JSON document from stdout; errors also use {"error":...} +
+// non-zero exit (1 runtime / 2 usage). This layer directly JSON.parses CLI
+// stdout without the MCP result.content[].text double-wrapping -- no MCP-wire
+// double-backslash escaping (\"ActiveState\" shape), just one layer of document
+// escaping parsed once to get final values.
+// Failures never throw: non-zero exit / unparseable stdout / spawn failure /
+// watchdog timeout all normalize to a structured TxFailure (discriminated by
+// kind) rendered by the caller (main.ts).
+// The watchdog is fully shared with the shell channel: resolveWatchdogTimeoutMs
+// + SIGKILL + rc 124 + "copilot exec timeout" copy + activeProcesses cleanup.
 // ===========================================================================
 
-/** 事务生命周期状态(与 internal/tx Status 线协议 token 逐字节一致)。 */
+/** Transaction lifecycle status (byte-identical to internal/tx Status wire tokens). */
 export type TxStatus =
   | "proposed"
   | "applying"
@@ -480,7 +495,7 @@ export type TxStatus =
   | "rolled_back"
   | "failed";
 
-/** 步骤执行规范化结果 —— JSON 键是 internal/tx/tx.go OpResult 线上契约。 */
+/** Normalized step execution result -- JSON keys are the internal/tx/tx.go OpResult wire contract. */
 export interface TxOpResult {
   returncode: number;
   stdout?: string;
@@ -488,7 +503,7 @@ export interface TxOpResult {
   error?: string;
 }
 
-/** 事务步骤 —— 线上键保持 snake_case(args/before_state/after_state/op_result), 不重映射。 */
+/** Transaction step -- wire keys stay snake_case (args/before_state/after_state/op_result), not remapped. */
 export interface TxStep {
   index: number;
   adapter: string;
@@ -498,7 +513,7 @@ export interface TxStep {
   op_result: TxOpResult;
 }
 
-/** 事务日志全文 —— internal/tx.Transaction 的序列化形态(Go 侧五键)。 */
+/** Full transaction journal -- serialized form of internal/tx.Transaction (five keys on the Go side). */
 export interface TxJournal {
   id: string;
   created_at: string;
@@ -507,7 +522,7 @@ export interface TxJournal {
   rollback_plan: { steps?: TxStep[] };
 }
 
-/** 结构化失败判别: 未找到 / 用法(exit 2) / 运行期(exit 1) / 看门狗 / spawn 失败 / 解析失败。 */
+/** Structured failure discriminator: not found / usage (exit 2) / runtime (exit 1) / watchdog / spawn failure / parse failure. */
 export type TxErrorKind =
   | "tx_not_found"
   | "tx_usage_error"
@@ -516,7 +531,7 @@ export type TxErrorKind =
   | "tx_spawn_error"
   | "tx_parse_error";
 
-/** execTx* 的统一失败形态(永不 throw 的唯一出口)。 */
+/** Unified failure shape for execTx* (the only exit; never throws). */
 export interface TxFailure {
   ok: false;
   kind: TxErrorKind;
@@ -525,7 +540,7 @@ export interface TxFailure {
   stderr: string;
 }
 
-/** propose 成功: 日志全文 + 新末步的 Before/AfterState 便捷视图。 */
+/** propose success: full journal + convenience Before/AfterState views of the newly appended last step. */
 export interface TxProposeSuccess {
   ok: true;
   journal: TxJournal;
@@ -534,7 +549,7 @@ export interface TxProposeSuccess {
   afterState: unknown;
 }
 
-/** preview 的单个 diff 条目: 一步的 计划前 → 计划后 视图。 */
+/** Single preview diff entry: before -> after view of one step. */
 export interface TxPreviewDiffEntry {
   index: number;
   adapter: string;
@@ -543,14 +558,14 @@ export interface TxPreviewDiffEntry {
   afterState: unknown;
 }
 
-/** preview 成功: 日志全文 + 渲染用的步骤 diff 视图(status 子命令的 typed 形态)。 */
+/** preview success: full journal + step diff view for rendering (typed form of the status subcommand). */
 export interface TxPreviewSuccess {
   ok: true;
   journal: TxJournal;
   diff: TxPreviewDiffEntry[];
 }
 
-/** apply 成功: 日志全文 + 每步 op_result 集合(线上契约的 OpResult set)。 */
+/** apply success: full journal + per-step op_result set (OpResult set of the wire contract). */
 export interface TxApplySuccess {
   ok: true;
   journal: TxJournal;
@@ -561,7 +576,7 @@ export type TxProposeOutcome = TxProposeSuccess | TxFailure;
 export type TxPreviewOutcome = TxPreviewSuccess | TxFailure;
 export type TxApplyOutcome = TxApplySuccess | TxFailure;
 
-// 状态全集校验表(线协议 fail-closed: 未知 status token 视为解析失败)。
+// Full status validation table (wire-protocol fail-closed: unknown status token is a parse failure).
 const TX_STATUS_SET = new Set<string>([
   "proposed",
   "applying",
@@ -570,11 +585,11 @@ const TX_STATUS_SET = new Set<string>([
   "failed",
 ]);
 
-// "transaction <16hex> not found" 是 cmdApply/cmdStatus 的未找到哨兵
-// (commands.go mustLoad), 归一化为 tx_not_found 供调用方判别。
+// "transaction <16hex> not found" is the not-found sentinel of cmdApply/
+// cmdStatus (commands.go mustLoad), normalized to tx_not_found for callers.
 const TX_NOT_FOUND_RE = /^transaction [a-f0-9]{16} not found$/;
 
-/** runTxCli 的原始结果: 在 ExecResult 形状之外带一个失败通道判别(kind)。 */
+/** Raw runTxCli result: ExecResult shape plus a failure-channel discriminator (kind). */
 interface TxRawRun {
   stdout: string;
   stderr: string;
@@ -584,9 +599,10 @@ interface TxRawRun {
 }
 
 /**
- * 派生一次 resolveTxBinary() 指向的 daedalus-tx(argv 直传, 无 shell 解释),
- * 收集 stdout/stderr 直至进程退出, 全程套用与 execAllowlisted 同源的
- * 看门狗(超时 SIGKILL, rc 124)。本函数不做任何 JSON 解析。
+ * Spawn the daedalus-tx resolved by resolveTxBinary() (argv passed directly, no
+ * shell interpretation), collect stdout/stderr until exit, and apply the same
+ * watchdog as execAllowlisted throughout (SIGKILL on timeout, rc 124). This
+ * function does no JSON parsing.
  */
 async function runTxCli(argv: string[]): Promise<TxRawRun> {
   ensureSignalHandlerRegistered();
@@ -600,7 +616,7 @@ async function runTxCli(argv: string[]): Promise<TxRawRun> {
     );
   }
 
-  // daedalus-tx 是一次性 CLI: stdin 无需管道, stdout/stderr 收集到完成。
+  // daedalus-tx is a one-shot CLI: no stdin pipe needed; stdout/stderr collected until exit.
   let childProcess: any;
   try {
     childProcess = new CommandConstructor(txBinary, {
@@ -634,7 +650,7 @@ async function runTxCli(argv: string[]): Promise<TxRawRun> {
           try {
             childProcess.kill("SIGKILL");
           } catch {
-            // 如果已经终止则忽略
+            // Ignore if already terminated
           }
           resolve({ timedOut: true });
         }, timeoutMs);
@@ -656,7 +672,7 @@ async function runTxCli(argv: string[]): Promise<TxRawRun> {
     return {
       stdout: decoder.decode(out.stdout ?? new Uint8Array()),
       stderr: decoder.decode(out.stderr ?? new Uint8Array()),
-      // 信号终止等异常退出时 code 为 null: 保守归一为非零(1), 绝不虚报成功。
+      // Abnormal exits such as signal termination report code as null: conservatively normalize to non-zero (1), never report success falsely.
       returncode: typeof out.code === "number" ? out.code : 1,
       kind: "",
       error: null,
@@ -666,17 +682,18 @@ async function runTxCli(argv: string[]): Promise<TxRawRun> {
       clearTimeout(timeoutId);
     }
     activeProcesses.delete(childProcess);
-    // 看门狗命中后进程已被 SIGKILL, output() 随 stdio 关闭而兑现;
-    // 这里等待回收, 确保不留悬空的子进程/异步 op(Deno 测试资源卫生)。
+    // After a watchdog hit the process is SIGKILLed and output() settles when
+    // stdio closes; await reaping here so no dangling child process or async op
+    // remains (Deno test resource hygiene).
     try {
       await outputPromise;
     } catch {
-      // 回收失败无需上报: 结果已定
+      // Reaping failure need not be reported: the result is already decided
     }
   }
 }
 
-/** 从 stdout 提取契约约定的唯一 JSON 文档(单行紧凑 + 换行)。 */
+/** Extract the single contract-mandated JSON document from stdout (compact single line + newline). */
 function parseTxStdout(
   stdout: string,
 ): { doc: unknown } | { parseError: string } {
@@ -710,10 +727,10 @@ function makeTxFailure(
 }
 
 /**
- * 把一次原始 CLI 运行归一化为 成功文档 或 结构化失败:
- * timeout/spawn_error 直通; 非零退出优先取文档 {"error":...} 文本并按
- * 哨兵正则/退出码分派 kind(未找到/用法/运行期); 零退出但 stdout 不是
- * JSON 文档 → tx_parse_error。
+ * Normalize one raw CLI run into a success document or structured failure:
+ * timeout/spawn_error pass straight through; on non-zero exit, prefer the
+ * document's {"error":...} text and assign kind by sentinel regex / exit code
+ * (not found / usage / runtime); zero exit with non-JSON stdout -> tx_parse_error.
  */
 function interpretTxRun(
   raw: TxRawRun,
@@ -739,8 +756,9 @@ function interpretTxRun(
     : (parsed.doc as Record<string, unknown> | null);
 
   if (raw.returncode !== 0) {
-    // 非零退出优先按退出码分类(CLI 失败契约: 出错也吐 {"error":...});
-    // stdout 无 error 文档时退而取 stderr 文本 —— 进程失败是事实, 解析失败只是症状。
+    // On non-zero exit classify by exit code first (CLI failure contract: errors
+    // also emit {"error":...}); fall back to stderr text when stdout has no error
+    // document -- process failure is the fact, parse failure is only a symptom.
     const errText = typeof doc?.error === "string" && doc.error.length > 0
       ? doc.error
       : ("parseError" in parsed
@@ -760,15 +778,16 @@ function interpretTxRun(
     return { failure: makeTxFailure("tx_parse_error", raw, parsed.parseError) };
   }
 
-  // 契约: error 文档必伴随非零退出。零退出却带 error 键属异常形态,
-  // 保守归为运行期错误, 绝不让调用方误当成功。
+  // Contract: an error document always accompanies a non-zero exit. Zero exit
+  // with an error key is an anomalous shape; conservatively classify it as a
+  // runtime error so callers never mistake it for success.
   if (typeof doc?.error === "string" && doc.error.length > 0) {
     return { failure: makeTxFailure("tx_runtime_error", raw, doc.error) };
   }
   return { doc: parsed.doc };
 }
 
-/** 结构校验(fail-closed): 只认 internal/tx.Transaction 的五键形态。 */
+/** Structural validation (fail-closed): accepts only the five-key internal/tx.Transaction shape. */
 function asJournal(doc: unknown): TxJournal | null {
   if (typeof doc !== "object" || doc === null) {
     return null;
@@ -784,9 +803,9 @@ function asJournal(doc: unknown): TxJournal | null {
 }
 
 /**
- * `daedalus-tx propose <tx-id> <adapter> <args-json>` —— 追加一个适配器步骤
- * (仅快照, 无副作用)。返回新末步(step)与其 BeforeState/AfterState 视图;
- * 失败返回结构化 TxFailure(不 throw)。
+ * `daedalus-tx propose <tx-id> <adapter> <args-json>` -- append one adapter
+ * step (snapshot only, no side effects). Returns the new last step and its
+ * BeforeState/AfterState views; failures return a structured TxFailure (no throw).
  */
 export async function execTxPropose(
   txId: string,
@@ -829,8 +848,9 @@ export async function execTxPropose(
 }
 
 /**
- * `daedalus-tx status <tx-id>` —— 读取日志全文, 渲染为「计划前 → 计划后」的
- * 步骤 diff 视图(展示用, 无任何副作用); 失败返回结构化 TxFailure(不 throw)。
+ * `daedalus-tx status <tx-id>` -- read the full journal and render a before ->
+ * after step diff view (display only, no side effects); failures return a
+ * structured TxFailure (no throw).
  */
 export async function execTxPreview(txId: string): Promise<TxPreviewOutcome> {
   const raw = await runTxCli(["status", txId]);
@@ -856,9 +876,10 @@ export async function execTxPreview(txId: string): Promise<TxPreviewOutcome> {
 }
 
 /**
- * `daedalus-tx apply <tx-id>` —— 依序执行全部步骤(真实副作用), 返回每步
- * op_result 集合; 任一步失败时 CLI 以 {"error":...} + exit 1 结束, 本层
- * 归一化为结构化 TxFailure(tx_runtime_error 等), 绝不 throw。
+ * `daedalus-tx apply <tx-id>` -- execute all steps in order (real side effects)
+ * and return the per-step op_result set; if any step fails the CLI exits with
+ * {"error":...} + exit 1, normalized here to a structured TxFailure
+ * (tx_runtime_error etc.), never throwing.
  */
 export async function execTxApply(txId: string): Promise<TxApplyOutcome> {
   const raw = await runTxCli(["apply", txId]);

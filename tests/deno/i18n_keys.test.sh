@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# i18n 键集交叉校验:
-#   (i)  en_US 与 zh_CN 键集必须完全一致(jq keys 排序 diff 为空);
-#   (ii) main.ts / policy.ts 里每一个 t("<key>") 字面量,双 locale 文件都必须存在该键。
-# 说明:just i18n-sync 只校验 manifest 声明 ↔ locale 实物与 Go 侧 t() 键,
-#       不覆盖 TS 侧 t() 字面量与 en↔zh 键集对称——本脚本补上这道 CI 门禁。
-# 正则纪律:lookbehind 排除 get(/split( 等尾缀 t 误报(T29 实测 3 类假阳性),
-#       与 tests/deno/tx_aggregate.test.ts 的 TS 版正则保持同源。
+# i18n key-set cross-check:
+#   (i)  en_US and zh_CN key sets must be identical (sorted jq keys diff is empty);
+#   (ii) every t("<key>") literal in main.ts / policy.ts must exist in both locales.
+# Why: just i18n-sync only checks manifest declarations against locale files and
+#       Go-side t() keys; it does not cover TS-side t() literals or en<->zh key
+#       symmetry, which this CI gate adds.
+# Regex rule: lookbehind excludes suffix t false positives such as get( / split(
+#       (measured: 3 false-positive shapes); keeps the regex identical to the TS
+#       version in tests/deno/tx_aggregate.test.ts.
 set -euo pipefail
 
-# 以脚本自身位置解析仓库根,任意 cwd 可运行
+# Resolve repo root from the script's own location so any cwd works
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 EN="$ROOT/plugin/copilot/i18n/en_US.json"
 ZH="$ROOT/plugin/copilot/i18n/zh_CN.json"
@@ -17,19 +19,19 @@ SRC_POLICY="$ROOT/plugin/copilot/policy.ts"
 
 rc=0
 
-# ---- (i) en ↔ zh 键集对称 ----------------------------------------------------
+# ---- (i) en <-> zh key-set symmetry -------------------------------------------
 if ! diff <(jq -r 'keys[]' "$EN" | sort) <(jq -r 'keys[]' "$ZH" | sort); then
   echo "FAIL: en_US.json 与 zh_CN.json 键集不一致(上方 diff)" >&2
   rc=1
 fi
 
-# ---- (ii) t() 字面量双 locale 存在性 -----------------------------------------
-# 提取全部 t("key") 字面量键(grep -P 支持 \K 与 lookbehind)
+# ---- (ii) t() literals exist in both locales ----------------------------------
+# Extract all t("key") literal keys (grep -P supports \K and lookbehind)
 keys=$(grep -hoPr '(?<![\w$])t\(\s*"\K[^"]+' "$SRC_MAIN" "$SRC_POLICY" | sort -u)
 
 while IFS= read -r key; do
   [ -n "$key" ] || continue
-  # jq 精确取键;// empty 使缺键时输出为空而非 null
+  # Exact jq key lookup; // empty yields empty output rather than null for a missing key
   if [ -z "$(jq -r --arg k "$key" '.[$k] // empty' "$EN")" ]; then
     echo "missing key: $key in en_US.json" >&2
     rc=1
@@ -40,7 +42,7 @@ while IFS= read -r key; do
   fi
 done <<< "$keys"
 
-# ---- 汇总 ---------------------------------------------------------------------
+# ---- Summary ------------------------------------------------------------------
 n=$(echo "$keys" | grep -c . || true)
 if [ "$rc" -eq 0 ]; then
   echo "OK: $(jq -r 'keys | length' "$EN") 键 en↔zh 对称;$n 个 t() 字面量双 locale 全存在"

@@ -1,6 +1,8 @@
 /**
- * Daedalus OS Copilot LLM 适配器（OpenAI/Anthropic 非流式转换与多轮修订）；失败分类
- * timeout/http/network/config（Error+kind/fields），瞬态错在 callProvider 重试 1 次（2s 退避），4xx/config 直接抛。
+ * Daedalus OS Copilot LLM adapter (non-streaming translation and multi-turn
+ * revision for OpenAI/Anthropic). Failures classify as timeout/http/network/
+ * config (Error + kind/fields); callProvider retries transient errors once
+ * (2s backoff) and throws 4xx/config immediately.
  */
 
 import { buildSystemPrompt } from "./policy.ts";
@@ -45,7 +47,7 @@ function tryReadConfigFile(configPath: string): Record<string, unknown> | null {
           content = fs.readFileSync(configPath, "utf-8");
         }
       } catch {
-        // 忽略回退读取失败
+        // Ignore fallback read failures
       }
     }
 
@@ -56,17 +58,17 @@ function tryReadConfigFile(configPath: string): Record<string, unknown> | null {
       }
     }
   } catch {
-    // 静默忽略缺失或无法读取的配置文件
+    // Silently ignore a missing or unreadable config file
   }
   return null;
 }
 
 /**
- * 优先级（高 → 低）：1. 显式覆盖对象 overrides；2. 环境变量
- * （DAEDALUS_LLM_API_KEY / PROVIDER / MODEL / BASE_URL）；3. 配置文件
- * （~/.config/daedalus/copilot.json 或 DAEDALUS_CONFIG_PATH）。
- * 缺省：provider "openai"；OpenAI gpt-4o-mini / api.openai.com/v1；
- * Anthropic claude-3-5-haiku-latest / api.anthropic.com。apiKey 为空即抛异常。
+ * Precedence (high -> low): 1. explicit overrides object; 2. env vars
+ * (DAEDALUS_LLM_API_KEY / PROVIDER / MODEL / BASE_URL); 3. config file
+ * (~/.config/daedalus/copilot.json or DAEDALUS_CONFIG_PATH).
+ * Defaults: provider "openai"; OpenAI gpt-4o-mini / api.openai.com/v1;
+ * Anthropic claude-3-5-haiku-latest / api.anthropic.com. Empty apiKey throws.
  */
 export function readConfig(overrides?: {
   provider?: string;
@@ -153,41 +155,44 @@ export function readConfig(overrides?: {
   };
 }
 
-/** 错误分类:4 种覆盖所有失败模式 */
+/** Error classes: 4 kinds covering every failure mode. */
 export type ErrorKind = "timeout" | "http" | "network" | "config";
 
-/** 规范化错误形状;throw 时以普通属性附加到 Error 上(不引入子类) */
+/** Normalized error shape; attached as plain properties on Error when thrown (no subclass). */
 export interface NormalizedLLMError {
   kind: ErrorKind;
   fields: {
-    /** 总是提供:实际请求的端点 URL */
+    /** Always present: actual request endpoint URL */
     endpoint: string;
-    /** timeout 时:本次生效的超时毫秒数 */
+    /** On timeout: effective timeout in ms for this request */
     timeoutMs?: number;
-    /** http 时:HTTP 响应状态码 */
+    /** On http: HTTP response status code */
     status?: number;
-    /** http 时:响应体(截断 200 字符) */
+    /** On http: response body (truncated to 200 chars) */
     body?: string;
-    /** network/config 时:原始错误信息 */
+    /** On network/config: raw error message */
     err?: string;
   };
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
-/** 唯一一次重试的固定退避毫秒数(1 次重试 + 2s,无指数退避) */
+/** Fixed backoff in ms for the single retry (1 retry + 2s, no exponential backoff) */
 const RETRY_DELAY_MS = 2_000;
 
 /**
- * 重试退避的测试注入口:内部重试读 `.ms` 作为真实等待时长,测试置 0 免等真 2s。
- * 必须是可变对象属性——ESM 导入绑定不允许 importer 重新赋值。
+ * Test hook for retry backoff: internal retry reads `.ms` as the actual wait;
+ * tests set 0 to avoid a real 2s sleep. Must be a mutable object property --
+ * ESM import bindings cannot be reassigned by importers.
  */
 export const _retryDelayMsForTest: { ms: number } = { ms: RETRY_DELAY_MS };
 
 /**
- * 解析 LLM 请求超时(毫秒):env DAEDALUS_LLM_TIMEOUT_MS 未设/非十进制整数/非正回退
- * 默认 30000,合法值 clamp 到 [1000, 300000](防 0 立即 abort、防超大值永久挂起)。
- * 形状门与 exec.ts resolveWatchdogTimeoutMs 同源:parseInt 的静默前缀解析
- * ("1e5" → 1、"30s" → 30)会把操作员写的覆写值读成另一回事,宁可回退默认。
+ * Parse the LLM request timeout in ms: env DAEDALUS_LLM_TIMEOUT_MS unset,
+ * non-decimal-integer, or non-positive falls back to default 30000; valid
+ * values clamp to [1000, 300000] (0 would abort immediately, huge values would
+ * hang forever). The shape gate matches exec.ts resolveWatchdogTimeoutMs:
+ * parseInt's silent prefix parsing ("1e5" -> 1, "30s" -> 30) would read an
+ * operator override as something else, so reject it back to the default.
  */
 export function parseTimeoutMs(): number {
   const raw = getEnv("DAEDALUS_LLM_TIMEOUT_MS");
@@ -199,9 +204,10 @@ export function parseTimeoutMs(): number {
 }
 
 /**
- * 把任意 fetch 层错误归一化为 NormalizedLLMError:自带 kind(我们 attempt()
- * 自抛的结构化错误)原样返回;TimeoutError(含 AbortSignal.timeout 的
- * DOMException)→ timeout;TypeError(fetch 网络层)与其余 → network(兜底保守分类)。
+ * Normalize any fetch-layer error to NormalizedLLMError: errors that already
+ * carry kind (structured errors thrown by attempt()) pass through; TimeoutError
+ * (including AbortSignal.timeout's DOMException) -> timeout; TypeError (fetch
+ * network layer) and everything else -> network (conservative fallback).
  */
 export function classifyFetchError(
   err: unknown,
@@ -231,8 +237,9 @@ export function classifyFetchError(
 }
 
 /**
- * 是否值得重试:timeout/network/5xx 是瞬态错,重试大概率成功;
- * 4xx(含 408/429)与 config 是语义错(构造/权限/限流),重试无意义。
+ * Whether a retry is worthwhile: timeout/network/5xx are transient and likely to
+ * succeed on retry; 4xx (including 408/429) and config are semantic errors
+ * (request shape/permissions/rate limit) where retrying is pointless.
  */
 export function isRetryable(n: NormalizedLLMError): boolean {
   if (n.kind === "timeout" || n.kind === "network") return true;
@@ -240,7 +247,7 @@ export function isRetryable(n: NormalizedLLMError): boolean {
   return false;
 }
 
-/** 回落可 throw 的 Error(Error+kind/fields)：自抛结构化 Error(http/config)原样返回，否则保留原 message 再附加。 */
+/** Return a throwable Error (Error + kind/fields): a self-thrown structured Error (http/config) passes through, otherwise keep the original message and attach fields. */
 function toThrowError(err: unknown, norm: NormalizedLLMError): Error {
   if (err instanceof Error && "kind" in err) {
     return err;
@@ -255,10 +262,13 @@ function toThrowError(err: unknown, norm: NormalizedLLMError): Error {
 }
 
 /**
- * 对配置的 LLM 提供商执行补全请求。内部透明重试:attempt() 每次新建
- * AbortSignal(timeout 信号不可复用,复用旧信号会让第二次 fetch 立即 abort);
- * 首次失败 classify 后不可重试即抛结构化错误,可重试则固定退避后第二次
- * attempt,仍失败以第二次的规范化错误抛出(更新更准);成功则正常返回。
+ * Issue a completion request to the configured LLM provider with transparent
+ * internal retry: attempt() creates a fresh AbortSignal each time (timeout
+ * signals are single-use; reusing an old one would abort the second fetch
+ * immediately). Classify the first failure: non-retryable throws the structured
+ * error; retryable waits the fixed backoff and runs a second attempt, throwing
+ * the second (fresher, more accurate) normalized error if it still fails, or
+ * returning normally on success.
  */
 async function callProvider(
   messages: ChatMessage[],
@@ -326,8 +336,9 @@ async function callProvider(
 
     if (!response.ok) {
       const errText = await response.text();
-      // message 保留既有 "XX API error (status): body" 格式(llm.test.ts 特征化钉住),
-      // 结构化信息走 kind/fields 附加属性供 main.ts(Wave 2)做 i18n 与审计
+      // Keep the existing "XX API error (status): body" message format (pinned
+      // by llm.test.ts); structured info rides on kind/fields for main.ts to
+      // drive i18n and auditing.
       throw Object.assign(
         new Error(
           `${config.provider === "openai" ? "OpenAI" : "Anthropic"} API error (${response.status}): ${errText}`,
@@ -344,7 +355,7 @@ async function callProvider(
       );
     }
 
-    // 响应 ok 但 JSON 解析失败 → config(Provider 返回体不是合法 JSON,重试无意义)
+    // Response ok but JSON parse failed -> config (provider body is not valid JSON; retrying is pointless)
     let data: any;
     try {
       data = await response.json();
@@ -360,7 +371,7 @@ async function callProvider(
       ? data?.choices?.[0]?.message?.content
       : data?.content?.[0]?.text;
     if (typeof content !== "string") {
-      // 响应 ok 但 content 提取失败 → config(响应 schema 不符合 Provider 约定)
+      // Response ok but content extraction failed -> config (response schema violates provider contract)
       const reason = config.provider === "openai"
         ? "OpenAI response missing message content"
         : "Anthropic response missing text content";
@@ -389,15 +400,17 @@ async function callProvider(
   try {
     return await attempt();
   } catch (err) {
-    // 最终失败:以第二次的错误为准(更新更准)
+    // Final failure: use the second error (fresher, more accurate)
     throw toThrowError(err, classifyFetchError(err, endpoint, timeoutMs));
   }
 }
 
 /**
- * 将自然语言查询转换为原始 LLM 响应（单轮非流式）。
- * systemContext（state 记忆 KNOWN STATE 块）非空时以空行拼接到基础提示词之后；
- * 空/缺省时提示词逐字节保持不变（向后兼容，既有调用方与测试零回归）。
+ * Translate a natural-language query into the raw LLM response (single-turn,
+ * non-streaming). A non-empty systemContext (state memory KNOWN STATE block) is
+ * appended to the base prompt after a blank line; when empty/absent the prompt
+ * stays byte-for-byte unchanged (backward compatible, zero regression for
+ * existing callers and tests).
  */
 export async function translate(
   query: string,
@@ -416,7 +429,8 @@ export async function translate(
 }
 
 /**
- * 按用户反馈修订提议的命令：保留不变的系统提示词并追加用户反馈。
+ * Revise the proposed command with user feedback: keep the system prompt
+ * unchanged and append the user feedback.
  */
 export async function revise(
   history: Array<{ role: "system" | "user" | "assistant"; content: string }>,

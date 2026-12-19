@@ -1,7 +1,9 @@
 /**
- * 关键不变式：locale 探测 LC_ALL > LANG > en_US；fallback 链 精确 locale →
- * 语言级（zh_CN → zh）→ en_US（en_US.json 必含全部 key）；占位符 {0} {1}
- * 按序号替换、缺参用空串；t() 永不抛异常，未命中 key 返回 key 本身。
+ * Key invariants: locale detection order is LC_ALL > LANG > en_US; fallback
+ * chain is exact locale -> language level (zh_CN -> zh) -> en_US (en_US.json
+ * must contain every key); placeholders {0} {1} are replaced by index,
+ * missing args become an empty string; t() never throws and returns the key
+ * itself when no translation matches.
  */
 
 export function detectLocale(): string {
@@ -14,13 +16,13 @@ export function detectLocale(): string {
       raw = process.env?.LC_ALL ?? process.env?.LANG ?? "";
     }
   } catch {
-    // 环境变量读取失败（如未授权）时走默认 en_US
+    // Fall back to en_US when reading env vars fails (e.g. permission denied)
     return "en_US";
   }
   if (!raw) {
     return "en_US";
   }
-  // zh_CN.UTF-8 / zh_CN@pinyin → zh_CN；zh-CN → zh_CN
+  // zh_CN.UTF-8 / zh_CN@pinyin -> zh_CN; zh-CN -> zh_CN
   const base = raw.split(".")[0].split("@")[0].trim();
   if (!base) {
     return "en_US";
@@ -35,7 +37,7 @@ async function loadLocale(loc: string): Promise<Record<string, string>> {
   if (cached) {
     return cached;
   }
-  // 文件位置策略：相对 import.meta.url 解析，保证 deno 运行时无论 cwd 在哪都能找到。
+  // Resolve relative to import.meta.url so deno finds the files regardless of cwd.
   const url = new URL(`./i18n/${loc}.json`, import.meta.url);
   let dict: Record<string, string> | null = null;
   try {
@@ -45,7 +47,7 @@ async function loadLocale(loc: string): Promise<Record<string, string>> {
       dict = parsed as Record<string, string>;
     }
   } catch {
-    // 文件缺失或 JSON 损坏：按缺文件处理，走 fallback 链
+    // Missing file or corrupt JSON is treated as missing and enters the fallback chain
     dict = null;
   }
   if (dict) {
@@ -65,7 +67,7 @@ async function loadLocale(loc: string): Promise<Record<string, string>> {
 let _dict: Record<string, string> | null = null;
 let _locale = "en_US";
 
-// 当前生效 locale（供 buildSystemPrompt 等按 locale 选文案的调用方读取）。
+// Active locale (read by callers such as buildSystemPrompt that pick copy per locale).
 export function currentLocale(): string {
   return _locale;
 }
