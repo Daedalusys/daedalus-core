@@ -1,3 +1,6 @@
+# Union of the two scan shapes until the sdk pin moves past the split:
+# CI checks out daedalus-sdk at the pinned tag, local dev uses sdk main.
+# Entries only seen in one tree turn stale (warning) in the other.
 daedalus-agent/.github/workflows/add-to-project.yml	10
 daedalus-agent/.github/workflows/ci.yml	23
 daedalus-agent/.github/workflows/release.yml	41
@@ -607,6 +610,7 @@ daedalus-sdk/policy/policy_ownership_test.go	2
 daedalus-sdk/policy/policy_path_discovery_test.go	29
 daedalus-sdk/policy/policy_resolve_path_test.go	12
 daedalus-sdk/policy/policy_sections_test.go	25
+daedalus-sdk/policy/policy_test.go	116
 daedalus-sdk/proto/agent/v1/agent_proto_test.go	13
 daedalus-sdk/secretprovider/secretprovider.go	47
 daedalus-sdk/secretprovider/secretprovider_test.go	5

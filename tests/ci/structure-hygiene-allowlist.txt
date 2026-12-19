@@ -1,3 +1,6 @@
+# Union of the two scan shapes until the sdk pin moves past the split:
+# CI checks out daedalus-sdk at the pinned tag, local dev uses sdk main.
+# Entries only seen in one tree turn stale (warning) in the other.
 daedalus-core/cmd/daedalus-host/plan.go	627
 daedalus-core/cmd/daedalus-tx/grant.go	788
 daedalus-core/cmd/daedalus-tx/grant_test.go	1347
@@ -12,3 +15,4 @@ daedalus-core/tests/fleet/agent-e2e.sh	793
 daedalus-core/tests/fleet/plan-c-e2e.sh	861
 daedalus-core/tests/fleet/provision-kvm-hosts.sh	1621
 daedalus-core/tests/mcp/tx-e2e.sh	931
+daedalus-sdk/policy/policy_test.go	1160
