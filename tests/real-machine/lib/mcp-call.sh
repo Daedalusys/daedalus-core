@@ -1,21 +1,21 @@
 #!/bin/bash
 # =============================================================================
-# mcp-call.sh —— guest 内使用的 MCP stdio 调用助手
+# mcp-call.sh -- MCP stdio call helper used inside the guest
 # =============================================================================
-# 能力服务器是 stdio JSON-RPC(MCP)。本助手把 initialize + initialized 通知 +
-# tools/call 一次性写进服务器 stdin,再取出 id=2 的响应行(唯一判据来源:
-# 服务器原始响应,不是我们的猜测)。
+# Capability servers speak stdio JSON-RPC (MCP). This helper writes initialize + the
+# initialized notification + tools/call into the server stdin in one go, then extracts the
+# response line with id=2 (the only source of truth: the server's raw response, not our guess).
 #
-# 为什么请求写完还要 sleep:sdk 的 stdio transport 在读到 EOF 时会关连接,
-# 若请求瞬间灌完,处理中的 tools/call 可能在写回响应前就被取消(实测输出为空)。
-# 多留 3 秒让服务器把响应写出来,再关 stdin。
+# Why sleep after writing the request: the SDK stdio transport closes the connection on EOF,
+# so a request dumped instantly can cancel the in-flight tools/call before the response is
+# written back (measured: empty output). Leave 3 extra seconds for the server to write the response, then close stdin.
 #
-# 用法: mcp-call.sh <server-binary> <tool-name> <json-args>
-#   例: mcp-call.sh /opt/daedalus/plugins/daedalus.fs/bin/daedalus-fs \
+# Usage: mcp-call.sh <server-binary> <tool-name> <json-args>
+#   Example: mcp-call.sh /opt/daedalus/plugins/daedalus.fs/bin/daedalus-fs \
 #         write_file '{"path":"/etc/shadow","content":"x"}'
 #
-# 退出码:服务器自身的退出码;无 id=2 响应时输出为空(调用方据此判"未响应")。
-# 用 #!/bin/bash(而非 /usr/bin/env bash):调用方可收紧 PATH 来演练降级路径。
+# Exit code: the server's own exit code; with no id=2 response the output is empty (the caller reads that as "no response").
+# Uses #!/bin/bash (not /usr/bin/env bash): the caller can tighten PATH to exercise the degraded path.
 # =============================================================================
 set -uo pipefail
 bin="$1"; tool="$2"; args="$3"

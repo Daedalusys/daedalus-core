@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # =============================================================================
-# probe-plugin-inventory.sh —— A12:镜像内插件 degraded 盘点(真 guest 内)
+# probe-plugin-inventory.sh -- A12: in-image plugin degraded inventory (inside a real guest)
 # =============================================================================
-# 证伪什么
-#   「有 manifest 没二进制」的插件会以 degraded 形态随镜像交付(core#53)。
-#   单测读的是仓内清单文件,盘不到**镜像里装出来的那一份**。
+# What it falsifies
+#   A plugin with "manifest but no binary" ships as degraded in the image (core#53).
+#   Unit tests read in-repo manifest files; they cannot inspect **the copy actually installed in the image**.
 #
-# 期望集合从构建产物派生,不写死名单
-#   期望 = 76-daedalus-plugin-gen.sh 的 CAPS + copilot。注意 core#53 已 CLOSED,
-#   不得再拿「预期 8 个 degraded」当判据;判据是「集合恰为 CAPS + copilot 且无
-#   degraded」。
+# Expected set is derived from the build artifacts, not a hard-coded list
+#   expected = CAPS from 76-daedalus-plugin-gen.sh + copilot. Note core#53 is CLOSED,
+#   do not use "expect 8 degraded" as the criterion again; the criterion is "the set is exactly CAPS + copilot and there are no
+#   degraded plugins".
 #
-# 用法: sudo VERIFY_WORK=/tmp/probe-a12 bash tests/real-machine/probe-plugin-inventory.sh
-#   CAPS 来源: 96 脚本(tests/real-machine/../../files/scripts/76-daedalus-plugin-gen.sh)
-#              或环境变量 DAEDALUS_EXPECTED_CAPS(脚本不在仓内时的显式入口)。
+# Usage: sudo VERIFY_WORK=/tmp/probe-a12 bash tests/real-machine/probe-plugin-inventory.sh
+#   CAPS source: the 76 script (tests/real-machine/../../files/scripts/76-daedalus-plugin-gen.sh)
+#                or env var DAEDALUS_EXPECTED_CAPS (explicit entry when the script is not in the repo).
 # =============================================================================
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,7 +23,7 @@ export DRIVER_LOG="$VERIFY_WORK/probe-plugin-inventory.log"
 source "$HERE/lib/guest-driver.sh"
 DRIVER_QEMU_SNAPSHOT=1
 
-# 非 root 口径发现 degraded 时填入 issue 号。
+# Issue number to fill in when the non-root path discovers degraded plugins.
 A12_ISSUE="${A12_ISSUE:-Daedalusys/daedalus-core#89}"
 
 CAPS_SRC="$HERE/../../files/scripts/76-daedalus-plugin-gen.sh"
@@ -46,7 +46,7 @@ LIST="$(gssh "sudo /usr/local/bin/daedalus-host list 2>&1" 2>&1)"
 say "A12-0 · guest 内 daedalus-host list 原始输出(root 口径:与仓内契约一致)"
 printf '%s\n' "$LIST" | sed 's/^/      /'
 
-# 表格形态:<id> <name> <version> <type> <runtime> <i18n> <status>;status ∈ ok/degraded。
+# Table shape: <id> <name> <version> <type> <runtime> <i18n> <status>; status in ok/degraded.
 ACTUAL="$(printf '%s\n' "$LIST" | awk '/^daedalus\./ {print $1}' | sort | tr '\n' ' ')"
 DEGRADED="$(printf '%s\n' "$LIST" | awk '/^daedalus\./ && $NF=="degraded" {print $1}' | sort | tr '\n' ' ')"
 info "实际插件集合: $ACTUAL"
@@ -64,8 +64,8 @@ else
     driver_verdict FAIL "A12-2 存在 degraded 插件(root 口径): $DEGRADED"
 fi
 
-# 非 root 口径:普通用户跑宿主 CLI 是产品的真实使用姿势(copilot CLI 由用户
-# 发起),故单独记录 —— 不并入上面的判定,但发现异常即记 issue 号码。
+# Non-root path: a normal user running the host CLI is the product's real usage (the copilot CLI is launched
+# by the user), so record it separately -- not merged into the verdict above, but anomalies still record the issue number.
 say "A12-3 · 非 root 口径(普通用户跑宿主 CLI)的可读性"
 MODES="$(gssh "stat -c '%a %n' /opt/daedalus/plugins/*/ 2>&1" 2>&1)"
 printf '%s\n' "$MODES" | sed 's/^/      /' | tee -a "$DRIVER_LOG"

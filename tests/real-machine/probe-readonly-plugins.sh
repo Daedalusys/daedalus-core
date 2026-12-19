@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
 # =============================================================================
-# probe-readonly-plugins.sh —— A7:只读插件真数据源回归(真 guest 内)
+# probe-readonly-plugins.sh -- A7: read-only plugin real-data-source regression (inside a real guest)
 # =============================================================================
-# 证伪什么
-#   单测用 fixture/fake 撑起 service/pkg/sysinfo/proc/trace/dupe,期望值与**真
-#   数据源**的差异从未被观测。本探针在真 guest 里对每个插件跑一次真实调用,
-#   如实记录「真实输出 vs 现有 fixture 期望」的差异结论(退出码 0 = 六条判定
-#   全部为 PASS;A7-6 是硬链接误报的可判定断言,不是「记录一下」)。
+# What it falsifies
+#   Unit tests prop up service/pkg/sysinfo/proc/trace/dupe with fixtures/fakes, so the gap between expected values and the **real
+#   data source** was never observed. This probe runs one real call per plugin in a real guest and
+#   faithfully records the difference between "real output vs current fixture expectation" (exit 0 = all six decisive assertions
+#   PASS; A7-6 is a decidable assertion for the hardlink false report, not just "record it").
 #
-# 六条
-#   1. service.query 对真 timer 的 next_elapse_usec / 对 masked 单元的 load_state;
-#   2. pkg.dnf_query 的 rpm→dnf repoquery 兜底(本地无/repo 有/两边都无);
-#   3. sysinfo.network_status 的 ip -j → ip → /proc/net/dev 三级兜底;
-#   4. proc 对他人进程 fd 的 EACCES 与 unowned_sockets;
-#   5. trace 读真 /var/log/daedalus/audit.jsonl;
-#   6. dupe 对**硬链接**的行为:同一 inode 的多个路径不得被报成重复,
-#      wasted_bytes 只算真实副本(断言随 plugins#76 的修复转 PASS)。
+# Six assertions
+#   1. service.query on a real timer's next_elapse_usec / load_state on a masked unit;
+#   2. pkg.dnf_query's rpm -> dnf repoquery fallback (absent locally / present in repo / neither);
+#   3. sysinfo.network_status's ip -j -> ip -> /proc/net/dev three-level fallback;
+#   4. proc's EACCES on another process's fd and unowned_sockets;
+#   5. trace reads the real /var/log/daedalus/audit.jsonl;
+#   6. dupe behavior on **hardlinks**: multiple paths to one inode must not be reported as duplicates,
+#      wasted_bytes counts only real copies (assertion turns PASS with the plugins#76 fix).
 #
-# 用法: sudo VERIFY_WORK=/tmp/probe-a7 bash tests/real-machine/probe-readonly-plugins.sh
+# Usage: sudo VERIFY_WORK=/tmp/probe-a7 bash tests/real-machine/probe-readonly-plugins.sh
 # =============================================================================
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,7 +27,7 @@ export DRIVER_LOG="$VERIFY_WORK/probe-readonly-plugins.log"
 source "$HERE/lib/guest-driver.sh"
 DRIVER_QEMU_SNAPSHOT=1
 
-# 硬链接误报的跟踪 issue:FAIL 消息里带上,便于证据直连缺陷单。
+# Tracking issue for the hardlink false report: include in FAIL messages so evidence links straight to the defect ticket.
 A7_ISSUE="${A7_ISSUE:-Daedalusys/daedalus-plugins#76}"
 
 P=/opt/daedalus/plugins
@@ -61,8 +61,8 @@ fi
 if printf '%s' "$T2" | grep -q 'masked'; then
     driver_verdict PASS "A7-1b 如实记录:masked 单元的 LoadState 可见"
 else
-    # PROBE_WIP:本探针尚未与插件对 masked 单元的响应形态对齐(它回 error 而非
-    # LoadState=masked),尚不能断言是插件缺陷还是探针的 mask 姿势不对。见 PR 说明。
+    # PROBE_WIP: this probe is not yet aligned with the plugin's response shape for masked units (it returns an error instead of
+    # LoadState=masked), so we cannot tell a plugin defect from a wrong mask approach in the probe. See the PR description.
     driver_verdict PROBE_WIP "A7-1b masked 单元的响应形态未对齐(见上原始输出;探针待校准,非产品结论)"
 fi
 
@@ -113,32 +113,32 @@ else
 fi
 
 say "A7-6 · dupe 对硬链接(同一 inode)的行为"
-# ls -li 的 inode 号是这条断言的事实基础,必须进证据日志(DRIVER_LOG):
-# 只打到 stdout 的话,事后无从核对 a/b 到底是不是同一 inode。
+# The inode numbers from ls -li are the factual basis of this assertion and must go into the evidence log (DRIVER_LOG):
+# printing only to stdout makes it impossible to re-check afterwards whether a/b are really the same inode.
 A7_LS="$(gssh "rm -rf /tmp/a7-dupe; mkdir -p /tmp/a7-dupe; printf 'hardlink-payload-0123456789' > /tmp/a7-dupe/a.txt; ln /tmp/a7-dupe/a.txt /tmp/a7-dupe/b.txt; printf 'hardlink-payload-0123456789' > /tmp/a7-dupe/c.txt; ls -li /tmp/a7-dupe" 2>&1)"
 printf '%s\n' "$A7_LS" | sed 's/^/      /'
 log "      A7-6 夹具 ls -li: $(printf '%s' "$A7_LS" | tr '\n' '|')"
 D1="$(call "/tmp/mcp-call.sh $DUP scan_dupes '{\"dirs\":[\"/tmp/a7-dupe\"],\"algo\":\"sha256\"}'")"
 printf '%s\n' "$D1" | head -c 600 | sed 's/^/      /'
 log "      dupe scan_dupes: $(printf '%s' "$D1" | head -c 600)"
-# 夹具语义:a.txt 与 b.txt 是同一 inode(硬链接,只占一份空间),c.txt 是独立
-# inode 的同内容副本。期望恰好一组、组内恰好两个路径(一硬链接代表 + c.txt),
-# 且该组 wasted_bytes 等于一份真实副本 —— 三者缺一都不能算通过。
+# Fixture semantics: a.txt and b.txt share one inode (hardlink, occupying one copy of the space), c.txt is an independent
+# inode with identical content. Expect exactly one group, exactly two paths in it (one hardlink representative + c.txt),
+# and that group's wasted_bytes equals one real copy -- all three must hold to pass.
 A7_PAYLOAD="hardlink-payload-0123456789"
 A7_PAYLOAD_LEN=${#A7_PAYLOAD}
 A7_DUPE_DIR=/tmp/a7-dupe
 if [ -z "$D1" ]; then
     driver_verdict FAIL "A7-6 scan_dupes 无响应"
 elif ! command -v jq >/dev/null 2>&1; then
-    # 宿主缺 jq 就无法把 JSON-RPC 响应还原成可判定事实,只能如实报无法判定。
+    # Without jq on the host we cannot turn the JSON-RPC response into a decidable fact, so report cannot-decide honestly.
     driver_verdict FAIL "A7-6 无法判定:宿主缺 jq(原始响应见上)"
 else
-    # 响应是 JSON-RPC 信封,分组结果在 result.content[0].text 的字符串里。
+    # The response is a JSON-RPC envelope; grouping results live inside result.content[0].text as a string.
     A7_GROUPS="$(printf '%s' "$D1" | jq -r '.result.content[0].text // empty' 2>/dev/null)"
     A7_GROUPS_JSON="$(printf '%s' "$A7_GROUPS" | jq -c '.' 2>/dev/null)"
-    # 判"分组形状":恰好一组、组内恰好两个路径、含 c.txt 且不含 b.txt。
-    # 不能只看 wasted_bytes 的总和 —— 真副本被拆成多组、每组各自少算时,
-    # 总和可能仍然正确,那种退化会被漏判。
+    # Check "group shape": exactly one group, exactly two paths inside, includes c.txt and excludes b.txt.
+    # Do not look only at the wasted_bytes total -- if real copies are split into several groups each under-counting,
+    # the total may still be right and that degradation would go undetected.
     A7_SHAPE="$(printf '%s' "$A7_GROUPS" | jq -r \
         --arg b "$A7_DUPE_DIR/b.txt" --arg c "$A7_DUPE_DIR/c.txt" '
         {
@@ -151,8 +151,8 @@ else
           elif .c_present != 1 then "c_missing"
           elif .n_files != 2 then "files=\(.n_files)"
           else "ok" end' 2>/dev/null)"
-    # 判"数值":唯一那组的 wasted_bytes 必须恰等于 载荷 × (成员数 - 1),
-    # 即组内只多留一份数据;字段缺失也算不通过。
+    # Check "value": the only group's wasted_bytes must equal payload x (members - 1),
+    # i.e. only one extra copy of the data remains in the group; missing fields also fail.
     A7_WASTED="$(printf '%s' "$A7_GROUPS" | jq -r --argjson len "$A7_PAYLOAD_LEN" '
         .[0] | if (has("wasted_bytes") | not) then "missing"
               elif (.wasted_bytes == ($len * ((.files | length) - 1))) then "ok"

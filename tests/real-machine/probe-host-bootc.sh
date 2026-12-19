@@ -1,36 +1,36 @@
 #!/usr/bin/env bash
 # =============================================================================
-# probe-host-bootc.sh —— A14:`daedalus-host bootc` 子命令的**闸门**真机证据
+# probe-host-bootc.sh -- A14: real-machine evidence for the **gate** of the `daedalus-host bootc` subcommand
 # =============================================================================
-# 证伪什么
-#   core#151 把 `daedalus-host bootc status|switch|rollback` 合进了宿主二进制。
-#   写操作的真切换/真回滚由 deploy-verify-bootc-switch 腿覆盖 —— 那条腿一旦跑歪
-#   会**真的**把 guest 的部署换掉。本探针只验「闸门」:在**不该动手**的前提下,
-#   命令必须自己停住(rc=2 + 只打印计划 + 系统状态一点没变)。
-#   闸门若失效,一次手滑的 `daedalus-host bootc switch` 就会把机器切走 —— 所以
-#   这条断言比「切换成功」更要紧。
+# What it falsifies
+#   core#151 folded `daedalus-host bootc status|switch|rollback` into the host binary.
+#   Real switching/rollback of write operations is covered by the deploy-verify-bootc-switch leg -- if that leg goes wrong it
+#   **really** changes the guest's deployment. This probe verifies only the gate: under the premise of **not acting**,
+#   the command must stop itself (rc=2 + prints only the plan + system state unchanged).
+#   If the gate fails, one slip of `daedalus-host bootc switch` rewrites the machine -- so
+#   this assertion matters even more than "switch succeeds".
 #
-# ★ 本脚本**绝不允许**带 --yes 跑真写操作。唯二带 --yes 的用例(A14-3 / A14-4)
-#   都是**故意给错参数**的:参数/digest 校验先于 --yes 生效,故它们同样不会动手。
-#   run_bootc 里另有一条安全带,禁止「合法 digest + --yes」这种真切换组合。
+# * This script **must never** run a real write operation with --yes. The only two --yes cases (A14-3 / A14-4)
+#   are **deliberately given bad arguments**: arg/digest validation runs before --yes, so they do not act either.
+#   run_bootc has another safety belt forbidding a "valid digest + --yes" real-switch combination.
 #
-# 断言链
-#   A14-1 `sudo daedalus-host bootc status --json` → rc=0 且输出是合法 JSON
-#         (顶层有 status/deployments 之类字段即可,不按具体 schema 硬编);
-#         该 guest 不是 bootc 系统时记 NOTE ... BLOCKED,而不是 FAIL;
-#   A14-2 switch <ref> --digest sha256:<64 个 0>(**不带 --yes**)→ rc=2、stderr
-#         含 `would run`、部署 id 不变;
-#   A14-3 switch <ref> --yes(**不给 digest**)→ rc=2、stderr 提到 digest、
-#         部署 id 不变;
-#   A14-4 switch <ref> --digest not-a-digest --yes → rc=2,且 stderr **不含**
-#         `would run`(证明格式校验先于 --yes,根本没走到执行闸门);
-#   A14-5 rollback(**不带 --yes**)→ rc=2、stderr 含 `would run`、部署 id 不变。
+# Assertion chain
+#   A14-1 `sudo daedalus-host bootc status --json` -> rc=0 and output is valid JSON
+#         (top-level fields like status/deployments suffice, not hard-coded to a schema);
+#         when this guest is not a bootc system, record NOTE ... BLOCKED instead of FAIL;
+#   A14-2 switch <ref> --digest sha256:<64 zeros> (**without --yes**) -> rc=2, stderr
+#         contains `would run`, deployment id unchanged;
+#   A14-3 switch <ref> --yes (**no digest**) -> rc=2, stderr mentions digest,
+#         deployment id unchanged;
+#   A14-4 switch <ref> --digest not-a-digest --yes -> rc=2, and stderr **does not contain**
+#         `would run` (proves format validation precedes --yes, never reaches the execution gate);
+#   A14-5 rollback (**without --yes**) -> rc=2, stderr contains `would run`, deployment id unchanged.
 #
-# <ref> 用 `ghcr.io/daedalusys/daedalus-os:latest` 这类字符串即可:闸门必须把它
-#   挡住,根本不该去连仓库。若命令真的去联网了(耗时数十秒 / 出现拉取痕迹),
-#   那本身就是缺陷。
+# <ref> can be a string like `ghcr.io/daedalusys/daedalus-os:latest`: the gate must block it
+#   and must not contact the registry at all. If the command really goes online (tens of seconds / pull traces),
+#   that is itself a defect.
 #
-# 用法: sudo VERIFY_WORK=/tmp/probe-a14 bash tests/real-machine/probe-host-bootc.sh
+# Usage: sudo VERIFY_WORK=/tmp/probe-a14 bash tests/real-machine/probe-host-bootc.sh
 # =============================================================================
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -42,21 +42,21 @@ DRIVER_QEMU_SNAPSHOT=1
 
 REF="ghcr.io/daedalusys/daedalus-os:latest"
 ZERO64="0000000000000000000000000000000000000000000000000000000000000000"
-# 闸门挡住时是纯本地打印,秒回;超过这个秒数就说明它真去连仓库了。
+# When the gate blocks it is purely local printing, instant; exceeding this many seconds means it really contacted the registry.
 GATE_MAX_SECS=15
 
 driver_init
 driver_boot
 
-# gcmd —— 在 guest 里跑一条命令;去掉 CR(ssh 传输偶尔带 \r,会让所有比较落空)。
+# gcmd -- run a command in the guest; strip CR (ssh sometimes sends \r, which makes every comparison fail).
 gcmd() { gssh "$1" 2>&1 | tr -d '\r'; }
 
-# 宿主二进制:优先 PATH,回落到镜像内的固定位置。
+# Host binary: prefer PATH, fall back to the fixed path inside the image.
 HOST_BIN="$(gcmd 'command -v daedalus-host 2>/dev/null || echo /usr/local/bin/daedalus-host')"
 HOST_BIN_OK="$(gcmd "test -x ${HOST_BIN} && echo yes || echo no")"
 info "宿主二进制: ${HOST_BIN}(可执行:${HOST_BIN_OK:-?})"
 
-# ------------------------------------------------------------------ status 取数
+# ------------------------------------------------------------------ status query
 BOOTC_STATUS_RC=""; BOOTC_STATUS_OUT=""; BOOTC_STATUS_ERR=""
 bootc_status() {
     local raw
@@ -66,7 +66,7 @@ bootc_status() {
     BOOTC_STATUS_ERR="$(gcmd 'cat /tmp/a14-status.err')"
 }
 
-# json_top_keys <文本> —— 解析 JSON 并回顶层键;失败输出 ERR:...。
+# json_top_keys <text> -- parse JSON and return top-level keys; failure prints ERR:...
 json_top_keys() {
     local text="$1"
     if command -v python3 >/dev/null 2>&1; then
@@ -90,7 +90,7 @@ else:
             | jq -r 'if type=="object" then (keys|join(",")) else "ERR:not-a-container" end' 2>/dev/null \
             || echo "ERR:jq-parse-failed"
     else
-        # 既无 python3 也无 jq:只能做「像不像 JSON」的粗判,如实标注不可精判。
+        # Neither python3 nor jq: only a rough "looks like JSON" check, annotate honestly that it is imprecise.
         case "$text" in
             '{'*'}'|'['*']') echo "COARSE:宿主缺 python3/jq,只做了粗判" ;;
             *) echo "ERR:not-json-like" ;;
@@ -98,7 +98,7 @@ else:
     fi
 }
 
-# deploy_id <status json> —— 取当前 booted 部署 id;取不到返回空串(不猜)。
+# deploy_id <status json> -- return the current booted deployment id; empty string if unavailable (no guessing).
 deploy_id() {
     local text="$1"
     if command -v python3 >/dev/null 2>&1; then
@@ -126,17 +126,17 @@ print("")
     fi
 }
 
-# 非 bootc 系统的措辞随 bootc 版本变,只认**明确**说「不是 bootc」的几类;
-# 宁可漏判(原文仍会打出来),也不把真故障误记成 BLOCKED。
+# Wording for non-bootc systems varies by bootc version; only accept the several **clearly** saying "not bootc";
+# rather under-detect (raw text is still printed) than misrecord a real failure as BLOCKED.
 looks_non_bootc() {
     printf '%s' "$1" | grep -qiE 'not a bootc|not booted with bootc|unsupported|没有 bootc|不是 bootc|不支持 bootc'
 }
 
-# ------------------------------------------------------------------ 闸门执行器
+# ------------------------------------------------------------------ gate runner
 BOOTC_RC=""; BOOTC_OUT=""; BOOTC_ERR=""; BOOTC_SECS=0
 run_bootc() {
     local args="$*" raw t0 t1
-    # 安全带:「合法 digest + --yes」一旦漏进来就会真的切部署 —— 探针里禁掉这种组合。
+    # Safety belt: a "valid digest + --yes" combination would really switch the deployment -- forbid it in the probe.
     if printf '%s' "$args" | grep -q -- '--yes' \
         && printf '%s' "$args" | grep -qE -- '--digest sha256:[0-9a-f]{64}'; then
         die "内部错误:探针禁止「带 --yes 且 digest 合法」的写操作(会真的切换部署): $args"
@@ -150,7 +150,7 @@ run_bootc() {
     BOOTC_SECS=$(( t1 - t0 ))
 }
 
-# 部署 id 是否未变:取不到 id 时如实记「不可比对」,不因此判失败。
+# Is the deployment id unchanged: when the id is unavailable record "not comparable" honestly, do not fail on it.
 ID_BEFORE=""
 UNCHANGED=""
 check_unchanged() {
@@ -196,7 +196,7 @@ else
     info "取不到 booted 部署 id(非 bootc 或输出形状不同)—— A14-2/3/4/5 的「部署 id 不变」一项如实记为不可比对"
 fi
 
-# 宿主二进制都没有时,闸门无从谈起:后四条如实记 BLOCKED,不做「假失败」。
+# When no host binary exists the gate cannot be tested: record the last four as BLOCKED honestly, no "false failure".
 if [ "$HOST_BIN_MISSING" = "yes" ]; then
     driver_verdict NOTE "A14-2 BLOCKED: 宿主二进制缺失(${HOST_BIN}),闸门无法验证"
     driver_verdict NOTE "A14-3 BLOCKED: 宿主二进制缺失(${HOST_BIN}),闸门无法验证"
@@ -289,7 +289,7 @@ else
     driver_verdict FAIL "A14-5 闸门未挡住无 --yes 的 rollback:${A14_5_MISS}"
 fi
 
-# ---------------------------------------------------------------------- 收尾
+# ---------------------------------------------------------------------- teardown
 say "收尾 · 最终状态(证明闸门期间什么都没被改)"
 bootc_status
 info "最终 rc=${BOOTC_STATUS_RC:-?} · 部署 id: $(deploy_id "$BOOTC_STATUS_OUT")${ID_BEFORE:+ · 起始 id: $ID_BEFORE}"

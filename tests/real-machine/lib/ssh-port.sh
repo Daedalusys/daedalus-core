@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# KVM 门禁的 SSH hostfwd 端口解析与占用探测。
+# SSH hostfwd port resolution and occupancy probe for the KVM gate.
 #
-# 端口冲突与「产物引导失败」是两件事:前者 qemu 起不来、退到 QEMU_EXITED,
-# 会让查的人先怀疑 qcow2 坏了。所以冲突必须在起 qemu 之前显式报出来。
+# A port conflict and "the artifact failed to boot" are different things: the former keeps qemu
+# from starting and falls back to QEMU_EXITED, so the investigator first suspects a broken qcow2. Conflicts must be reported explicitly before qemu starts.
 
-# ssh_port_resolve <default> —— 解析最终端口;非法值 fail-fast 而不是静默回落。
+# ssh_port_resolve <default> -- resolve the final port; invalid values fail fast instead of silently falling back.
 ssh_port_resolve() {
     local default="$1" raw="${VERIFY_SSH_PORT:-}"
     if [ -z "$raw" ]; then
@@ -18,9 +18,9 @@ ssh_port_resolve() {
     printf '%s\n' "$raw"
 }
 
-# ssh_port_guard <port> —— 起 qemu 前探测端口是否已被占用。
-# 被占 → 打印占用者(ss 原文)并返回 3;探测能力缺失 → WARN 后返回 0
-# (降级而非静默跳过:日志里必须留下"这次没做冲突检测")。
+# ssh_port_guard <port> -- probe whether the port is already taken before starting qemu.
+# Taken -> print the occupier (raw ss output) and return 3; probe capability missing -> WARN and return 0
+# (degrade rather than silently skip: the log must record "no conflict check this time").
 ssh_port_guard() {
     local port="$1" hit
     if ! command -v ss >/dev/null 2>&1; then

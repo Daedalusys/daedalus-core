@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 # =============================================================================
-# try-release-asset.sh —— 用「用户会拿到的那份 qcow2」走一遍:下载 → 起机 → 登录 → 看东西
+# try-release-asset.sh -- walk through "the qcow2 the user will actually get": download -> boot -> login -> inspect
 # =============================================================================
-# 与 probe-first-run.sh 的分工:那个验的是**镜像**;本脚本验的是 **Release 资产本身**
-# (下载、引导、试用账号能否登录、sudo 是否可用)。这是「第一版能不能上手」的最后一环。
+# Division of labour with probe-first-run.sh: that one checks the **image**; this script checks the **release artifact itself**
+# (download, boot, whether the trial account can log in, whether sudo works). It is the last link of "can the first release be used".
 #
-# 下载完必须用 Release 上的 SHA256SUMS 校验,校验不过就不算拿到。
+# After download it must be verified against the release's SHA256SUMS; failing verification is not "got it".
 #
-# 用法:
-#   bash try-release-asset.sh <release-tag>          # 默认 v0.1.0
-# 环境:
-#   WORK=/path       工作目录(默认 ~/daedalus-release-try)
-#   TRY_SSH_PORT     宿主端口(默认 2244)
-#   DL_PREFIX=""     下载 URL 前缀(默认直连 Release);给自定义前缀时会拼成
+# Usage:
+#   bash try-release-asset.sh <release-tag>          # default v0.1.0
+# Env:
+#   WORK=/path       work dir (default ~/daedalus-release-try)
+#   TRY_SSH_PORT     host port (default 2244)
+#   DL_PREFIX=""     download URL prefix (default hits Release directly); a custom prefix becomes
 #                    <DL_PREFIX><Release URL>
-#   SKIP_DOWNLOAD=1  跳过下载(本地已有该文件时用)
+#   SKIP_DOWNLOAD=1  skip download (when the file is already local)
 # =============================================================================
 set -uo pipefail
 TAG="${1:-v0.1.0}"

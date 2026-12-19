@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 # =============================================================================
-# probe-destructive-plugins.sh —— A5:破坏性插件回滚(仅 guest 内)
+# probe-destructive-plugins.sh -- A5: destructive plugin rollback (inside the guest only)
 # =============================================================================
-# 证伪什么
-#   唯一会删用户数据的路径(diskclean / organize)与爆破半径最大的 blueprint
-#   (/etc 写 + post_check + 回滚)在单测里从不 spawn 真 daedalus-tx、写目标永远
-#   是临时目录。本探针在真 guest 内跑,破坏面**限制在 guest 的临时路径**。
+# What it falsifies
+#   The only path that deletes user data (diskclean / organize) and the highest-blast-radius blueprint
+#   (/etc write + post_check + rollback) never spawn real daedalus-tx in unit tests; write targets are always
+#   temp dirs. This probe runs in a real guest, with blast radius **limited to temp paths inside the guest**.
 #
-# 三条
-#   1. blueprint_apply 写 /etc/nginx/conf.d/<domain>.conf 后让 post_check 失败
-#      (guest 无 nginx)→ 验证 rollback 把文件恢复到原 sha256;
-#   2. diskclean(disk.clean)与 organize(organize.move)各跑完整
-#      begin→propose→apply→rollback,记录文件清单前后 diff;
-#   3. 宿主 lsblk 前后一致(证明没碰宿主盘)。
+# Three assertions
+#   1. blueprint_apply writes /etc/nginx/conf.d/<domain>.conf then makes post_check fail
+#      (no nginx in the guest) -> verify rollback restores the file to its original sha256;
+#   2. diskclean (disk.clean) and organize (organize.move) each run a full
+#      begin->propose->apply->rollback, recording before/after file-list diff;
+#   3. host lsblk before and after matches (proves host disks untouched).
 #
-# 用法: sudo VERIFY_WORK=/tmp/probe-a5 bash tests/real-machine/probe-destructive-plugins.sh
+# Usage: sudo VERIFY_WORK=/tmp/probe-a5 bash tests/real-machine/probe-destructive-plugins.sh
 # =============================================================================
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,7 +23,7 @@ export DRIVER_LOG="$VERIFY_WORK/probe-destructive-plugins.log"
 # shellcheck source=lib/guest-driver.sh
 source "$HERE/lib/guest-driver.sh"
 DRIVER_QEMU_SNAPSHOT=1
-# guest 是 snapshot 引导:破坏只落临时 overlay,退出即丢。
+# The guest boots from a snapshot: damage lands only in the temp overlay and is gone on exit.
 
 DOMAIN="probe-a5.example.com"
 TARGET="/etc/nginx/conf.d/${DOMAIN}.conf"
@@ -31,7 +31,7 @@ TARGET="/etc/nginx/conf.d/${DOMAIN}.conf"
 driver_init
 driver_boot
 
-# 3) 宿主 lsblk 基线(证明没碰宿主盘)
+# 3) Host lsblk baseline (proves host disks untouched)
 HOST_LSBLK_BEFORE="$(lsblk -o NAME,SIZE,TYPE,MOUNTPOINT 2>&1)"
 
 say "A5-1 · blueprint_apply 失败回滚(guest 无 nginx → post_check 必失败)"
@@ -39,8 +39,8 @@ gssh "sudo mkdir -p /etc/nginx/conf.d && printf '# probe-a5 original\n' | sudo t
 SHA_BEFORE="$(gssh "sha256sum $TARGET 2>/dev/null | awk '{print \$1}'" 2>&1)"
 info "原文件 sha256: $SHA_BEFORE"
 
-# blueprint 的 plan store 是进程内的 → render 与 apply 必须在同一进程。用 bash
-# coproc 与服务器交互读响应,不引入 python 依赖。
+# The blueprint plan store is in-process -> render and apply must run in the same process. Use bash
+# coproc to talk to the server and read responses, adding no python dependency.
 cat > "$DRIVER_WORK/a5-blueprint.sh" <<'BP'
 #!/usr/bin/env bash
 set -uo pipefail
@@ -54,8 +54,8 @@ recv >/dev/null
 send '{"jsonrpc":"2.0","method":"notifications/initialized"}'
 send "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"blueprint_render\",\"arguments\":{\"name\":\"nginx-vhost\",\"params\":{\"domain\":\"$DOMAIN\"}}}}"
 RENDER="$(recv)"
-# 响应里 text 字段是转义过的 JSON(字段形如 \"plan_id\":\"<hex>\");plan_id 为
-# 16 位 hex、confirm_token 为 64 位 hex,按十六进制串直接抽取。
+# The text field in the response is escaped JSON (fields like \"plan_id\":\"<hex>\"); plan_id is
+# 16 hex chars and confirm_token is 64 hex chars; extract them directly as hex strings.
 PLAN_ID="$(printf '%s' "$RENDER" | sed -n 's/.*plan_id[^0-9a-f]*\([0-9a-f]\{16\}\).*/\1/p' | head -1)"
 TOKEN="$(printf '%s' "$RENDER" | sed -n 's/.*confirm_token[^0-9a-f]*\([0-9a-f]\{16,\}\).*/\1/p' | head -1)"
 echo "RENDER=$(printf '%s' "$RENDER" | head -c 400)"

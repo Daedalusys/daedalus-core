@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # =============================================================================
-# probe-copilot-keyed.sh —— copilot 真 provider + watchdog(A11-1/2/4 的有 key 版)
+# probe-copilot-keyed.sh -- copilot real provider + watchdog (keyed version of A11-1/2/4)
 # =============================================================================
-# 与 probe-copilot.sh 的差别只有三点:
-#   1. key 从**文件**送进 guest(/root/.llmkey,0600),不在任何命令行上出现,
-#      也就不会被 ps 看到、不会进日志;
-#   2. provider / model / base_url 由 guest 侧的小 helper(/root/llmrun)导出,
-#      自建 OpenAI 兼容网关时必需;
-#   3. key 文件是**裸 token**还是 `VAR=VALUE` 形式都能吃。
+# Only three differences from probe-copilot.sh:
+#   1. The key is sent into the guest from a **file** (/root/.llmkey, 0600), never on a command line,
+#      so ps does not see it and it never enters logs;
+#   2. provider / model / base_url are exported by a small guest-side helper (/root/llmrun),
+#      required for a self-hosted OpenAI-compatible gateway;
+#   3. The key file works whether it holds a **bare token** or `VAR=VALUE` form.
 #
-# 用法:
+# Usage:
 #   sudo VERIFY_WORK=/tmp/probe-copilot-keyed \
 #        VERIFY_IMAGE=ghcr.io/daedalusys/daedalus-os:latest \
 #        DAEDALUS_LLM_KEY_FILE=$HOME/.daedalus-llm-key.clean \
@@ -31,11 +31,11 @@ MODEL="${DAEDALUS_LLM_MODEL:-code-fast}"
 BASE_URL="${DAEDALUS_LLM_BASE_URL:-}"
 PROV="${DAEDALUS_LLM_PROVIDER:-openai}"
 
-# guest 侧 helper:读 key → 导出环境 → exec 目标命令
+# Guest-side helper: read key -> export env -> exec the target command
 HELPER="$(mktemp)"
 cat > "$HELPER" <<EOF
 #!/bin/bash
-# 由 probe-copilot-keyed.sh 放进 guest:把 key 与网关配置导进环境再 exec。
+# Placed into the guest by probe-copilot-keyed.sh: export the key and gateway config into env, then exec.
 K="\$(cat /root/.llmkey)"
 if printf '%s' "\$K" | grep -q '='; then
     . /root/.llmkey
@@ -92,7 +92,7 @@ else
     driver_verdict FAIL "A11-4 真 provider 路径未通过(见上)"
 fi
 
-# 收尾:把 key 从 guest 抹掉(overlay 落盘也在本次 QEMU 生命期内)
+# Teardown: wipe the key from the guest (even if it landed on the overlay, it lives only for this QEMU session)
 gssh "sudo shred -u /root/.llmkey 2>/dev/null || sudo rm -f /root/.llmkey" >/dev/null 2>&1
 rm -f "$HELPER"
 driver_exit

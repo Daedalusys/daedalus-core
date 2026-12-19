@@ -1,55 +1,55 @@
 #!/usr/bin/env bash
-# 无人值守装机:在 generic-iso 的 live 环境里把镜像装到目标盘,装完重启。
+# Unattended install: install the image to the target disk from the generic-iso live environment, then reboot.
 #
-# 为什么是「live 环境自装」而不是 kickstart
-#   generic-iso **不消费 blueprint**(实测:传了 --blueprint 构建成功但 manifest 里零痕迹,
-#   源码里 manifestForGenericISO 根本不接 bp),它也没有 Anaconda —— 这张 ISO 的 live 根
-#   就是 payload 容器的 rootfs。所以让 live 环境自己执行 bootc install 是把系统真正落到
-#   盘上的唯一路径。探查证据见 docs/superpowers/plans/notes/2026-11-06-iso-blueprint.md。
+# Why "self-install from the live environment" instead of kickstart
+#   generic-iso **does not consume blueprints** (measured: passing --blueprint builds fine but leaves no trace in the manifest,
+#   manifestForGenericISO in the source does not take bp at all), and it has no Anaconda -- this ISO's live root
+#   is just the payload container's rootfs. So letting the live environment run bootc install itself is the only path
+#   that really puts the system on disk. Probe evidence: docs/superpowers/plans/notes/2026-11-06-iso-blueprint.md.
 #
-# 安全底线(与 Review Focus 一一对应)
-#   - 目标盘**必须**由内核参数 daedalus.install.disk= 点名;没给就拒绝执行,
-#     这条路径上不存在任何"自动挑第一块盘"的逻辑;
-#   - 只接受整盘(lsblk TYPE=disk),并显式剔除 live 介质自身所在的设备;
-#   - 本脚本只在 live 介质上跑(由单元文件的 ConditionKernelCommandLine 保证),
-#     装好的系统里同一份文件不会被再次触发。
+# Safety floor (one-to-one with Review Focus)
+#   - The target disk **must** be named by kernel arg daedalus.install.disk=; refuse to run if missing,
+#     there is no auto-picking of a default disk on this path;
+#   - Accept whole disks only (lsblk TYPE=disk), and explicitly exclude the device backing the live medium;
+#   - This script only runs on the live medium (enforced by the unit's ConditionKernelCommandLine),
+#     the installed system will not trigger the same file again.
 #
-# 失败语义(为什么不是「一次失败整腿红」)
-#   拉 1.3G 镜像时网络偶发 TLS 超时,一次抖动就把整条门禁判红,而同一个 commit 重跑又绿
-#   —— 那是外因,不是装机逻辑缺陷。所以:
-#     - 瞬时网络失败(见 is_transient_log)同源退避重试,次数由 DAEDALUS_INSTALL_RETRIES 定;
-#     - 失败分三类(transient / timeout / fatal),fatal **不重试**:用重试掩盖真缺陷更贵;
-#     - 全程有总预算 DAEDALUS_INSTALL_BUDGET,且必须严格小于外层 iso-verify.sh 的
-#       INSTALL_TIMEOUT —— 否则外层会把"预算耗尽"笼统报成 TIMEOUT,那正是要消灭的假因。
-#     - 单次尝试的时限按「还有没有后备源」分两形状:还有下一个源就用 SRC_TIMEOUT 截断
-#       (装不完就换),最后一个源拿剩余预算的全部 —— 没有后备可换时截断只会白扔预算。
-#   CI 里现在只有**一个**源(规范 ref,经代理拉取);外部加速镜像已退役(core#138)。
+# Failure semantics (why not "one failure turns the whole leg red")
+#   Pulling a 1.3G image hits occasional TLS timeouts; one blip turns the gate red while a rerun of the same commit goes green
+#   -- that is an external cause, not an install-logic defect. So:
+#     - transient network failures (see is_transient_log) retry the same source with backoff, count set by DAEDALUS_INSTALL_RETRIES;
+#     - failures fall into three classes (transient / timeout / fatal), fatal is **never retried**: hiding real defects behind retries is costlier;
+#     - there is a total budget DAEDALUS_INSTALL_BUDGET, strictly below outer iso-verify.sh's
+#       INSTALL_TIMEOUT -- otherwise the outer layer reports "budget exhausted" as a generic TIMEOUT, the exact false cause to eliminate.
+#     - per-attempt timeout has two shapes depending on whether a fallback source remains: with a next source use SRC_TIMEOUT to cut it off
+#       (switch when it cannot finish); the last source gets the rest of the budget -- with no fallback, cutting it just wastes budget.
+#   CI currently has only **one** source (the canonical ref, pulled through the proxy); the external mirror is retired (core#138).
 #
-# /etc/daedalus/iso-install.conf 的键
-#   DAEDALUS_INSTALL_IMGREF           规范 ref:既是安装源,也是装好系统的 target
-#                                    (target 决定后续更新通道)
-#   DAEDALUS_INSTALL_SOURCE_IMGREF    可选:**CI 不再写这个键**(加速镜像已退役)。
-#                                    脚本仍支持"另一个源优先试、失败回落规范 ref",
-#                                    留给本地/诊断用;需要时按 manifest digest 钉死。
-#   DAEDALUS_INSTALL_SOURCE_TIMEOUT   可选:单个源的装机时限(默认 900 秒;只在**还有后备源**时
-#                                    生效,最后一个源拿剩余预算的全部)
-#   DAEDALUS_INSTALL_RETRIES          可选:同一个源瞬时失败的重试次数(默认 1;每源共 1+N 次)
-#   DAEDALUS_INSTALL_BUDGET           可选:全部尝试的总预算秒数(默认 2100,必须 < 外层 2400)
-#   DAEDALUS_INSTALL_BACKOFF          可选:首次退避秒数(默认 10,每次 ×2,封顶 60)
+# /etc/daedalus/iso-install.conf keys
+#   DAEDALUS_INSTALL_IMGREF           canonical ref: both the install source and the installed target's
+#                                    (the target decides the update channel)
+#   DAEDALUS_INSTALL_SOURCE_IMGREF    optional: **CI no longer writes this key** (external mirror retired).
+#                                    The script still supports "try another source first, fall back to the canonical ref",
+#                                    left for local/diagnostics; pin it by manifest digest when needed.
+#   DAEDALUS_INSTALL_SOURCE_TIMEOUT   optional: per-source install timeout (default 900 s; only takes effect while a **fallback source remains**
+#                                    ; the last source gets the rest of the budget)
+#   DAEDALUS_INSTALL_RETRIES          optional: retry count for transient failures on the same source (default 1; 1+N per source)
+#   DAEDALUS_INSTALL_BUDGET           optional: total budget seconds for all attempts (default 2100, must be < outer 2400)
+#   DAEDALUS_INSTALL_BACKOFF          optional: initial backoff seconds (default 10, doubles each time, capped at 60)
 #
-# 可测性:DAEDALUS_ISO_AUTOINSTALL_LIB=1 时只定义常量与函数,不跑主流程
-#   (tests/ci/iso-install-retry-test.sh 靠它把本脚本当库来驱动)。
+# Testability: with DAEDALUS_ISO_AUTOINSTALL_LIB=1 only constants and functions are defined, main flow is skipped
+#   (tests/ci/iso-install-retry-test.sh drives this script as a library).
 set -uo pipefail
 
 TTY=/dev/ttyS0
 IMGREF_FILE=/etc/daedalus/iso-install.conf
 INSTALL_LOG=/run/daedalus-iso-autoinstall.log
-# 每次尝试一行摘要(class=ok/transient/timeout/fatal):失败时由 iso-verify.sh 收进
-# evidence,让"外因不可得"与"装机逻辑失败"在 artifact 里就能分开,不用人肉翻日志。
+# One summary line per attempt (class=ok/transient/timeout/fatal): on failure iso-verify.sh collects it into
+# evidence, so "external cause unavailable" and "install-logic failure" are separable in the artifact without reading logs by hand.
 INSTALL_SUMMARY="${DAEDALUS_INSTALL_SUMMARY:-/run/daedalus-iso-install-summary.txt}"
 
-# conf 没写就吃这些默认值。BUDGET 必须严格小于 iso-verify.sh 的 INSTALL_TIMEOUT(2400):
-# 让预算**先**耗尽,才能给出「预算耗尽」这个独立结局,而不是被外层报成 TIMEOUT。
+# Defaults used when conf omits a key. BUDGET must stay strictly below iso-verify.sh's INSTALL_TIMEOUT (2400):
+# let the budget run out **first**, so we get the independent "budget exhausted" outcome instead of outer TIMEOUT.
 SRC_TIMEOUT=900
 RETRIES="${DAEDALUS_INSTALL_RETRIES:-1}"
 INSTALL_BUDGET="${DAEDALUS_INSTALL_BUDGET:-2100}"
@@ -65,8 +65,8 @@ attempt=0
 attempts=0
 
 say() { printf 'daedalus-iso-autoinstall: %s\n' "$*" >"$TTY" 2>/dev/null || true; }
-# die 把**所有**尝试的日志都倒到串口:每次尝试一份文件,否则只剩最后一次,
-# 第一次为什么失败就永远看不到(那句 "Device ... is mounted" 会盖掉它)。
+# die dumps **all** attempt logs to serial: one file per attempt, otherwise only the last remains
+# and why the first attempt failed is gone forever ("Device ... is mounted" overwrites it).
 die() {
     say "失败:$*"
     local f
@@ -78,8 +78,8 @@ die() {
     exit 1
 }
 
-# conf_num <键> <默认值> —— 从 conf 里取一个**数字**键;缺失或非数字一律用默认值
-# (不要因为一个手抖的配置把时限/预算变成 0 或空)。
+# conf_num <key> <default> -- read a **numeric** key from conf; missing or non-numeric uses the default
+# (one fat-fingered config must not turn a timeout/budget into 0 or empty).
 conf_num() {
     local v
     v="$(sed -n "s/^$1=//p" "$IMGREF_FILE" 2>/dev/null | head -1)"
@@ -89,8 +89,8 @@ conf_num() {
     esac
 }
 
-# bootc 的 --source-imgref 要**显式 transport 前缀**(实测裸 ref 会被判 Invalid transport),
-# 配置里存的是人读得懂的裸 ref,这里补前缀;已经带前缀的原样透传。
+# bootc's --source-imgref needs an **explicit transport prefix** (measured: a bare ref gives Invalid transport),
+# the config stores the human-readable bare ref; add the prefix here, pass through anything already prefixed.
 with_transport() {
     case "$1" in
         registry:*|docker://*|containers-storage:*|oci:*|oci-archive:*|dir:*) printf '%s' "$1" ;;
@@ -98,33 +98,33 @@ with_transport() {
     esac
 }
 
-# 挂载表。真机恒为 /proc/self/mountinfo;变量只为让行为门禁能用桩文件驱动。
+# Mount table. On real machines always /proc/self/mountinfo; the variable only lets behavior gates drive stub files.
 MOUNTINFO="${DAEDALUS_MOUNTINFO:-/proc/self/mountinfo}"
 
-# target_mountpoints —— 列出 $DEV 及其分区上的挂载点。
+# target_mountpoints -- list mountpoints on $DEV and its partitions.
 #
-# 三个来源必须取并集:`findmnt -S $DEV` 只匹配**整盘**挂载,分区挂载只有 lsblk 看得见,
-# 而「设备的**子目录**被挂载」两个来源都看不见(见下面 awk 注释)。
-# 只用其中一个,"检查通过"就可能只是"没看见"。
-# 非绝对路径的条目(`[SWAP]` 这类渲染占位符)不是挂载点,跳过。
+# All three sources must be unioned: `findmnt -S $DEV` matches only **whole-disk** mounts; partition mounts are visible
+# only to lsblk, and "a **subdirectory** of the device mounted" is invisible to both (see the awk comment below).
+# Using only one, "check passed" may just mean "did not see it".
+# Entries that are not absolute paths (`[SWAP]` render placeholders etc.) are not mountpoints; skip them.
 target_mountpoints() {
-    # 读不到 mountinfo 时**绝不**返回"没有挂载点":那会把清盘退化成"看不见就当干净"。
-    # 把 $DEV 自己当成挂载点交回去 —— 卸载会失败、现场大声报错,好过静默放行。
+    # When mountinfo cannot be read, **never** return "no mountpoints": that downgrades disk cleanup to "not seen = clean".
+    # Return $DEV itself as a mountpoint -- umount fails and the scene errors loudly, better than silently passing.
     [ -r "$MOUNTINFO" ] || { printf '%s\n' "$DEV"; return 0; }
     { findmnt -rno TARGET -S "$DEV" 2>/dev/null
       lsblk -rno MOUNTPOINT "$DEV" 2>/dev/null
-      # 设备**子目录**挂载:bootc 拉镜像时把 /dev/vda3 的 /ostree/bootc/storage 挂到
-      # /run/bootc/storage。这种形态 findmnt -S "$DEV" 匹配不到(源是 vda3 不是整盘),
-      # lsblk 也不列挂载点(挂载根不是 /)。漏了它的后果是实测过的:第一个源超时后清盘
-      # 判"干净"→ 复查又判"还挂着"→ 直接放弃,第二个源一次都没跑。
+      # Device **subdirectory** mount: while pulling images bootc mounts /dev/vda3's /ostree/bootc/storage at
+      # /run/bootc/storage. In this shape findmnt -S "$DEV" does not match (source is vda3, not the whole disk),
+      # and lsblk does not list the mountpoint (its root is not /). The consequence was measured: after the first source timed out, cleanup
+      # judged "clean" -> the re-check judged "still mounted" -> gave up, and the second source never ran once.
       #
-      # mountinfo 的可选字段(shared:/master:/propagate_from:)会让 `-` 分隔符的位置浮动,
-      # 所以源设备按「找到 `-` 之后的第二个字段」取,不写死列号。
+      # mountinfo optional fields (shared:/master:/propagate_from:) shift the `-` separator position,
+      # so read the source device as "the second field after the `-` found", not a hard-coded column.
       awk -v dev="$DEV" '
-        # 分区后缀按**设备命名规则**判(不看 lsblk):末位是数字的设备(nvme0n1 /
-        # mmcblk0 / loop0)分区带 p(nvme0n1p3),末位不是数字的(vda / sda)直接拼数字
-        # (vda3);数字位数不限 —— vda10 就是 vda 的第 10 个分区,漏了它等于漏清挂载。
-        # 末尾再允许 findmnt 风格的「设备[子目录]」。
+        # Partition suffix follows **device naming rules** (not lsblk): devices ending in a digit (nvme0n1 /
+        # mmcblk0 / loop0) take a p suffix for partitions (nvme0n1p3); others (vda / sda) concatenate the number
+        # (vda3); any number of digits -- vda10 is the 10th partition of vda, missing it means missing a mount to clean.
+        # At the end also allow findmnt-style "device[subdir]".
         BEGIN {
           pat = (substr(dev, length(dev), 1) ~ /[0-9]/) \
                 ? "^(p?[0-9]+)?(\\[.*\\])?$" : "^[0-9]*(\\[.*\\])?$"
@@ -132,8 +132,8 @@ target_mountpoints() {
         { mp = $5; src = ""
           for (i = 7; i <= NF; i++) if ($i == "-") { src = $(i + 2); break }
           if (src == "") next
-          # 前缀不同的设备直接排除(/dev/vdb3、/dev/nvme0n2p3 不得命中):前缀拼接
-          # 歧义会把别的设备当目标盘清掉,这是红线。
+          # Prefix-different devices are excluded outright (/dev/vdb3, /dev/nvme0n2p3 must not match): prefix concatenation
+          # ambiguity would clean another device as the target disk, which is a red line.
           if (substr(src, 1, length(dev)) != dev) next
           if (substr(src, length(dev) + 1) ~ pat) print mp
         }' "$MOUNTINFO" 2>/dev/null
@@ -142,24 +142,24 @@ target_mountpoints() {
     done | sort -u
 }
 
-# umount_target_disk —— 把 $DEV 上的残留挂载/swap 清干净,并把清理前后的盘状态打进串口。
+# umount_target_disk -- clean leftover mounts/swap on $DEV and print disk state before/after cleanup to serial.
 #
-# 为什么每次装机前都要清:上一次尝试(尤其被 timeout 打断的)会在目标盘上留下分区与
-# 挂载点,下一次 bootc 就会以 "Creating rootfs: Device $DEV is mounted" 收场 ——
-# 那句错不含挂载点,排查时等于没有信息,还会把真正的首因盖掉。
+# Why clean before every attempt: the previous attempt (especially one cut by timeout) leaves partitions and
+# mountpoints on the target disk, and the next bootc ends with "Creating rootfs: Device $DEV is mounted"
+# -- that error names no mountpoint, so troubleshooting gets no information and the real first cause is buried.
 #
-# 只动 $DEV 自己:live 介质的载体在前面已按拓扑排除(那是「擦掉自己」的红线)。
-# 不做 wipefs:本故障是挂载态残留,不是旧文件系统签名;`bootc install --wipe`
-# 自己会重写分区表,多一次 wipefs 只增加破坏面。
+# Touch only $DEV itself: the live medium's backing device was excluded earlier by topology (erasing oneself is the red line).
+# No wipefs: this fault is leftover mount state, not old filesystem signatures; `bootc install --wipe`
+# rewrites the partition table itself, and an extra wipefs only adds destructive surface.
 #
-# 不降级成 `umount -l`:lazy umount 会把挂载从 mountinfo 摘掉,但内核要等最后一个引用
-# 释放才真正放开块设备 —— 后置检查因此看不见残留,而 bootc 照样 EBUSY。busy 就直接报错
-# 收工,并把"谁占着"的现场留下。
+# Do not fall back to `umount -l`: lazy umount removes the mount from mountinfo, but the kernel only really releases
+# the block device after the last reference goes away -- the post-check would then see no leftover while bootc still gets EBUSY. If busy, error out
+# directly and keep the evidence of "who is holding it".
 umount_target_disk() {
     say "清理目标盘 $DEV(清理前)"
     lsblk -o NAME,SIZE,TYPE,MOUNTPOINT "$DEV" >"$TTY" 2>/dev/null || true
     local mp still
-    # swap 不是挂载:先 swapoff,否则擦盘时分区仍被内核占着。
+    # swap is not a mount: swapoff first, otherwise the partition stays held by the kernel when wiping.
     while read -r mp; do
         [ -n "$mp" ] || continue
         swapoff "$mp" 2>/dev/null || die "swapoff $mp 失败(目标盘仍被占用)"
@@ -171,34 +171,34 @@ umount_target_disk() {
             die "卸载 $mp 失败(仍被占用;现场见上)"
         }
     done < <(target_mountpoints)
-    # 后置检查必须与清理用**同一个**集合,否则"清干净了"可能只是"看不见了"。
+    # The post-check must use the **same** set as cleanup, otherwise "cleaned" may only mean "not visible".
     still="$(target_mountpoints | tr '\n' ' ')"
     [ -z "$still" ] || die "目标盘 $DEV 清理后仍被挂载:$still(先查是谁挂的,不要直接重试)"
     say "清理目标盘 $DEV(清理后)"
     lsblk -o NAME,SIZE,TYPE,MOUNTPOINT "$DEV" >"$TTY" 2>/dev/null || true
 }
 
-# is_transient_log <logfile> —— 日志里有没有**拉取侧**瞬时网络失败的特征。
+# is_transient_log <logfile> -- whether the log has signatures of **client-side** transient network failures.
 #
-# 只认这张表,表外一律不算瞬时:把 "Creating ostree deployment: ... Device ... is mounted"
-# 这种装机逻辑失败当瞬时错误去重试,等于用重试掩盖真缺陷(而且白烧预算)。
+# Only this table counts; everything else is not transient: retrying an install-logic failure like
+# "Creating ostree deployment: ... Device ... is mounted" as transient would hide real defects behind retries (and burn budget).
 #
-# 2026-11-19 补表:实跑(ISO 腿,两次构建)撞到的**同一个**外因长这样 ——
-#   Get "https://ghcr.io/v2/": EOF            (guest 经宿主代理,连接被提前关闭)
+# Table addition 2026-11-19: the **same** external cause hit in real runs (ISO leg, two builds) looks like --
+#   Get "https://ghcr.io/v2/": EOF            (guest via host proxy, connection closed early)
 #   read tcp 10.0.2.15:46564->10.0.2.2:7890: read: connection reset by peer
-# 前者表里没有 → 被判 fatal → 不重试 → 整条出货腿判红(而它其实是外部网络)。
-# 表按「拉取侧网络特征」增补,逻辑类失败(Device is mounted / Invalid argument)仍然不命中。
+# It was not in the table -> classified fatal -> no retry -> the shipping leg turned red (while it was really external network).
+# The table grows by "client-side network signatures"; logic failures (Device is mounted / Invalid argument) still do not match.
 is_transient_log() {
     local log="$1"
     [ -r "$log" ] || return 1
     grep -qE 'TLS handshake timeout|i/o timeout|net/http: request canceled|connection reset by peer|Client\.Timeout exceeded|Temporary failure in name resolution|no such host|502 Bad Gateway|503 Service Unavailable|429 Too Many Requests|: EOF$|: EOF"|unexpected EOF|connection refused|broken pipe' "$log"
 }
 
-# classify_failure <rc> <logfile> —— 一次尝试的结局归成四态之一(抄到 stdout):
-#   rc=0      → 空(成功不分类)
-#   124|137   → timeout(外层时限到 / 被 SIGKILL;重试同源只会再烧一个时限)
-#   瞬时表命中 → transient
-#   其余      → fatal  ← **不兜底成 transient**:未识别的失败一律按装机逻辑失败处理
+# classify_failure <rc> <logfile> -- classify an attempt's outcome into one of four states (printed to stdout):
+#   rc=0      -> empty (success, no class)
+#   124|137   -> timeout (outer timeout hit / SIGKILLed; retrying the same source only burns another timeout)
+#   transient table match -> transient
+#   otherwise -> fatal  <- **never falls back to transient**: unrecognized failures are treated as install-logic failures
 classify_failure() {
     local rc="$1" log="$2"
     [ "$rc" -eq 0 ] && return 0
@@ -212,8 +212,8 @@ classify_failure() {
     printf 'fatal\n'
 }
 
-# write_summary <attempt> <src> <rc> <class> —— 追加一行尝试摘要。
-# 尽力而为:摘要只服务取证,写不进去不能反过来把装机判失败。
+# write_summary <attempt> <src> <rc> <class> -- append one attempt summary line.
+# Best effort: the summary only serves evidence; failing to write it must not turn the install into a failure.
 write_summary() {
     local cls="${4:-ok}"
     printf 'attempt=%s src=%s rc=%s class=%s at=%s\n' \
@@ -221,10 +221,10 @@ write_summary() {
         >>"$INSTALL_SUMMARY" 2>/dev/null || true
 }
 
-# 源列表:加速源在前、规范源兜底。加速源不通时回落,而不是整条腿直接红。
+# Source list: accelerated mirror first, canonical source as fallback. If the mirror is unreachable, fall back rather than turning the whole leg red.
 build_sources() {
     if [ -n "$HTTP_PROXY_URL" ]; then
-        # 代理已是传输通道:规范 ref 既是安装源也是 target,少一次第三方中转。
+        # The proxy is already the transport: the canonical ref is both install source and target, one less third-party hop.
         SOURCES=("$IMGREF")
         return
     fi
@@ -233,17 +233,17 @@ build_sources() {
     SOURCES+=("$IMGREF")
 }
 
-# install_all_sources —— 源循环。每源最多 1+RETRIES 次:
-#   transient            → 退避后同源重试(backoff 每次 ×2,封顶 BACKOFF_MAX)
-#   timeout / fatal / 用尽 → 换下一个源
-# 每次尝试前清盘(残留挂载会让下一次以 "Device ... is mounted" 收场);
-# 预算在**每次尝试前**算,绝不允许越过。单次时限按「还有没有后备源」分两形状:
-#   还有下一个源 → min(SRC_TIMEOUT, 剩余预算):装不完就换,别把预算耗在一个源上;
-#   最后一个源   → 剩余预算全给:没有后备可换,SRC_TIMEOUT 的截断只会白扔预算
-#                  (慢但会成功的链路 ≈0.6–1.4 MB/s,正好落在 900s 容不下、
-#                  2100s 容得下的区间)。
-# 「最后一个源」按 SOURCES 里的位置判定,不引入第二个事实源。
-# 置全局 installed(0/1)与 attempts(总尝试次数);预算耗尽与全部失败都 die,消息各不相同。
+# install_all_sources -- source loop. Each source gets at most 1+RETRIES attempts:
+#   transient            -> backoff then retry same source (backoff doubles each time, capped at BACKOFF_MAX)
+#   timeout / fatal / exhausted -> move to the next source
+# Clean the disk before every attempt (leftover mounts make the next one end with "Device ... is mounted");
+# budget is computed **before every attempt** and must never be exceeded. Per-attempt timeout has two shapes:
+#   another source remains -> min(SRC_TIMEOUT, remaining budget): switch if it cannot finish, do not dump budget on one source;
+#   last source            -> gets the whole remaining budget: no fallback to switch to, cutting by SRC_TIMEOUT only wastes budget
+#                             (a slow-but-succeeding link ~0.6-1.4 MB/s sits exactly in the zone where 900s cannot hold it
+#                              but 2100s can).
+# "Is this the last source" is decided by position in SOURCES, no second source of truth.
+# Sets globals installed (0/1) and attempts (total attempt count); both budget exhaustion and all-fail die with distinct messages.
 install_all_sources() {
     local src cls rc tries backoff per_limit remaining used starts fatal_seen=0 last_class=""
     local idx=0 n_src
@@ -266,31 +266,31 @@ install_all_sources() {
             fi
             tries=$((tries + 1))
             attempt=$((attempt + 1))
-            # 同一个计数两个名字:日志名沿用 attempt(静态门禁钉死了这个形状),
-            # 对外的总尝试次数叫 attempts(摘要与消息都用它)。
+            # One count, two names: the log filename keeps attempt (static gate pins this shape),
+            # the public total attempt count is attempts (used in summary and messages).
             attempts=$attempt
             ATT_LOG="$INSTALL_LOG.$attempt"
-            # 每次尝试都从**干净盘**开始。
+            # Every attempt starts from a **clean disk**.
             umount_target_disk
-            # 单次时限:最后一个源没有后备可换,拿剩余预算的全部;还有后备源时用
-            # SRC_TIMEOUT 截断,装不完就及时换下一个源。
+            # Per-attempt timeout: last source has no fallback, takes all remaining budget; when fallback remains use
+            # SRC_TIMEOUT so a source that cannot finish is abandoned in time for the next.
             if [ "$idx" -eq "$n_src" ]; then
                 per_limit="$remaining"
             else
                 per_limit="$SRC_TIMEOUT"
             fi
-            # 单次时限落进 (0, 剩余预算]:配置写成 0 / 负增长等于关掉时限,那样一次尝试就能
-            # 越过总预算,外层又会把"预算耗尽"报成 TIMEOUT —— 正好是本次要消灭的假因。
+            # Per-attempt timeout lands in (0, remaining budget]: config as 0 / negative growth would disable the timeout and one attempt could
+            # exceed the total budget, after which the outer layer reports budget exhaustion as TIMEOUT -- exactly the false cause to eliminate.
             if [ "$per_limit" -le 0 ] || [ "$per_limit" -gt "$remaining" ]; then
                 per_limit="$remaining"
             fi
             say "目标盘 $DEV,源镜像 $SRC_IMGREF,开始无人值守安装(第 $attempt 次;单次时限 ${per_limit}s;剩余预算 ${remaining}s)"
-            # --karg console=ttyS0:装好的系统要能在串口上判「装完了」,判据落在结果上而不是过程上。
-            # --skip-fetch-check:fetch check 会以装好系统的凭据再拉一次目标 ref,那不是这条门禁要
-            # 验的东西,失败反而会误杀(源与目标是同一个公开 ref 的不同写法时尤其如此)。
-            # --kill-after:timeout 默认只发 SIGTERM。补 SIGKILL 是为了让**进程**一定死掉,不再
-            # 继续拉镜像/写盘;它不负责清挂载点(挂载是内核状态,SIGKILL 后照样留着)——
-            # 残留一律由上面的 umount_target_disk 处理。
+            # --karg console=ttyS0: the installed system must be judged "done" on serial; the criterion is on the result, not the process.
+            # --skip-fetch-check: the fetch check re-pulls the target ref with the installed system's credentials, which this gate does not
+            # verify, and a failure there only false-kills (especially when source and target are the same public ref written differently).
+            # --kill-after: timeout only sends SIGTERM by default. SIGKILL is added so the **process** surely dies and stops
+            # pulling images/writing the disk; it does not clean mountpoints (mounts are kernel state and survive SIGKILL) --
+            # leftovers are handled by umount_target_disk above.
             rc=0
             timeout --kill-after=30 "$per_limit" bootc install to-disk --wipe "$DEV" \
                     --source-imgref "$SRC_IMGREF" --target-imgref "$IMGREF" \
@@ -309,7 +309,7 @@ install_all_sources() {
                 137) say "源 $SRC_IMGREF 装机未成功(rc=137:SIGTERM 被忽略、已 SIGKILL,日志 $ATT_LOG),换下一个源" ;;
                 *) say "源 $SRC_IMGREF 装机未成功(rc=$rc,分类 $cls,日志 $ATT_LOG)" ;;
             esac
-            # 只有 transient(拉取侧瞬时)才值得在同源再试;timeout/fatal 换下一个源。
+            # Only transient (client-side) failures deserve another try on the same source; timeout/fatal move to the next source.
             if [ "$cls" = transient ] && [ "$tries" -le "$RETRIES" ]; then
                 say "第 $attempt 次是瞬时网络失败,退避 ${backoff}s 后同源重试(本源第 $((tries + 1)) 次 / 上限 $((RETRIES + 1)) 次)"
                 sleep "$backoff"
@@ -340,18 +340,18 @@ main() {
     [ -b "$DEV" ] || die "$DEV 不是块设备"
     [ "$(lsblk -ndo TYPE "$DEV" 2>/dev/null)" = disk ] || die "$DEV 不是整盘(lsblk TYPE != disk),拒绝清空"
 
-    # live 介质的 backing 设备绝不能被当作目标盘:那等于把安装介质自己擦掉。
+    # The live medium's backing device must never be treated as the target disk: that would erase the install medium itself.
     #
-    # 比对按**拓扑**做,不按设备名字符串:live 介质是 /dev/vda1 而目标是 /dev/vda 时,
-    # 前缀匹配放行,后一条 bootc --wipe 就把介质本身擦了。lsblk -s 给出的是从该设备
-    # 一路到顶层磁盘的链,tail -1 才是顶层盘。
+    # Compare by **topology**, not device-name strings: when the live medium is /dev/vda1 and the target is /dev/vda,
+    # prefix matching lets it through and the following bootc --wipe erases the medium itself. lsblk -s gives the chain
+    # from that device up to the top-level disk; tail -1 is the top-level disk.
     LIVE_SRC="$(findmnt -no SOURCE /run/initramfs/live 2>/dev/null || true)"
     if [ -n "$LIVE_SRC" ]; then
         LIVE_DISK="$(lsblk -sno NAME -p "$LIVE_SRC" 2>/dev/null | tail -1)"
         if [ -n "$LIVE_DISK" ]; then
             [ "$LIVE_DISK" != "$DEV" ] || die "$DEV 是当前 live 介质($LIVE_SRC)所在的磁盘,拒绝安装"
         else
-            # 解析不出拓扑:只按设备名形状兜底比对,并把事实留在串口上(不静默放行)。
+            # Topology cannot be resolved: fall back to comparing device-name shapes only, and leave the fact on serial (do not silently pass).
             say "警告:解析不出 live 介质 $LIVE_SRC 的顶层磁盘,按设备名形状比对"
             case "$LIVE_SRC" in
                 "$DEV"* ) die "$DEV 看起来是当前 live 介质的载体,拒绝安装" ;;
@@ -364,24 +364,24 @@ main() {
     IMGREF="$(sed -n 's/^DAEDALUS_INSTALL_IMGREF=//p' "$IMGREF_FILE" 2>/dev/null | head -1)"
     [ -n "$IMGREF" ] || die "$IMGREF_FILE 里没有 DAEDALUS_INSTALL_IMGREF,无法确定安装来源"
 
-    # 源与目标允许不同:源可以指向加速镜像(内容按 manifest digest 钉死),目标必须始终是
-    # 规范 ref —— 目标决定装好系统以后的更新通道,指向加速镜像等于把更新权交给第三方。
+    # Source and target may differ: the source may point at an accelerated mirror (pinned by manifest digest), the target must always be
+    # the canonical ref -- the target decides the update channel of the installed system; pointing it at a mirror hands update control to a third party.
     SRC_REF="$(sed -n 's/^DAEDALUS_INSTALL_SOURCE_IMGREF=//p' "$IMGREF_FILE" 2>/dev/null | head -1)"
-    # 时限与预算是两条独立的闸:单个源有时限(加速源不通要及时回落),全程有总预算
-    # (再多源 × 再多重试也不能把外层的等待上限吃光)。
+    # Timeout and budget are two independent gates: per-source timeout (fall back quickly if the mirror is unreachable), total budget for
+    # the whole run (no number of sources x retries may exhaust the outer wait limit).
     SRC_TIMEOUT="$(conf_num DAEDALUS_INSTALL_SOURCE_TIMEOUT "$SRC_TIMEOUT")"
     RETRIES="$(conf_num DAEDALUS_INSTALL_RETRIES "$RETRIES")"
     INSTALL_BUDGET="$(conf_num DAEDALUS_INSTALL_BUDGET "$INSTALL_BUDGET")"
     BACKOFF="$(conf_num DAEDALUS_INSTALL_BACKOFF "$BACKOFF")"
 
-    # 装机拉取通道(可选):配了代理就只走规范 ref —— 代理本身即传输通道,加速镜像那条
-    # 路可以退休。两侧网络视角不同:runner 上的代理监听 127.0.0.1;guest 里 127.0.0.1 是
-    # 它自己,QEMU user-net 把宿主暴露成 10.0.2.2,所以 guest 侧要写 http://10.0.2.2:<port>。
-    # 代理地址**不得带凭据**:它会进串口日志与 artifact。
+    # Install pull channel (optional): with a proxy configured use only the canonical ref -- the proxy itself is the transport, the mirror route
+    # can retire. The two sides see different networks: on the runner the proxy listens on 127.0.0.1; inside the guest 127.0.0.1 is
+    # itself, and QEMU user-net exposes the host as 10.0.2.2, so the guest side writes http://10.0.2.2:<port>.
+    # The proxy address **must not carry credentials**: it goes into serial logs and artifacts.
     HTTP_PROXY_URL="$(sed -n 's/^DAEDALUS_INSTALL_HTTP_PROXY=//p' "$IMGREF_FILE" 2>/dev/null | head -1)"
     if [ -z "$HTTP_PROXY_URL" ] && [ -r /sys/class/dmi/id/product_serial ]; then
-        # 常规通道:地址由 QEMU SMBIOS(type=1 serial)在本次引导里递进来。
-        # 它**不在 ISO 里** —— payload 会被烘成 ISO 并晋级成 Release 资产,地址不能留在那。
+        # Normal channel: address passed in for this boot via QEMU SMBIOS (type=1 serial).
+        # It is **not in the ISO** -- payload is baked into the ISO and promoted to a release asset, the address must not stay there.
         _dmi="$(tr -d '\r\n' < /sys/class/dmi/id/product_serial 2>/dev/null || true)"
         case "$_dmi" in
             http://*|https://*) HTTP_PROXY_URL="$_dmi" ;;
@@ -394,19 +394,19 @@ main() {
         export HTTPS_PROXY="$HTTP_PROXY_URL"
         export HTTP_PROXY="$HTTP_PROXY_URL"
         export NO_PROXY="localhost,127.0.0.1"
-        # 地址不打印:它会进串口日志、artifact,以及(若哪天烘回 payload)Release 资产。
+        # Do not print the address: it goes to serial logs, artifacts, and (if ever baked back into payload) release assets.
         say "拉取走代理(地址不打印;加速镜像本次不用)"
     fi
 
     install_all_sources
 
-    # 独立于串口的完成标记(留在 live 根里;装机成功的主判据仍是「装好的盘能引导到 login:」)
+    # Completion marker independent of serial (stays in the live root; the primary criterion for install success is still "the installed disk boots to login:")
     : >/etc/daedalus-iso-installed
     say "安装完成,重启进装好的系统"
     sync
     systemctl reboot --force
 }
 
-# 库模式:只定义常量与函数,不执行主流程(行为门禁 tests/ci/iso-install-retry-test.sh 靠它)。
+# Library mode: only constants and functions are defined, main flow is skipped (behavior gate tests/ci/iso-install-retry-test.sh relies on it).
 if [ "${DAEDALUS_ISO_AUTOINSTALL_LIB:-0}" = 1 ]; then return 0; fi
 main "$@"

@@ -1,32 +1,32 @@
 #!/usr/bin/env bash
 # =============================================================================
-# probe-first-run.sh —— 「装上之后头五分钟」验收探针(v0.1 门禁)
+# probe-first-run.sh -- "first five minutes after install" acceptance probe (v0.1 gate)
 # =============================================================================
-# 回答的是**用户视角**的问题:「拿到产物、开起来之后,我能看到什么、能做什么」。
-# 与其它探针的分工:那些各证一个面(sandbox / audit / destructive / readonly /
-# copilot / bootc);本探针把产品入口按用户会敲的顺序串一遍,并对「v0.1 能不能
-# 让人上手」给出可判定的结论。
+# Answers the **user-perspective** question: "after getting the artifact and booting it, what can I see and do?"
+# Division of labour with other probes: those each prove one face (sandbox / audit / destructive / readonly /
+# copilot / bootc); this probe walks the product entry points in the order a user would type them and gives
+# a decidable verdict on "can a person get started with v0.1".
 #
-# 六段
-#   T0 发布产物里有没有可登录账号(宿主侧对**发布镜像**取证,不进 guest)
-#   T1 这台机器是谁(os-release / kernel / bootc 部署)
-#   T2 能力面(daedalus-host list 根口径:14 插件全 ok)
-#   T2b 镜像自带自检(daedalus-smoke)
-#   T3 事务闭环(service.set:enabled → rollback)—— atomic 节点上的可回滚变更通道
-#   T4 证据链(audit 哈希链 intact + 事务条目确实上链)
-#   T5 package.set 在 immutable 节点上的行为(必须是**清晰 fail-closed**,不是 Python traceback)
-#   T5b policy.set 同上(composefs 只读根 → propose 即清晰 fail-closed)
+# Six segments
+#   T0 does the release artifact have a login-capable account (host-side evidence on the **release image**, no guest)
+#   T1 who is this machine (os-release / kernel / bootc deployment)
+#   T2 capability surface (daedalus-host list baseline: 14 plugins all ok)
+#   T2b image's own self-check (daedalus-smoke)
+#   T3 transaction loop (service.set: enabled -> rollback) -- the rollback-capable change channel on an atomic node
+#   T4 evidence chain (audit hash chain intact + transaction entry actually on the chain)
+#   T5 package.set behavior on an immutable node (must be **clear fail-closed**, not a Python traceback)
+#   T5b policy.set same (composefs read-only root -> propose fails clear and closed)
 #
-# 为什么 T0 在宿主侧
-#   guest-driver 派生的是一个**带随机口令的一次性镜像**,它不能证明发布镜像本身
-#   可登录。T0 直接对 $VERIFY_IMAGE 取证,得到的才是「用户下载到的那份」的结论。
+# Why T0 runs host-side
+#   guest-driver derives a **disposable image with a random password**, which cannot prove the release image itself
+#   is login-capable. T0 takes evidence directly from $VERIFY_IMAGE, which is the conclusion about "the file the user downloads".
 #
-# 关于 sudo 的 PATH
-#   镜像里 RHEL 默认 secure_path = /sbin:/bin:/usr/sbin:/usr/bin,**不含 /usr/local/bin**,
-#   所以 `sudo daedalus-host` 必然 command not found。本探针一律用绝对路径调用
-#   镜像内的二进制 —— 产品自己也是这么调的(wrapper 用绝对路径调宿主)。
+# About sudo's PATH
+#   RHEL's default secure_path in the image is /sbin:/bin:/usr/sbin:/usr/bin, **without /usr/local/bin**,
+#   so `sudo daedalus-host` is necessarily command not found. This probe always calls the binaries inside
+#   the image by absolute path -- the product itself does the same (the wrapper calls the host by absolute path).
 #
-# 用法(在 x86-64-v3 + KVM 宿主上,需 rootful podman 与 root)
+# Usage (on an x86-64-v3 + KVM host, requires rootful podman and root)
 #   sudo VERIFY_WORK=/tmp/probe-first-run \
 #        VERIFY_IMAGE=ghcr.io/daedalusys/daedalus-os:latest \
 #        bash tests/real-machine/probe-first-run.sh
@@ -39,12 +39,12 @@ export DRIVER_LOG="$VERIFY_WORK/probe-first-run.log"
 source "$HERE/lib/guest-driver.sh"
 DRIVER_QEMU_SNAPSHOT=1
 
-# 事务闭环用的 user-scope 单元(不是 daemon,只是让 systemctl --user 有个可开关的目标)
+# User-scope unit used by the transaction loop (not a daemon, just gives systemctl --user something to toggle)
 UNIT="daedalus-probe.service"
 
 driver_init
 
-# ---------------------------------------------------------------- T0 · 发布产物
+# ---------------------------------------------------------------- T0 · release artifact
 say "T0 · 发布产物 $DRIVER_IMAGE 里有没有可登录账号(宿主侧,进 guest 之前)"
 T0_PASSWD="$(podman run --rm "$DRIVER_IMAGE" getent passwd 2>&1 | awk -F: '$3>=1000 && $7!="/sbin/nologin" && $7!="/usr/sbin/nologin" {print}')"
 T0_SHADOW="$(podman run --rm "$DRIVER_IMAGE" sh -c 'grep "^root:" /etc/shadow' 2>&1)"
@@ -95,13 +95,13 @@ fi
 
 # ------------------------------------------------------------------------- T3
 say "T3 · 事务闭环:service.set started → rollback(user-scope)"
-# 用 started↔stopped 这一对判闭环:它是适配器真正能逆的一对
-# (serviceSetInverseVerbs: active→start / inactive→stop)。
-# user-scope 事务要 user manager 在跑。探针从 root 经 SSH 进来,不是 login session,
-# pam_systemd 不会替 verify 建 /run/user/<uid> —— 必须显式 enable-linger 并把
-# user@<uid> 拉起来,再等 /run/user/<uid>/bus 出现。
-# (2026-11-19 出货构建里这一段没备好,`systemctl --user` 报 "Failed to connect to user
-#  scope bus",T3 因此判 FAIL —— 那是探针环境没备好,不是产品缺陷。)
+# Use the started<->stopped pair for the loop: it is the pair the adapter can truly invert
+# (serviceSetInverseVerbs: active->start / inactive->stop).
+# User-scope transactions need the user manager running. The probe SSHes in as root, not a login session,
+# so pam_systemd does not create /run/user/<uid> for verify -- must explicitly enable-linger and start
+# user@<uid>, then wait for /run/user/<uid>/bus to appear.
+# (In the 2026-11-19 shipping build this part was not set up and `systemctl --user` reported "Failed to connect to user
+#  scope bus", so T3 was FAIL -- that was probe environment setup, not a product defect.)
 UID_V="$(gssh "id -u verify" 2>/dev/null | tr -d '\r')"
 if [ -z "$UID_V" ]; then
     driver_verdict FAIL "T3 取不到 verify 的 uid"
@@ -140,13 +140,13 @@ else
     fi
 fi
 
-# ---- T3b · enabled 维度的回滚 ------------------------------------------------
-# enabled 与运行态是两个正交维度: `desired_state=enabled` 只动 enable 符号链接
-# (`~/.config/systemd/user/*.wants/`),不动 ActiveState。回滚必须按 Propose 期
-# `is-enabled` 的观测值恢复该维度 —— 旧实现只按 active_state 发逆动词,单元原本
-# inactive 时发的是 stop(空转),符号链接留在原地,而事务 status 仍报 rolled_back
-# (Daedalusys/daedalus-core#195,已修)。
-# 判据是「回滚前后 is-enabled 完全一致」,不是硬编码某个值 —— 探针不假设起始态。
+# ---- T3b · rollback of the enabled dimension ---------------------------------
+# enabled and active state are two orthogonal dimensions: `desired_state=enabled` only touches the enable symlink
+# (`~/.config/systemd/user/*.wants/`), not ActiveState. Rollback must restore that dimension from the
+# `is-enabled` observation at Propose time -- the old implementation sent inverse verbs only by active_state;
+# for an originally inactive unit it sent stop (a no-op), left the symlink in place, and the tx status still said rolled_back
+# (Daedalusys/daedalus-core#195, fixed).
+# The criterion is "is-enabled identical before and after rollback", not a hard-coded value -- the probe assumes no starting state.
 say "T3b · enabled 维度的回滚(#195)"
 T3B_BEFORE="$(gssh "sudo -iu verify bash -lc 'export XDG_RUNTIME_DIR=/run/user/$UID_V; systemctl --user is-enabled $UNIT'" 2>&1 | tr -d '\r')"
 printf '      is-enabled(回滚前): %s\n' "$T3B_BEFORE" | tee -a "$DRIVER_LOG"
@@ -156,11 +156,11 @@ if [ -z "$T3B_TX" ]; then
 elif [ -z "$T3B_BEFORE" ]; then
     driver_verdict FAIL "T3b 回滚前 is-enabled 观测不到,无法判定 enabled 维度"
 else
-    # apply(enabled) → 观测: 必须是 enabled(证明这一步确实动了 enabled 维度)
+    # apply(enabled) -> observe: must be enabled (proves this step really moved the enabled dimension)
     gssh "sudo -iu verify bash -lc 'export XDG_RUNTIME_DIR=/run/user/$UID_V; /usr/local/bin/daedalus-tx propose $T3B_TX service.set \"{\\\"name\\\":\\\"$UNIT\\\",\\\"desired_state\\\":\\\"enabled\\\"}\" >/dev/null 2>&1; /usr/local/bin/daedalus-tx apply $T3B_TX >/dev/null 2>&1'" >/dev/null 2>&1
     T3B_APPLIED="$(gssh "sudo -iu verify bash -lc 'export XDG_RUNTIME_DIR=/run/user/$UID_V; systemctl --user is-enabled $UNIT'" 2>&1 | tr -d '\r')"
     printf '      is-enabled(apply 后): %s\n' "$T3B_APPLIED" | tee -a "$DRIVER_LOG"
-    # rollback → 观测: 必须回到回滚前的值(符号链接被摘掉)
+    # rollback -> observe: must return to the pre-rollback value (symlink removed)
     gssh "sudo -iu verify bash -lc 'export XDG_RUNTIME_DIR=/run/user/$UID_V; /usr/local/bin/daedalus-tx rollback $T3B_TX >/dev/null 2>&1'" >/dev/null 2>&1
     T3B_AFTER="$(gssh "sudo -iu verify bash -lc 'export XDG_RUNTIME_DIR=/run/user/$UID_V; systemctl --user is-enabled $UNIT'" 2>&1 | tr -d '\r')"
     printf '      is-enabled(rollback 后): %s\n' "$T3B_AFTER" | tee -a "$DRIVER_LOG"
@@ -186,10 +186,10 @@ else
 fi
 
 # ------------------------------------------------------------------------- T5
-# package kind 在 immutable(bootc)节点上**按设计**不可用:atomic 节点的包变更走
-# bootc upgrade(新镜像 + 可回滚),package kind 只适用于 agent 节点(普通发行版)。
-# 拒绝发生在 propose(而不是 dnf 真的跑起来之后),所以这里验的是 propose 的输出:
-# 它必须是清晰边界文案,不是 Python traceback,也不是「先跑了 dnf 再报错」。
+# The package kind is **by design** unavailable on an immutable (bootc) node: package changes on an atomic node go
+# through bootc upgrade (new image + rollback); package kind applies only to agent nodes (normal distros).
+# Rejection happens at propose (not after dnf actually runs), so this checks propose's output:
+# it must be a clear boundary message, not a Python traceback, not "ran dnf first then failed".
 say "T5 · package.set 在 immutable 节点上的失败形态(propose 即拒)"
 T5="$(gssh "T=\$(sudo /usr/local/bin/daedalus-tx begin 2>/dev/null | sed -n 's/.*\"tx_id\":\"\([a-f0-9]\{16\}\)\".*/\1/p'); sudo /usr/local/bin/daedalus-tx propose \$T package.set '{\"name\":\"zsh\",\"desired_state\":\"present\"}' 2>&1 | head -c 700" 2>&1)"
 printf '%s\n' "$T5" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
@@ -202,10 +202,10 @@ else
 fi
 
 # ------------------------------------------------------------------------- T5b
-# policy kind 同样在 immutable(bootc)节点上**按设计**不可用: composefs 只读根使
-# /opt/daedalus/shared/policy.toml 写不进去, 策略真源在镜像内(只读副本);变更只能
-# 走镜像重建 + bootc upgrade(新部署 + bootc rollback)。拒绝发生在 propose,
-# 验的是「清晰边界文案」而不是 traceback,也不是写盘失败后的半截事务。
+# The policy kind is likewise **by design** unavailable on an immutable (bootc) node: the composefs read-only root makes
+# /opt/daedalus/shared/policy.toml unwritable; the policy source of truth lives inside the image (read-only copy); changes can only
+# go through image rebuild + bootc upgrade (new deployment + bootc rollback). Rejection happens at propose,
+# checking for a "clear boundary message" instead of a traceback, and not a half-done transaction after a write failure.
 say "T5b · policy.set 在 immutable 节点上的失败形态(propose 即拒)"
 T5B="$(gssh "T=\$(sudo /usr/local/bin/daedalus-tx begin 2>/dev/null | sed -n 's/.*\"tx_id\":\"\([a-f0-9]\{16\}\)\".*/\1/p'); sudo /usr/local/bin/daedalus-tx propose \$T policy.set '{\"name\":\"probe\",\"desired_state\":\"absent\"}' 2>&1 | head -c 700" 2>&1)"
 printf '%s\n' "$T5B" | sed 's/^/      /' | tee -a "$DRIVER_LOG"

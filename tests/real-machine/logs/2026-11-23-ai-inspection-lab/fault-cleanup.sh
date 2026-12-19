@@ -1,7 +1,7 @@
 #!/bin/bash
-# 撤销 fault-injection.sh 注入的 6 个故障,恢复到注入前状态。
+# Revert the 6 faults injected by fault-injection.sh, restoring the pre-injection state.
 #
-# 用法:./fault-cleanup.sh <port>
+# Usage: ./fault-cleanup.sh <port>
 set -u
 port=${1:?用法: fault-cleanup.sh <port>}
 

@@ -1,5 +1,5 @@
 #!/bin/bash
-# run-round.sh <tag> [binary]  —— 跑一轮巡检并把退出码/邮件数打出来（靶场用）。
+# run-round.sh <tag> [binary]  -- run one patrol round and print the exit code / mail count (for the lab).
 set -uo pipefail
 L=/mnt/cache/tmp/opencode/patrol-lab
 tag=${1:?tag}

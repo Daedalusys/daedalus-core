@@ -1,32 +1,32 @@
 #!/usr/bin/env bash
 # =============================================================================
-# probe-blueprint-ui.sh —— A13:daedalus-blueprint-ui 单元(本地 Web UI)真机证据
+# probe-blueprint-ui.sh -- A13: real-machine evidence for the daedalus-blueprint-ui unit (local Web UI)
 # =============================================================================
-# 证伪什么
-#   core#152 把 `daedalus.blueprint` 的第二种形态(常驻本地 Web UI)合进镜像,
-#   但仓库侧只有**构建期**门禁(tests/build/blueprint-ui-unit.sh 比对单元文本与
-#   drop-in 漂移),没有任何一条真机证据证明:单元真的装进了镜像、真的能起来、
-#   四道防护真的挡得住、沙箱真的落在单元上。构建期门禁过 ≠ 真机上它能听 8787。
+# What it falsifies
+#   core#152 folded `daedalus.blueprint`'s second shape (a resident local Web UI) into the image,
+#   but the repo side only had a **build-time** gate (tests/build/blueprint-ui-unit.sh compares unit text and
+#   drop-in drift), with no real-machine evidence that: the unit is really installed in the image, really starts,
+#   the four protections really hold, and the sandbox really applies to the unit. Build-time gate green != it listens on 8787 on a real machine.
 #
-# 断言链
-#   A13-1 单元文件在镜像里,ExecStart 是 `daedalus-blueprint ui --listen <回环>:8787`
-#         —— 监听 0.0.0.0 等于把「本机运维界面」变成局域网服务,不许;
-#   A13-2 插件二进制认得 `ui` 子命令(输出含 -listen),顺带证明镜像里拉到的
-#         插件 release ≥ v0.5.0(v0.5.0 起才有 ui);
-#   A13-3 systemctl start 后 is-active=active 且 http://127.0.0.1:8787/ = 200;
-#   A13-4 四道防护里的两条在**真单元**上成立:Host: evil.example → 403;
-#         POST /api/apply 不带 X-Daedalus-Ui → 403;
-#   A13-5 沙箱真的落在单元上(DynamicUser / ProtectSystem / NoNewPrivileges /
-#         SystemCallFilter 四项)。
+# Assertion chain
+#   A13-1 unit file is in the image, ExecStart is `daedalus-blueprint ui --listen <loopback>:8787`
+#         -- listening on 0.0.0.0 would turn a local ops UI into a LAN service; not allowed;
+#   A13-2 the plugin binary knows the `ui` subcommand (output contains -listen), which also proves the plugin release pulled into the image
+#         is >= v0.5.0 (ui exists since v0.5.0);
+#   A13-3 after systemctl start, is-active=active and http://127.0.0.1:8787/ = 200;
+#   A13-4 two of the four protections hold on the **real unit**: Host: evil.example -> 403;
+#         POST /api/apply without X-Daedalus-Ui -> 403;
+#   A13-5 the sandbox really applies to the unit (DynamicUser / ProtectSystem / NoNewPrivileges /
+#         SystemCallFilter four items).
 #
-# 边界
-#   * 本探针只起停这一条单元,**不写任何蓝图输出目录**(apply 路径由 A5 覆盖);
-#     结尾一定 stop —— guest 是快照,但不留运行中单元;
-#   * HTTP 客户端:guest 里有 curl 用 curl,没有则用 python3 urllib;两条路径
-#     都必须给出状态码 —— 「403」与「连不上」是两种完全不同的结论,不许混同;
-#   * A13-2 的 `--help` 退出码是 2(Go flag 包行为),**不**据此判失败。
+# Boundaries
+#   * This probe only starts/stops this one unit, **writes to no blueprint output dir** (the apply path is covered by A5);
+#     always stops at the end -- the guest is a snapshot, but do not leave a running unit;
+#   * HTTP client: use curl in the guest if present, else python3 urllib; both paths
+#     must produce a status code -- "403" and "cannot connect" are completely different conclusions, never conflate them;
+#   * A13-2's `--help` exit code is 2 (Go flag package behavior), **not** a failure criterion.
 #
-# 用法: sudo VERIFY_WORK=/tmp/probe-a13 bash tests/real-machine/probe-blueprint-ui.sh
+# Usage: sudo VERIFY_WORK=/tmp/probe-a13 bash tests/real-machine/probe-blueprint-ui.sh
 # =============================================================================
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,17 +45,17 @@ UI_URL="http://${UI_HOST}:${UI_PORT}"
 driver_init
 driver_boot
 
-# gcmd —— 在 guest 里跑一条命令;去掉 CR(ssh 传输偶尔带 \r,会让所有比较落空)。
+# gcmd -- run a command in the guest; strip CR (ssh sometimes sends \r, which makes every comparison fail).
 gcmd() { gssh "$1" 2>&1 | tr -d '\r'; }
 
-# ---------------------------------------------------------------- HTTP 客户端
-# guest 里 curl 由 65-ai-safety 装上,python3 是基础包;两者取其一即可。
+# ---------------------------------------------------------------- HTTP client
+# curl is installed in the guest by 65-ai-safety, python3 is a base package; either one suffices.
 HTTP_CLIENT="$(gcmd 'command -v curl >/dev/null 2>&1 && echo curl || { command -v python3 >/dev/null 2>&1 && echo python3; }')"
 info "guest HTTP 客户端: ${HTTP_CLIENT:-<既无 curl 也无 python3>}"
 
 if [ "$HTTP_CLIENT" = "python3" ]; then
-    # python3 兜底:必须把「403」与「连不上」分开 —— HTTPError 带状态码,
-    # 连接层异常没有;后者如实标 ERR,不许编一个状态码出来。
+    # python3 fallback: must separate "403" from "cannot connect" -- HTTPError carries a status code,
+    # a connection-layer exception does not; the latter is honestly marked ERR, never invent a status code.
     cat > "$DRIVER_WORK/probe-a13-http.py" <<'PYEOF'
 import sys
 import urllib.error
@@ -67,7 +67,7 @@ host = sys.argv[3] if len(sys.argv) > 3 else ""
 
 headers = {}
 if host:
-    # http.client 在请求头里已带 host 时不再自己塞 Host,故这里能覆盖。
+    # http.client does not add its own Host when the request headers already carry one, so this override works.
     headers["Host"] = host
 data = b"" if method == "POST" else None
 req = urllib.request.Request(url, data=data, method=method, headers=headers)
@@ -83,7 +83,7 @@ PYEOF
         || die "HTTP 兜底脚本送进 guest 失败"
 fi
 
-# http_code <url> [method] [host-header] —— 取 HTTP 状态码;连不上返回空串。
+# http_code <url> [method] [host-header] -- fetch the HTTP status code; empty string when unreachable.
 http_code() {
     local url="$1" method="${2:-GET}" hosthdr="${3:-}" out=""
     if [ "$HTTP_CLIENT" = "curl" ]; then
@@ -93,8 +93,8 @@ http_code() {
     elif [ "$HTTP_CLIENT" = "python3" ]; then
         out="$(gcmd "python3 /tmp/probe-a13-http.py '${url}' '${method}' '${hosthdr}' 2>/dev/null")"
     fi
-    # curl 连不上时 -w 照样打印 000:那是「没有响应」,不是状态码,折成空串让
-    # 上层的等待循环继续重试,而不是立刻判成 500 类的失败。
+    # When curl cannot connect, -w still prints 000: that is "no response", not a status code; turn it into an empty string so
+    # the wait loop above keeps retrying instead of immediately failing like a 500.
     printf '%s' "$out" | grep -oE '[0-9]{3}' | head -1 | sed 's/^000$//'
 }
 
@@ -125,15 +125,15 @@ fi
 
 # ---------------------------------------------------------------------- A13-2
 say "A13-2 · 插件二进制认得 ui 子命令(v0.5.0 起才有)"
-# timeout 是必须的:旧版插件不认识 ui,会把 "ui" 当成 stdio MCP 模式跑起来并**卡住**,
-# 不设上限的话这条探针会挂死而不是给出结论。
+# timeout is required: an old plugin does not know ui and treats "ui" as stdio MCP mode and **hangs**;
+# without a limit this probe would hang rather than reach a conclusion.
 HELP_OUT="$(gcmd "timeout 15 $UI_BIN ui --help 2>&1; echo RC=\$?")"
 HELP_RC="$(printf '%s' "$HELP_OUT" | sed -n 's/^RC=//p' | tail -1)"
 HELP_BODY="$(printf '%s' "$HELP_OUT" | sed '/^RC=/d')"
 info "ui --help rc=${HELP_RC:-?} 输出: $(printf '%s' "$HELP_BODY" | tr '\n' ' ' | head -c 300)"
 
 if printf '%s' "$HELP_BODY" | grep -q -- '-listen'; then
-    # --help 的 rc=2 是 Go flag 包行为(ErrHelp),不作失败判据。
+    # --help rc=2 is Go flag package behavior (ErrHelp), not a failure criterion.
     driver_verdict PASS "A13-2 插件二进制认识 ui 子命令(输出含 -listen;--help rc=${HELP_RC:-?},Go flag 包的 ErrHelp 行为,不作失败判据)"
 elif printf '%s' "$HELP_BODY" | grep -qiE 'unknown (command|subcommand)|未知(命令|子命令)'; then
     driver_verdict FAIL "A13-2 插件 release 不认识 ui 子命令 —— 镜像拉到的插件 release 是否 ≥ v0.5.0?: $(printf '%s' "$HELP_BODY" | tr '\n' ' ' | head -c 300)"
@@ -152,7 +152,7 @@ info "systemctl start rc=${START_RC:-?} 输出: $(printf '%s' "$START_BODY" | tr
 ACTIVE="$(gcmd "systemctl is-active daedalus-blueprint-ui")"
 info "is-active: ${ACTIVE:-<空>}"
 
-# 监听是 exec 之后才建立的:起得来不等于马上能连,给它几秒。
+# The listener is only established after exec: starting is not the same as immediately connectable; give it a few seconds.
 CODE=""
 WAITED=0
 while [ "$WAITED" -lt 15 ]; do
@@ -171,16 +171,16 @@ if [ -z "$A13_3_MISS" ]; then
     driver_verdict PASS "A13-3 单元起得来且真的在服务:is-active=active,GET / = 200"
 else
     driver_verdict FAIL "A13-3 单元没真正服务起来:${A13_3_MISS}(start rc=${START_RC:-?},输出: $(printf '%s' "$START_BODY" | tr '\n' ' ' | head -c 300))"
-    # 失败时把 journal 拉出来:「起不来」的原因只有日志里有(namespace 路径缺失
-    # / 端口占用 / 插件二进制起不来,症状完全不同)。
+    # On failure pull the journal: the reason for "will not start" is only in the log (namespace path missing
+    # / port taken / plugin binary fails to start -- completely different symptoms).
     say "A13-3 失败诊断 · systemctl status / journalctl"
     gcmd "sudo systemctl status daedalus-blueprint-ui --no-pager -l 2>&1 | head -25" | sed 's/^/      /'
     gcmd "sudo journalctl -u daedalus-blueprint-ui --no-pager -n 25 2>&1 | tail -25" | sed 's/^/      /'
 fi
 
-# 诊断(只判 NOTE,不改 A13-3 的判定):镜像里若没有单元声明的 ReadWritePaths
-# 目录,systemd 的 mount namespacing 会直接让单元起不来 —— 那与「UI 代码坏了」
-# 是两回事,分开说清楚才不至于把结论归错因。
+# Diagnostics (NOTE only, does not change A13-3's verdict): if the image lacks a ReadWritePaths
+# dir declared by the unit, systemd's mount namespacing makes the unit fail to start directly -- that is different from
+# "UI code is broken"; separate them to avoid attributing the cause wrongly.
 if [ -n "${A13_3_MISS:-}" ]; then
     say "A13-3b · 诊断:补建单元声明的输出目录后再试一次(区分「镜像缺目录」与「UI 起不来」)"
     MISSING="$(gcmd 'for d in /etc/nginx/conf.d /etc/haproxy /etc/postgresql /etc/redis; do [ -d "$d" ] || echo "$d"; done')"
@@ -232,9 +232,9 @@ A13_5_MISS=""
 printf '%s' "$SHOW" | grep -q '^DynamicUser=yes' || A13_5_MISS="${A13_5_MISS} DynamicUser≠yes"
 printf '%s' "$SHOW" | grep -q '^ProtectSystem=strict' || A13_5_MISS="${A13_5_MISS} ProtectSystem≠strict"
 printf '%s' "$SHOW" | grep -q '^NoNewPrivileges=yes' || A13_5_MISS="${A13_5_MISS} NoNewPrivileges≠yes"
-# systemd 会把 @system-service **展开成 syscall 清单**,`systemctl show` 里根本没有
-# 字面量 "@system-service" —— 按字面量断言必然判红(真机第一次跑就栽在这里,而沙箱
-# 其实好好的)。改成两段查:策略里声明了 + 运行时确实生效。
+# systemd **expands @system-service into a syscall list**; `systemctl show` has no
+# literal "@system-service" -- asserting on the literal always turns red (hit on the first real run, while the sandbox
+# was actually fine). Split into two checks: declared in the policy + really in effect at runtime.
 CAT_UNIT="$(gcmd "systemctl cat daedalus-blueprint-ui 2>&1")"
 FILTER="$(printf '%s' "$SHOW" | sed -n 's/^SystemCallFilter=//p')"
 printf '%s' "$CAT_UNIT" | grep -q '@system-service' \
@@ -251,7 +251,7 @@ else
     driver_verdict FAIL "A13-5 沙箱项缺失:${A13_5_MISS}(原始输出见上)"
 fi
 
-# ---------------------------------------------------------------------- 收尾
+# ---------------------------------------------------------------------- teardown
 say "收尾 · 停掉单元(guest 是快照,但不留运行中单元)"
 gcmd "sudo systemctl stop daedalus-blueprint-ui 2>&1; echo RC=\$?" | sed 's/^/      /'
 info "停后 is-active: $(gcmd 'systemctl is-active daedalus-blueprint-ui')"

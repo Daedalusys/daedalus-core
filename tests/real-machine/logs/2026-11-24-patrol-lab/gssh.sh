@@ -1,5 +1,5 @@
 #!/bin/bash
-# gssh.sh <port> <cmd...>  —— 经 Masterwet_Server 跳板连靶场 guest。
+# gssh.sh <port> <cmd...>  -- connect to the lab guest through the Masterwet_Server jump host.
 set -uo pipefail
 port=$1; shift
 LAB=${LAB:-$HOME/daedalus-lab}

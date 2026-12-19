@@ -1,49 +1,49 @@
 #!/usr/bin/env bash
 # =============================================================================
-# bootc-switch-verify.sh —— 真机验证 bootc 部署链: 引导 → switch → rollback
+# bootc-switch-verify.sh -- real-machine verification of the bootc deployment chain: boot -> switch -> rollback
 # =============================================================================
-# 解决什么问题
-#   「原子更新 + 一键回滚」是产品的核心主张,但 `bootc switch` / `bootc rollback`
-#   此前**全仓零覆盖**、任何机器都没跑过一次。bootc-verify.sh 只验到「能引导到
-#   login 提示符」——那只是第一跳;换部署与回滚是第二、三跳。
+# What it solves
+#   "Atomic updates + one-click rollback" is the product's core claim, yet `bootc switch` / `bootc rollback`
+#   had **zero coverage** in the repo and had never run on any machine. bootc-verify.sh only proves "boots to a
+#   login prompt" -- that is the first hop; switching deployments and rolling back are hops two and three.
 #
-# 为什么需要一个专门的 verify 镜像
-#   CI 构建的发布镜像**没有登录凭据**(78-dev-user.sh 是凭据门控的,CI 不传),
-#   而 `bootc switch/rollback` 必须在 guest 内执行 → 必须能登进 guest。
-#   本脚本因此在本地派生一个**一次性**镜像(复刻 78-dev-user.sh 的用户/组/sudoers/
-#   tmpfiles),只用于验证:不推任何 registry、不进发布产物、密码随机且用完即弃。
+# Why a dedicated verify image is needed
+#   CI-built release images carry **no login credentials** (78-dev-user.sh is credential-gated and CI passes none),
+#   while `bootc switch/rollback` must run inside the guest -> we must be able to log in to the guest.
+#   So this script derives a **disposable** image locally (replicating 78-dev-user.sh's user/groups/sudoers/
+#   tmpfiles), only for verification: never pushed to a registry, not a release artifact, random password discarded after use.
 #
-# 为什么不需要 registry
-#   `bootc switch --transport oci-archive <tar>` 可直接从 OCI 归档切换部署
-#   (guest 内实际验证过该 transport 被支持)。切换目标镜像经 `podman save` 打包后
-#   scp 进 guest,全程零凭据、零外部 registry。
+# Why no registry is needed
+#   `bootc switch --transport oci-archive <tar>` can switch deployments directly from an OCI archive
+#   (the transport was verified inside a real guest). The switch target image is packed with `podman save` and
+#   scp'd into the guest: no credentials, no external registry, end to end.
 #
-# 用法(在 x86-64-v3 + KVM 宿主上,需 sudo)
-#   sudo ./bootc-switch-verify.sh                 # 全流程
-#   ./bootc-switch-verify.sh --only-preflight     # 只体检
+# Usage (on an x86-64-v3 + KVM host, needs sudo)
+#   sudo ./bootc-switch-verify.sh                 # full flow
+#   ./bootc-switch-verify.sh --only-preflight     # preflight only
 #   sudo VERIFY_WORK=/tmp/x ./bootc-switch-verify.sh
 #
-# 派生镜像/qcow2/QEMU/SSH 的机制由共享驱动 tests/real-machine/lib/guest-driver.sh
-# 提供(与 tests/real-machine/probe-*.sh 同一套);本脚本只保留 switch/rollback 断言。
+# The derived image/qcow2/QEMU/SSH machinery comes from the shared driver tests/real-machine/lib/guest-driver.sh
+# (same one as tests/real-machine/probe-*.sh); this script keeps only the switch/rollback assertions.
 #
-# 环境变量
-#   VERIFY_WORK          工作目录(默认:$SUDO_USER 家目录下 daedalus-switch-verify)
-#   VERIFY_IMAGE         基准镜像(默认 ghcr.io/daedalusys/daedalus-os:latest)
-#   VERIFY_MEM           引导内存 MiB(默认 4096)
-#   VERIFY_BOOT_TIMEOUT  等待 SSH/重启的单步上限秒数(默认 240)
+# Environment variables
+#   VERIFY_WORK          work dir (default: daedalus-switch-verify under $SUDO_USER's home)
+#   VERIFY_IMAGE         base image (default ghcr.io/daedalusys/daedalus-os:latest)
+#   VERIFY_MEM           boot memory MiB (default 4096)
+#   VERIFY_BOOT_TIMEOUT  per-step ceiling in seconds waiting for SSH/reboot (default 240)
 #
-# 退出码
-#   0  全链通过(引导 → switch 生效 → rollback 复原)
-#   1  验证失败(某一步的期望不成立)
-#   2  前置不满足
-#   3  hostfwd 端口冲突(宿主端口已被占;环境问题,与产物无关,未起 qemu)
+# Exit codes
+#   0  full chain passes (boot -> switch takes effect -> rollback restores)
+#   1  verification failed (a step's expectation did not hold)
+#   2  prerequisite not met
+#   3  hostfwd port conflict (host port already taken; environment issue, unrelated to the artifact, qemu not started)
 # =============================================================================
 set -uo pipefail
 
-# 端口与工作目录的历史默认值由本脚本钉住(探针套件默认 2223/daedalus-guest-driver,
-# 两者互不干扰);派生镜像/qcow2/引导/SSH 全部委托共享驱动。
-# 端口解析与占用探测走共享库:端口被占时要在起 qemu 之前报出来,
-# 否则只会落到「等 SSH 超时」,与「产物引导失败」混成同一个结论。
+# The historical port and work-dir defaults are pinned by this script (the probe suite defaults to 2223/daedalus-guest-driver,
+# the two do not collide); derived image/qcow2/boot/SSH are all delegated to the shared driver.
+# Port resolution and occupancy probing come from the shared lib: a taken port must be reported before qemu starts,
+# otherwise it only surfaces as "waiting for SSH timed out", indistinguishable from "the artifact failed to boot".
 # shellcheck source=/dev/null
 . "$(dirname -- "${BASH_SOURCE[0]}")/lib/ssh-port.sh"
 VERIFY_SSH_PORT="$(ssh_port_resolve 2222)" || exit 2
@@ -52,7 +52,7 @@ _inv="${SUDO_USER:-$USER}"
 _inv_home="$(getent passwd "$_inv" 2>/dev/null | cut -d: -f6)"; [ -n "${_inv_home:-}" ] || _inv_home="$HOME"
 VERIFY_WORK="${VERIFY_WORK:-$_inv_home/daedalus-switch-verify}"
 export VERIFY_WORK
-# 证据文件名是复核者的契约,保持不变(驱动库默认 guest-driver.log)。
+# Evidence file names are a contract with reviewers; keep unchanged (the driver lib default is guest-driver.log).
 export DRIVER_LOG="$VERIFY_WORK/bootc-switch-verify.log"
 # shellcheck source=lib/guest-driver.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/guest-driver.sh"
@@ -71,7 +71,7 @@ WORK="$DRIVER_WORK"
 LOG="$DRIVER_LOG"
 trap driver_cleanup EXIT
 
-# ------------------------------------------------------------------ 前置体检 --
+# ------------------------------------------------------------------ preflight --
 say "Phase 0 · preflight"
 [ "$(uname -m)" = x86_64 ] || { bad "只覆盖 x86_64"; exit 2; }
 miss=""; for f in avx2 bmi1 bmi2 fma movbe xsave; do grep -qw "$f" /proc/cpuinfo || miss="$miss $f"; done
@@ -87,9 +87,9 @@ info "工作目录: $WORK"
 if [ "$ONLY_PREFLIGHT" = 1 ]; then say "只体检模式,停止"; exit 0; fi
 [ "$(id -u)" -eq 0 ] || { bad "需要 root(派生镜像/出 qcow2 都要 rootful podman):请 sudo"; exit 2; }
 
-# ------------------------------------------------------- Phase 1 · 派生镜像 ----
-# 一次性 verify 镜像(复刻 78-dev-user.sh 的组/用户/sudoers/tmpfiles)与 qcow2
-# 全部委托共享驱动:见 tests/real-machine/lib/guest-driver.sh。
+# ------------------------------------------------------- Phase 1 · derived image ----
+# Disposable verify image (replicating 78-dev-user.sh's groups/user/sudoers/tmpfiles) and qcow2
+# are all delegated to the shared driver: see tests/real-machine/lib/guest-driver.sh.
 driver_init
 D1="$DRIVER_IMAGE_BASE"
 VUSER="$DRIVER_USER"
@@ -99,20 +99,20 @@ D2="$DRIVER_IMAGE_TARGET"
 driver_derive "$D1" "$D2" "echo \"switch-target $D2\" > /usr/share/daedalus-verify-marker"
 ok "切换目标镜像就绪: $D2(verify 用户: $VUSER,密码随机)"
 
-# 切换目标的 OCI 归档(scp 进 guest 用)
+# OCI archive of the switch target (for scp into the guest)
 say "Phase 2.1 · 打包切换目标为 OCI 归档"
 ARCHIVE="$WORK/switch-target.tar"
 driver_oci_archive "$D2" "$ARCHIVE"
 
-# ---------------------------------------------------- Phase 3 · 引导 + SSH ----
+# ---------------------------------------------------- Phase 3 · boot + SSH -------
 SERIAL="$DRIVER_SERIAL"
 ADV="$WORK/advice.log"
 advise() { printf '%s\n' "$*" | tee -a "$ADV"; }
 
 say "Phase 3 · 引导 qcow2(可写,允许重启)+ 等 SSH"
-# 端口占用必须先于 qemu 报出来:否则 qemu 起不来只会表现成「等 SSH 超时」,
-# 与「qcow2 引导不起来」混成同一个结论,而真因是宿主端口被别的进程占了。
-# 这里只报不清:共享宿主上同端口的监听者可能是别人的 qemu,不该由本门禁杀掉。
+# Port occupancy must be reported before qemu starts: otherwise qemu failing to start only looks like "waiting for SSH
+# timed out", indistinguishable from "qcow2 will not boot", while the real cause is a host port held by another process.
+# Report only, do not clean: on a shared host the listener on that port may be someone else's qemu; this gate must not kill it.
 ssh_port_guard "$VERIFY_SSH_PORT" || exit 3
 driver_boot
 QCOW2="$DRIVER_QCOW2"
@@ -131,7 +131,7 @@ info "marker(A) : $MARKER_A   期望 ABSENT(基线镜像没有 marker)"
 [ "$MARKER_A" = ABSENT ] || { bad "基线不该有 marker"; exit 1; }
 ok "A 基线符合预期"
 
-# ------------------------------------------------- Phase 5 · switch 到 B ------
+# ------------------------------------------------- Phase 5 · switch to B ------
 say "Phase 5 · scp 切换目标 + bootc switch --apply"
 gssh_scp "$ARCHIVE" "/home/${VUSER}/switch-target.tar" || { bad "scp 归档进 guest 失败"; exit 1; }
 ok "归档已进 guest:/home/${VUSER}/switch-target.tar"
@@ -151,7 +151,7 @@ info "marker(B) : $MARKER_B   期望 PRESENT(切换目标带 marker)"
 [ "$DIGEST_B" != "$DIGEST_A" ] || { bad "switch 前后 digest 相同 —— 没换成"; exit 1; }
 ok "switch 生效: 部署已切到目标镜像,marker 出现"
 
-# ---------------------------------------------- Phase 6 · rollback 回 A -------
+# ---------------------------------------------- Phase 6 · rollback back to A -
 say "Phase 6 · bootc rollback --apply"
 gssh 'sudo bootc rollback --apply' >>"$LOG" 2>&1
 ok "已发起 rollback(--apply 会重启)"
@@ -180,7 +180,7 @@ cat <<EOF
    工作目录      : $WORK
 EOF
 advise "证据:serial-console.log(三次引导)、bootc-switch-verify.log;digest 三段见上。"
-# 收尾:把工作目录(含 600 的 .verify-pass 与 root 建的日志)归还给调用者,
-# 否则 CI 的 upload-artifact 以 runner 用户读会 Permission denied。
+# Teardown: return the work dir (with the mode-600 .verify-pass and root-owned logs) to the caller,
+# otherwise CI's upload-artifact running as the runner user gets Permission denied.
 chown -R "$_owner" "$WORK" 2>/dev/null || true
 exit 0

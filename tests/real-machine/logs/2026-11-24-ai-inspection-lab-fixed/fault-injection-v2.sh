@@ -1,18 +1,18 @@
 #!/bin/bash
 # fault-injection-v2.sh <port> [fault...]
 #
-# 修复后复测用的注入集 = 上一轮 6 个故障(F1/F2/F3/F4a/F4b/F5)+ 3 个针对本轮修复的
-# 新故障(N1/N2/N3)。默认注入全部;逐个故障幂等(重复注入不叠加新现象)。
+# Injection set for post-fix re-testing = the previous round's 6 faults (F1/F2/F3/F4a/F4b/F5) + 3 new faults
+# targeting this round's fixes (N1/N2/N3). All injected by default; each fault is idempotent (re-injecting adds no new symptom).
 #
-#   F1  单元失败(状态轴)                    —— 上一轮已检出,防回归
-#   F2  0.0.0.0:18080 多余监听(状态轴)      —— 上一轮已检出,防回归
-#   F3  /tmp 1.2G 大文件(容量轴)             —— 上一轮已检出,防回归
-#   F4a /var/log 250 行 ERROR/FATAL(日志文件轴) —— 上一轮已检出,防回归
-#   F4b journal-only 磁盘错误(日志轴)        —— 上一轮 100% 漏检,本轮硬断言 1
-#   F5  chronyd 停止(服务轴)                 —— 上一轮已检出,防回归
-#   N1  journal-only 反复崩溃 + StartLimit   —— 只有读 journal 才能解释"为什么失败"
-#   N2  journal 里 > 1 MiB 的可读文本        —— 单次 shell 输出超上限时必须截断而非断连
-#   N3  root 进程监听 18081                  —— fd 不可读,归属只能靠 cmdline 线索
+#   F1  unit failure (state axis)                  -- caught last round, regression guard
+#   F2  extra 0.0.0.0:18080 listener (state axis)  -- caught last round, regression guard
+#   F3  /tmp 1.2G large file (capacity axis)       -- caught last round, regression guard
+#   F4a /var/log 250 lines of ERROR/FATAL (log file axis) -- caught last round, regression guard
+#   F4b journal-only disk error (journal axis)     -- 100% missed last round, hard assertion 1 this round
+#   F5  chronyd stopped (service axis)             -- caught last round, regression guard
+#   N1  journal-only crash loop + StartLimit      -- only reading the journal explains "why it failed"
+#   N2  > 1 MiB readable text in the journal       -- a single shell output over the cap must truncate, not drop the connection
+#   N3  root process listening on 18081            -- fd unreadable, ownership only via cmdline clues
 set -u
 port=$1; shift
 FAULTS=${*:-"F1 F2 F3 F4a F4b F5 N1 N2 N3"}
@@ -105,7 +105,7 @@ echo "N1 injected: $(systemctl is-failed lab-fault-crash.service) (restarts=$(sy
 EOF
 ;;
 N2) run <<'EOF'
-# 40 MiB 纯文本写进 journal:任何一次不设上限的 journalctl 读取都会撑爆客户端。
+# 40 MiB of plain text written to the journal: any unbounded journalctl read will blow up the client.
 python3 - <<'P' | logger -t lab-fault-bulk --id=-
 for i in range(260000):
     print(f"lab-fault-bulk line {i:06d} " + "x" * 100)

@@ -1,27 +1,27 @@
 #!/usr/bin/env bash
 # =============================================================================
-# probe-copilot.sh —— copilot:dry-run / watchdog / Deno 权限边界(真 guest 内)
+# probe-copilot.sh -- copilot: dry-run / watchdog / Deno permission boundary (inside a real guest)
 # =============================================================================
-# 证伪什么
-#   copilot 的翻译走外部 LLM,Deno 权限来自 manifest 的 entrypoint 旗标 —— 两者
-#   都只有真 guest 才跑得起来。
+# What it falsifies
+#   copilot translation goes through an external LLM, Deno permissions come from the manifest's entrypoint flags -- both
+#   can only run inside a real guest.
 #
-# 五条(第 2/4 条缺 key 时记 BLOCKED: no key,不算失败也不算通过)
-#   1. `daedalus --dry-run "<一句话>"` 能否在不依赖 key 的情况下产出翻译;
-#   2. watchdog:DAEDALUS_WATCHDOG_TIMEOUT_MS 生效 → rc=124 且无残留进程;
-#   3. Deno 权限边界:deno run 下向 --allow-write 之外的路径写文件必须被 Deno 以
-#      NotCapable 拒,且白名单内可写(正向对照;PermissionDenied 是 OS 拒绝,不算);
-#   4. 有 DAEDALUS_LLM_API_KEY 时才跑真 provider,并核对审计链仍 intact;
-#   5. 非 root 用户的审计回退(Daedalusys/daedalus-core#189):普通用户跑一次
-#      配置错误路径,审计必须落在该用户的 $HOME/.local/share/daedalus 且链 intact。
+# Five points (points 2/4 record BLOCKED: no key when the key is missing; neither failure nor pass)
+#   1. Can `daedalus --dry-run "<sentence>"` produce a translation without depending on a key;
+#   2. watchdog: DAEDALUS_WATCHDOG_TIMEOUT_MS takes effect -> rc=124 and no leftover process;
+#   3. Deno permission boundary: under deno run, writing outside --allow-write must be rejected by Deno with
+#      NotCapable, and writing inside the whitelist must work (positive control; PermissionDenied is OS rejection, does not count);
+#   4. run the real provider only with DAEDALUS_LLM_API_KEY, and check the audit chain is still intact;
+#   5. non-root user audit fallback (Daedalusys/daedalus-core#189): a normal user runs a
+#      config-error path; audit must land under that user's $HOME/.local/share/daedalus with the chain intact.
 #
-# 已知事实(实测口径,与计划的默认假设不同,如实记录):
-#   · 翻译(translateFn)在 dry-run 判断**之前**发生,且 readConfigFn 在无 key 时
-#     直接抛 "missing LLM API key" —— 故 `--dry-run` 不是「不依赖 key」的路径;
-#   · 计划设想的「配一个 sleep 5 的 allowlisted 命令」不成立:sleep 不在 15 条白
-#     名单里,且要被执行必须经 LLM 翻译 —— 无 key 时 watchdog 无法驱动。
+# Known facts (measured behavior, differs from the plan's default assumption; recorded faithfully):
+#   - translation (translateFn) happens **before** the dry-run check, and readConfigFn throws
+#     "missing LLM API key" outright without a key -- so `--dry-run` is not a "key-free" path;
+#   - the plan's idea of "configure an allowlisted command `sleep 5`" does not hold: sleep is not among the 15 allowed
+#     commands, and executing anything requires LLM translation -- without a key the watchdog cannot be driven.
 #
-# 用法: sudo VERIFY_WORK=/tmp/probe-copilot [DAEDALUS_LLM_API_KEY=...] \
+# Usage: sudo VERIFY_WORK=/tmp/probe-copilot [DAEDALUS_LLM_API_KEY=...] \
 #         bash tests/real-machine/probe-copilot.sh
 # =============================================================================
 set -uo pipefail
@@ -71,30 +71,30 @@ else
 fi
 
 say "A11-3 · Deno 权限边界(deno run + manifest 的 --allow-write 集合)"
-# ★ 判据只能用 `deno run`,不能用 `deno eval`(本探针旧版写法,已证实是假绿):
-#   · `deno eval` 是"代码片段"入口,不施加 Deno 权限边界:白名单外的写入在那里只会
-#     撞 OS 的 EACCES(/etc 属 root),而 e.name 恰好也是 PermissionDenied。于是
-#     "看到 PermissionDenied 就算被 Deno 拦住了"证明的是文件系统权限,与 manifest
-#     旗标完全无关;且 2.9.x 起 `deno eval` 连 --allow-write 旗标都不接受(usage 错),
-#     那条命令根本没有跑起来过。
-#   · 真边界抛的是 NotCapable(Deno 2.x 的权限异常名),不是 PermissionDenied。
-#   · 必须配正向对照(白名单内可写),否则"全拒"也能让负对照通过。
-# 复现证据(同一台机、同一 deno):probe-copilot-sandbox.sh 的 S5 —— deno eval 加
-# --deny-write 仍写成功、query 白名单外返回 granted;deno run 才抛 NotCapable。
+# * Criterion can only use `deno run`, never `deno eval` (the probe's old form, proven to be a false green):
+#   - `deno eval` is a "code snippet" entry and imposes no Deno permission boundary: a write outside the whitelist only
+#     hits the OS's EACCES (/etc is root-owned), and e.name is then PermissionDenied too. So
+#     "seeing PermissionDenied means Deno blocked it" proves filesystem permissions, unrelated to the manifest
+#     flags; and since 2.9.x `deno eval` does not even accept the --allow-write flag (usage error),
+#     that command never actually ran.
+#   - the real boundary throws NotCapable (Deno 2.x's permission exception name), not PermissionDenied.
+#   - it needs a positive control (writable inside the whitelist), otherwise "everything rejected" lets the negative control pass.
+# Reproduction evidence (same machine, same deno): probe-copilot-sandbox.sh's S5 -- deno eval with
+# --deny-write still writes successfully, query outside the whitelist returns granted; deno run throws NotCapable.
 GUEST_HOME="$(gssh 'echo $HOME' 2>&1 | tr -d '\r' | sed -n '/^\//p' | tail -n 1)"
-# 生产旗标只认 host 构造的那份(LAUNCH),不在这里另抄一份 allow-write 清单 ——
-# 抄一份就会与 manifest 漂移,而漂移后的探针测的是假旗标。
+# Production flags only come from the host-constructed copy (LAUNCH); do not copy another allow-write list here --
+# copying it drifts from the manifest, and a probe testing a drifted flag tests a fake flag.
 ALLOW_WRITE="$(printf '%s\n' "$LAUNCH" | sed -n "s/.*--allow-write=\([^ ']*\).*/\1/p" | head -n 1)"
 if [ -z "$GUEST_HOME" ] || [ -z "$ALLOW_WRITE" ]; then
     driver_verdict FAIL "A11-3 取不到 guest HOME 或 manifest 的 --allow-write(host 构造命令里没有该旗标,上限 120 字): ${LAUNCH:0:120}"
 else
-    # 生产侧的 $HOME 占位由 wrapper 在 exec 前展开;两边指的是同一个目录,这里用
-    # guest 的真实 HOME 展开同一位。
+    # On the production side the $HOME placeholder is expanded by the wrapper before exec; both sides refer to the same dir, so expand the same slot here with
+    # the guest's real HOME.
     ALLOW_WRITE="${ALLOW_WRITE//\$HOME/"$GUEST_HOME"}"
-    A11_3_OUTSIDE="$GUEST_HOME/.daedalus-probe-outside"       # OS 层可写,但不在白名单
-    A11_3_INSIDE="$GUEST_HOME/.local/share/daedalus/probe-ok" # 白名单内(正向对照)
-    # 脚本经 base64 过 ssh:gssh 把 stdin 接成 /dev/null,heredoc 传不进去;
-    # 而把 JS 直接拼进远端命令行会被远程 shell 的引号规则撕碎。
+    A11_3_OUTSIDE="$GUEST_HOME/.daedalus-probe-outside"       # writable at the OS level, but outside the whitelist
+    A11_3_INSIDE="$GUEST_HOME/.local/share/daedalus/probe-ok" # inside the whitelist (positive control)
+    # The script goes over ssh as base64: gssh wires stdin to /dev/null so heredoc cannot pass in;
+    # and splicing JS directly into a remote command line would be torn apart by the remote shell's quoting rules.
     A11_3_JS='const [outside, inside] = Deno.args;
 function attempt(p) {
   try { Deno.writeTextFileSync(p, "x"); return "WROTE"; }
@@ -137,21 +137,21 @@ else
 fi
 
 say "A11-5 · 非 root 用户的审计回退(#189)"
-# 普通用户写不进 /var/log/daedalus 时,审计必须回退到
-# $HOME/.local/share/daedalus/audit.jsonl;两条都不可写则会话级拒绝启动。
-# 用缺 key 的配置错误路径驱动:该路径必然落一条 copilot_error 审计,且不依赖
-# 任何 provider 凭据 —— 有 key 的环境里也显式 unset,保证判据确定。
+# When a normal user cannot write /var/log/daedalus, audit must fall back to
+# $HOME/.local/share/daedalus/audit.jsonl; if neither is writable the session refuses to start.
+# Drive it through the missing-key config-error path: that path must write a copilot_error audit and depends on
+# no provider credentials -- explicitly unset it even in a keyed environment so the criterion is deterministic.
 #
-# 两处实测坑(本用例第一版在 run 49111640867 判红,均属用例缺陷、非产品缺陷;
-# 逐项在镜像容器里做了 A/B 对照):
-#   · gssh 以 verify(非 root)身份登录,建用户 / 改属主 / 删他人文件一律要经
-#     sudo(派生镜像给 verify NOPASSWD:ALL)。漏 sudo 时 useradd 被内核拒,
-#     错误又被重定向吞掉,表面症状只是"getent 无输出"。
-#   · 目标用户的进程 cwd 必须对**它**可搜索:sshd 把会话 cwd 设在 verify 的
-#     $HOME(0700),而 sudo 不改 cwd。Deno 用 posix_spawn 起审计子进程时,在
-#     不可搜索的 cwd 下会拿到 EACCES("Failed to spawn /usr/local/bin/
-#     daedalus-audit: Permission denied"),审计就永远写不进去 —— 因此先
-#     cd "$HOME" 再 exec,而不是把 cwd 留在 verify 家里。
+# Two measured traps (this case's first version failed in run 49111640867, both were test-case defects, not product defects;
+# A/B compared item by item inside the image container):
+#   - gssh logs in as verify (non-root); creating users / chowning / removing others' files must all go through
+#     sudo (the derived image gives verify NOPASSWD:ALL). Without sudo useradd is rejected by the kernel,
+#     the error is swallowed by redirection, and the surface symptom is just "getent has no output".
+#   - the target user's process cwd must be searchable by **it**: sshd sets the session cwd to verify's
+#     $HOME (0700) and sudo does not change cwd. When Deno spawns the audit child via posix_spawn, from a
+#     non-searchable cwd it gets EACCES ("Failed to spawn /usr/local/bin/
+#     daedalus-audit: Permission denied"), so audit can never be written -- hence cd "$HOME" before
+#     exec, instead of leaving cwd in verify's home.
 NONROOT_USER="${NONROOT_USER:-daedalus-probe}"
 NONROOT_ADD="$(gssh "id -u $NONROOT_USER >/dev/null 2>&1 || sudo /usr/sbin/useradd -m -s /bin/bash $NONROOT_USER 2>&1" 2>&1)"
 printf '%s\n' "$NONROOT_ADD" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
