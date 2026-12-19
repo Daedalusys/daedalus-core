@@ -1,3 +1,6 @@
+# Union of the two scan shapes until the sdk pin moves past the split:
+# CI checks out daedalus-sdk at the pinned tag, local dev uses sdk main.
+# Entries only seen in one tree turn stale (warning) in the other.
 daedalus-agent/.github/workflows/add-to-project.yml	10
 daedalus-agent/.github/workflows/ci.yml	23
 daedalus-agent/.github/workflows/release.yml	41
@@ -26,7 +29,9 @@ daedalus-agent/internal/exec/exec.go	90
 daedalus-agent/internal/exec/exec_test.go	8
 daedalus-agent/internal/exec/file.go	26
 daedalus-agent/internal/exec/file_test.go	9
-daedalus-agent/internal/exec/handle.go	111
+daedalus-agent/internal/exec/handle.go	41
+daedalus-agent/internal/exec/handle_apt.go	28
+daedalus-agent/internal/exec/handle_dnf.go	42
 daedalus-agent/internal/exec/handle_test.go	46
 daedalus-agent/internal/exec/landing.go	63
 daedalus-agent/internal/exec/landing_test.go	26
@@ -46,7 +51,8 @@ daedalus-agent/internal/rollback/copy.go	31
 daedalus-agent/internal/rollback/copy_test.go	7
 daedalus-agent/internal/rollback/lvm.go	17
 daedalus-agent/internal/rollback/package_manager_real_test.go	14
-daedalus-agent/internal/rollback/plan.go	116
+daedalus-agent/internal/rollback/plan.go	49
+daedalus-agent/internal/rollback/plan_apt.go	67
 daedalus-agent/internal/rollback/plan_test.go	59
 daedalus-agent/internal/rollback/point.go	19
 daedalus-agent/internal/rollback/point_test.go	7
@@ -58,7 +64,9 @@ daedalus-agent/internal/rollback/snapper.go	16
 daedalus-agent/internal/rollback/snapper_test.go	10
 daedalus-agent/internal/rollback/token.go	26
 daedalus-agent/internal/rollback/token_test.go	9
-daedalus-agent/internal/rollback/tree.go	79
+daedalus-agent/internal/rollback/tree.go	49
+daedalus-agent/internal/rollback/tree_gc.go	14
+daedalus-agent/internal/rollback/tree_restore.go	16
 daedalus-agent/internal/rollback/tree_test.go	23
 daedalus-agent/internal/rpc/agent_service.go	91
 daedalus-agent/internal/rpc/apply_intent.go	54
@@ -91,7 +99,9 @@ daedalus-agent/internal/toolcall/policy.go	15
 daedalus-agent/internal/toolcall/toolcall.go	66
 daedalus-agent/internal/toolcall/toolcall_test.go	10
 daedalus-agent/internal/tx/local.go	90
-daedalus-agent/internal/tx/local_test.go	53
+daedalus-agent/internal/tx/local_exec_test.go	23
+daedalus-agent/internal/tx/local_test.go	19
+daedalus-agent/internal/tx/local_tree_test.go	11
 daedalus-agent/scripts/check-release-assets-test.sh	33
 daedalus-agent/scripts/check-release-assets.sh	26
 daedalus-agent/scripts/install_test.sh	2
@@ -391,11 +401,15 @@ daedalus-plugins/blueprint/cmd/daedalus-blueprint/state.go	50
 daedalus-plugins/blueprint/cmd/daedalus-blueprint/status_tool.go	38
 daedalus-plugins/blueprint/cmd/daedalus-blueprint/status_tool_test.go	29
 daedalus-plugins/blueprint/cmd/daedalus-blueprint/tools.go	5
-daedalus-plugins/blueprint/cmd/daedalus-blueprint/ui.go	128
+daedalus-plugins/blueprint/cmd/daedalus-blueprint/ui.go	60
 daedalus-plugins/blueprint/cmd/daedalus-blueprint/ui_apply_test.go	19
+daedalus-plugins/blueprint/cmd/daedalus-blueprint/ui_diff.go	18
+daedalus-plugins/blueprint/cmd/daedalus-blueprint/ui_forms.go	11
+daedalus-plugins/blueprint/cmd/daedalus-blueprint/ui_handlers.go	39
 daedalus-plugins/blueprint/cmd/daedalus-blueprint/ui_test.go	47
 daedalus-plugins/diskclean/cmd/daedalus-diskclean/audit.go	15
-daedalus-plugins/diskclean/cmd/daedalus-diskclean/main.go	47
+daedalus-plugins/diskclean/cmd/daedalus-diskclean/main.go	43
+daedalus-plugins/diskclean/cmd/daedalus-diskclean/main_scan.go	4
 daedalus-plugins/diskclean/cmd/daedalus-diskclean/main_test.go	26
 daedalus-plugins/dupe/cmd/daedalus-dupe/audit.go	11
 daedalus-plugins/dupe/cmd/daedalus-dupe/main.go	73
@@ -405,7 +419,8 @@ daedalus-plugins/fs/cmd/daedalus-fs/guard_test.go	10
 daedalus-plugins/fs/cmd/daedalus-fs/main.go	69
 daedalus-plugins/fs/cmd/daedalus-fs/main_test.go	39
 daedalus-plugins/organize/cmd/daedalus-organize/audit.go	15
-daedalus-plugins/organize/cmd/daedalus-organize/main.go	59
+daedalus-plugins/organize/cmd/daedalus-organize/main.go	50
+daedalus-plugins/organize/cmd/daedalus-organize/main_scan.go	9
 daedalus-plugins/organize/cmd/daedalus-organize/main_test.go	27
 daedalus-plugins/organize/internal/classify/classify.go	12
 daedalus-plugins/organize/internal/classify/classify_test.go	3
@@ -489,7 +504,8 @@ daedalus-plugins/tx/cmd/daedalus-tx-mcp/rollback_kinds_test.go	7
 daedalus-plugins/tx/cmd/daedalus-tx-mcp/server_test.go	14
 daedalus-plugins/tx/cmd/daedalus-tx-mcp/startup_test.go	4
 daedalus-plugins/tx/cmd/daedalus-tx-mcp/tools.go	21
-daedalus-plugins/tx/cmd/daedalus-tx-mcp/tools_apply_test.go	66
+daedalus-plugins/tx/cmd/daedalus-tx-mcp/tools_apply_fixture_test.go	22
+daedalus-plugins/tx/cmd/daedalus-tx-mcp/tools_apply_test.go	44
 daedalus-plugins/tx/cmd/daedalus-tx-mcp/tools_read_test.go	31
 daedalus-sdk/.github/dependabot.yml	18
 daedalus-sdk/.github/workflows/add-to-project.yml	10
@@ -581,9 +597,19 @@ daedalus-sdk/plugin/verify_dir_test.go	17
 daedalus-sdk/plugin/verify_test.go	13
 daedalus-sdk/plugin/verify_zipslip_test.go	10
 daedalus-sdk/policy/policy.go	137
+daedalus-sdk/policy/policy_audit_state_test.go	4
+daedalus-sdk/policy/policy_commands_test.go	5
+daedalus-sdk/policy/policy_default_test.go	18
+daedalus-sdk/policy/policy_drift_test.go	12
+daedalus-sdk/policy/policy_fixtures_test.go	4
+daedalus-sdk/policy/policy_fleet_test.go	15
 daedalus-sdk/policy/policy_inject_test.go	12
+daedalus-sdk/policy/policy_load_test.go	19
 daedalus-sdk/policy/policy_output_limits_test.go	7
+daedalus-sdk/policy/policy_ownership_test.go	2
 daedalus-sdk/policy/policy_path_discovery_test.go	29
+daedalus-sdk/policy/policy_resolve_path_test.go	12
+daedalus-sdk/policy/policy_sections_test.go	25
 daedalus-sdk/policy/policy_test.go	116
 daedalus-sdk/proto/agent/v1/agent_proto_test.go	13
 daedalus-sdk/secretprovider/secretprovider.go	47
