@@ -377,6 +377,13 @@ jobs:
           # artifact」意味着 1.27 GB 走 Azure blob CDN(实测 ~60 KB/s,一条挂死的
           # 连接能把 180 分钟的 job 预算烧光 —— 2026-12-15 实测)。
           bash tests/ci/kvm-qcow2-source-test.sh
+          # 证据上传的「两步形态」门禁:第一次失败让出来、重试用 overwrite: true
+          # 覆盖同名 artifact、且重试那一步自己**不许** continue-on-error ——
+          # 否则等于把一次抖动换成一次静默的证据丢失(2026-12-18 实测
+          # `Failed to FinalizeArtifact: Unable to make request: ECONNRESET`
+          # 让整条自托管腿变红)。守门自己的判定逻辑先自检一遍。
+          bash tests/ci/artifact-upload-retry-test.sh --selftest
+          bash tests/ci/artifact-upload-retry-test.sh
 
       - name: Workflow hygiene gate (cross-repo credential invariants)
         # 四仓 workflow 的 persist-credentials / cache / SHA 钉版不变式集中在此守门:
@@ -811,6 +818,23 @@ jobs:
           RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
         run: |
           set -euo pipefail
+          # gh 的调用要能扛住瞬时断流:2026-12-18 实测,ISO 晋级步的
+          # `gh release upload` 在它自己的前置 GET(releases/tags/<tag>)上就报了
+          # `Get "https://api.github.com/...": EOF` —— 一次抖动让整条出货腿变红,
+          # 而那一刻网络并没有真的坏。两条发布腿的 gh 调用同型,这里一并套上。
+          # net_retry 给每次调用「有界超时 + 有限次重试」:
+          # 失败仍然是失败(判据一个字没改),只是不再被一次抖动带走。
+          . tests/real-machine/lib/net-retry.sh
+          # 元数据类调用(查 Release / 查 commit / 建 Release / 取校验和)都是小请求,
+          # 失败多为瞬断:单次 60s、最多 3 次。
+          GH_META_TIMEOUT=60
+          GH_META_ATTEMPTS=3
+          # 上传是 1.3GB 级的大件(实测 195s 传完):单次预算给到 25 分钟,免得慢链路
+          # 被砍;最多 2 次(一次瞬断重传即可)。--clobber 保证重试幂等。
+          GH_UPLOAD_TIMEOUT=1500
+          GH_UPLOAD_ATTEMPTS=2
+          gh_meta() { net_retry "$GH_META_TIMEOUT" "$GH_META_ATTEMPTS" gh "$@"; }
+          gh_big()  { net_retry "$GH_UPLOAD_TIMEOUT" "$GH_UPLOAD_ATTEMPTS" gh "$@"; }
           tag="${RELEASE_TAG:-$(git rev-parse --short=12 HEAD)}"
           # 晋级的就是本 job 刚构建的那一份($GITHUB_WORKSPACE/output/qcow2 之下,
           # 与上方 artifact 上传同源),**不重新构建** —— 被验证的产物与被发布的
@@ -836,8 +860,11 @@ jobs:
           # 分支当时的头上,于是"货"与 tag 未必对得上。
           # Release 已存在时必须确认它指向的就是本 run 的 commit —— 绝不在"指向
           # 别人的 commit 的 Release"上补资产,那会造出跨 commit 的混合发布。
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            existing="$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha || true)"
+          # 断言一个字没改:view 重试的是**同一条命令**,重试用尽后的退出码与
+          # 原先一样落到「不存在」分支。代价是「确实不存在」时会多等 2 次 sleep
+          # (约 4s) —— 换的是瞬时 EOF 不至于被误判成「不存在」而白跑一次 create。
+          if gh_meta release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            existing="$(gh_meta api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha || true)"
             if [ -z "$existing" ]; then
               echo "ERROR: Release $tag 已存在,却读不回它指向的 commit,拒绝在上面补资产" >&2
               exit 1
@@ -850,8 +877,8 @@ jobs:
           else
             # 另一条腿可能在同一瞬间建同一个 tag:建失败但 Release 已存在,即视为成功
             # (幂等),否则两条腿会因竞态随机红一条。
-            gh release create "$tag" --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --title "$tag" --notes "daedalus-os $tag" \
-              || gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            gh_meta release create "$tag" --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --title "$tag" --notes "daedalus-os $tag" \
+              || gh_meta release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
               || { echo "ERROR: 创建 Release $tag 失败" >&2; exit 1; }
           fi
           # 校验和随资产同源产出:从**即将上传的那一份字节**现算,不事后补、不手工传。
@@ -860,12 +887,19 @@ jobs:
           # 0.1 MB/s,加速站 1.3–1.9 MB/s 且字节一致 —— 前提是有校验和)。
           # 先取回已有的 SHA256SUMS 再追加本腿这一行:一份文件描述本次发布的全部
           # 资产,ISO 腿若也晋级,两边各加一行而不是互相覆盖。
+          #
+          # --clobber 不是可选项:重试时上一次尝试可能已经把文件写了一半,
+          # 不给 --clobber 的话 gh release download 会说「already exists」直接
+          # 失败(实测 cli/cli 的 download 默认拒绝覆盖已有文件),重试等于白做;
+          # 给了才会先截断再重下,半截内容不会被当成别人那一行留下。
           sums="$stagedir/SHA256SUMS"
-          gh release download "$tag" --pattern SHA256SUMS --dir "$stagedir" \
+          gh_meta release download "$tag" --pattern SHA256SUMS --dir "$stagedir" --clobber \
               --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || rm -f "$sums"
           ( cd "$stagedir" && sha256sum "$name" >> SHA256SUMS )
-          # --clobber:同一 ref 重跑 workflow 时覆盖同名资产,而不是报 already exists 变红
-          gh release upload "$tag" "$staged" "$sums" --clobber --repo "$GITHUB_REPOSITORY"
+          # --clobber:同一 ref 重跑 workflow 时覆盖同名资产,而不是报 already exists 变红;
+          # 上传本身也一样 —— 第一次传到一半断了(2026-12-18 实测的 EOF 就在这一步
+          # 的前置 GET 上),重传前旧资产被删掉,所以重试是幂等的。
+          gh_big release upload "$tag" "$staged" "$sums" --clobber --repo "$GITHUB_REPOSITORY"
           echo "已晋级 Release 资产: $name + SHA256SUMS"
           cat "$sums"
 
@@ -1034,7 +1068,15 @@ jobs:
         # 引导失败时证据照样回传:串口日志是排查 panic 的唯一线索。
         # 前置就失败时目录可能压根没建出来,所以用 warn 而不是 error——
         # 「证据上传」不该变成第二个失败源。
+        #
+        # 证据走 blob.core.windows.net:2026-12-18 实测在这里报过
+        # `Failed to FinalizeArtifact: Unable to make request: ECONNRESET`
+        # (run 50308745724)—— 一次传输层抖动让整条腿变红,而那一刻网络并没有
+        # 真的坏。upload-artifact 没有 retry 输入,能给的只有「再来一次」:
+        # 故第一次失败让出来(continue-on-error),由下面第二步重传。
         if: always()
+        id: upload-kvm-evidence
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deploy-verify-kvm-evidence
@@ -1042,6 +1084,20 @@ jobs:
           path: ${{ github.workspace }}/verify-out-${{ github.run_id }}/evidence
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Upload boot evidence (retry)
+        # 只在第一次失败时跑:overwrite: true 让同名 artifact 先删再传(第一次可能
+        # 已经在服务端建了半个 artifact,不清掉重传会撞 already exists)。
+        # 这一步**不加** continue-on-error —— 真的传不上去就该判红:否则等于把
+        # 一次抖动换成一次静默的证据丢失(更糟的是没人知道证据没了)。
+        if: always() && steps.upload-kvm-evidence.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deploy-verify-kvm-evidence
+          path: ${{ github.workspace }}/verify-out-${{ github.run_id }}/evidence
+          if-no-files-found: warn
+          retention-days: 30
+          overwrite: true
 
       - name: Prune stale verify work dirs
         # runner 是持久化的:按 run 隔离的目录每次留下 ~1.3GB,不清理会把盘吃满,
@@ -1149,7 +1205,14 @@ jobs:
 
       - name: Upload switch/rollback evidence
         # 失败时证据照样回传:三次引导的串口日志 + 完整日志是唯一线索。
+        #
+        # 证据走 blob.core.windows.net:2026-12-18 实测在别的腿的同一步骤上报过
+        # `Failed to FinalizeArtifact: Unable to make request: ECONNRESET` ——
+        # 一次传输层抖动让整条腿变红。upload-artifact 没有 retry 输入,能给的
+        # 只有「再来一次」:第一次失败让出来,由下面第二步重传。
         if: always()
+        id: upload-switch-evidence
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deploy-verify-bootc-switch-evidence
@@ -1157,6 +1220,18 @@ jobs:
           path: ${{ github.workspace }}/switch-verify-${{ github.run_id }}/evidence
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Upload switch/rollback evidence (retry)
+        # 只在第一次失败时跑;overwrite: true 先删同名 artifact 再传。
+        # 这一步**不加** continue-on-error —— 真失败仍判红(证据缺失必须有人看见)。
+        if: always() && steps.upload-switch-evidence.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deploy-verify-bootc-switch-evidence
+          path: ${{ github.workspace }}/switch-verify-${{ github.run_id }}/evidence
+          if-no-files-found: warn
+          retention-days: 30
+          overwrite: true
 
       - name: Prune stale switch-verify work dirs
         # 同 deploy-verify-kvm 的理由:runner 持久化,每次 run 留下 ~1.3GB。
@@ -1291,7 +1366,14 @@ jobs:
 
       - name: Upload ISO verify evidence
         # 失败时证据照样回传:串口日志是判断「引导到哪一步」的唯一线索。
+        #
+        # 证据走 blob.core.windows.net:2026-12-18 实测在自托管腿的这一类上传步上
+        # 报过 `Failed to FinalizeArtifact: Unable to make request: ECONNRESET`
+        # —— 一次传输层抖动让整条腿变红。upload-artifact 没有 retry 输入,能给的
+        # 只有「再来一次」:第一次失败让出来,由下面第二步重传。
         if: always()
+        id: upload-iso-evidence
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deploy-verify-iso-evidence
@@ -1299,6 +1381,18 @@ jobs:
           path: ${{ github.workspace }}/iso-verify-${{ github.run_id }}/evidence
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Upload ISO verify evidence (retry)
+        # 只在第一次失败时跑;overwrite: true 先删同名 artifact 再传。
+        # 这一步**不加** continue-on-error —— 真失败仍判红(证据缺失必须有人看见)。
+        if: always() && steps.upload-iso-evidence.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deploy-verify-iso-evidence
+          path: ${{ github.workspace }}/iso-verify-${{ github.run_id }}/evidence
+          if-no-files-found: warn
+          retention-days: 30
+          overwrite: true
 
       - name: Promote ISO to GitHub Release
         # 与 build-qcow2 那条腿同型:只对出货档上传,提权只在 job 内、只在出货 ref 上。
@@ -1315,6 +1409,21 @@ jobs:
           VERIFY_WORK: ${{ github.workspace }}/iso-verify-${{ github.run_id }}
         run: |
           set -euo pipefail
+          # 同 build-qcow2 那条腿:gh 的调用要能扛住瞬时断流。2026-12-18 实测的
+          # EOF 就落在这一条腿的 `gh release upload` 上(它自己的前置 GET
+          # releases/tags/<tag> 上报 `Get "https://api.github.com/...": EOF`),
+          # 一次抖动让整条出货腿变红,而那一刻网络并没有真的坏。
+          . tests/real-machine/lib/net-retry.sh
+          # 元数据类调用(查 Release / 查 commit / 建 Release / 取校验和)都是小请求,
+          # 失败多为瞬断:单次 60s、最多 3 次。
+          GH_META_TIMEOUT=60
+          GH_META_ATTEMPTS=3
+          # 上传是 1.46GB 级的大件(实测约 195s 传完):单次预算给到 25 分钟,免得慢
+          # 链路被砍;最多 2 次(一次瞬断重传即可)。--clobber 保证重试幂等。
+          GH_UPLOAD_TIMEOUT=1500
+          GH_UPLOAD_ATTEMPTS=2
+          gh_meta() { net_retry "$GH_META_TIMEOUT" "$GH_META_ATTEMPTS" gh "$@"; }
+          gh_big()  { net_retry "$GH_UPLOAD_TIMEOUT" "$GH_UPLOAD_ATTEMPTS" gh "$@"; }
           tag="${RELEASE_TAG:-$(git rev-parse --short=12 HEAD)}"
           # 判定闸:只有 INSTALLED_LOGIN(装机链完整验过)的 ISO 才许当用户资产发出去。
           # BLOCKED_EXTERNAL(装机因外部网络未完成)/ LIVE_OK(没装)都不发 ——
@@ -1349,8 +1458,8 @@ jobs:
           ln "$iso" "$staged" 2>/dev/null || cp "$iso" "$staged"
           trap 'rm -f "$staged" "$stagedir/SHA256SUMS"' EXIT
           # Release 已存在时必须确认它指向的就是本 run 的 commit(理由见 qcow2 那条腿)。
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            existing="$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha || true)"
+          if gh_meta release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            existing="$(gh_meta api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha || true)"
             if [ -z "$existing" ]; then
               echo "ERROR: Release $tag 已存在,却读不回它指向的 commit,拒绝在上面补资产" >&2
               exit 1
@@ -1361,18 +1470,20 @@ jobs:
             fi
             echo "Release $tag 已存在且指向本 run 的 commit:只补同名资产"
           else
-            gh release create "$tag" --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --title "$tag" --notes "daedalus-os $tag" \
-              || gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            gh_meta release create "$tag" --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --title "$tag" --notes "daedalus-os $tag" \
+              || gh_meta release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
               || { echo "ERROR: 创建 Release $tag 失败" >&2; exit 1; }
           fi
           # 校验和与 qcow2 腿同一套规则(追加而非覆盖):ISO 若真的晋级,
-          # 它和 qcow2 各占 SHA256SUMS 的一行。
+          # 它和 qcow2 各占 SHA256SUMS 的一行。--clobber 的理由同 qcow2 那条腿
+          # (重试时上一次可能写了一半,不给它 gh 会报 already exists 白费一次重试)。
           sums="$stagedir/SHA256SUMS"
-          gh release download "$tag" --pattern SHA256SUMS --dir "$stagedir" \
+          gh_meta release download "$tag" --pattern SHA256SUMS --dir "$stagedir" --clobber \
               --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || rm -f "$sums"
           ( cd "$stagedir" && sha256sum "$name" >> SHA256SUMS )
-          # --clobber:同一 ref 重跑 workflow 时覆盖同名资产,而不是报 already exists 变红
-          gh release upload "$tag" "$staged" "$sums" --clobber --repo "$GITHUB_REPOSITORY"
+          # --clobber:同一 ref 重跑 workflow 时覆盖同名资产,而不是报 already exists 变红;
+          # 重传前旧资产会被删掉,所以一次瞬断后的重试是幂等的。
+          gh_big release upload "$tag" "$staged" "$sums" --clobber --repo "$GITHUB_REPOSITORY"
           echo "已晋级 Release 资产: $name + SHA256SUMS"
 
       - name: Prune stale iso-verify work dirs
@@ -1496,7 +1607,15 @@ jobs:
 
       - name: Upload guest probe evidence
         # 失败时证据照样回传:每条探针的驱动日志与 guest 内原始输出是唯一线索。
+        #
+        # 2026-12-18 实测(run 50308745724)就是这一步红的:
+        # `Failed to FinalizeArtifact: Unable to make request: ECONNRESET`
+        # —— 一次传输层抖动让整条腿变红,而那一刻网络并没有真的坏。
+        # upload-artifact 没有 retry 输入,能给的只有「再来一次」:
+        # 第一次失败让出来,由下面第二步重传。
         if: always()
+        id: upload-guest-probe-evidence
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deploy-verify-guest-probes-evidence
@@ -1504,6 +1623,20 @@ jobs:
           path: ${{ github.workspace }}/guest-probes-${{ github.run_id }}/evidence
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Upload guest probe evidence (retry)
+        # 只在第一次失败时跑;overwrite: true 先删同名 artifact 再传(第一次可能
+        # 已经在服务端建了半个 artifact)。
+        # 这一步**不加** continue-on-error —— 真失败仍判红:证据缺失必须有人看见,
+        # 否则等于把一次抖动换成一次静默的证据丢失。
+        if: always() && steps.upload-guest-probe-evidence.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deploy-verify-guest-probes-evidence
+          path: ${{ github.workspace }}/guest-probes-${{ github.run_id }}/evidence
+          if-no-files-found: warn
+          retention-days: 30
+          overwrite: true
 
       - name: Prune stale guest-probes work dirs
         # 同 deploy-verify-kvm 的理由:runner 持久化,每次 run 留下 ~1.3GB。
