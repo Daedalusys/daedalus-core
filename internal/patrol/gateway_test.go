@@ -1,9 +1,10 @@
 package patrol_test
 
-// 本文件钉住网关的信任核心:report_finding 的三道硬校验(清单内 item_id、
-// 合法 severity、证据是工具返回原文的子串)与节点工具调用失败的如实回报。
-// 所有断言都走真实的 MCP 客户端与 Streamable HTTP 连接,不直接调 handler 内部函数 ——
-// 校验一旦只存在于单元测试里,线上那条路就没人钉。
+// This file pins the gateway's trust core: the three hard checks on report_finding (item_id in
+// checklist, valid severity, evidence is a substring of tool output) and faithful error reporting
+// for failed node tool calls. All assertions go through a real MCP client and Streamable HTTP
+// connection, never by calling handler internals directly — checks that exist only in unit tests
+// leave the production path unpinned.
 
 import (
 	"context"
@@ -25,13 +26,14 @@ import (
 	"github.com/Daedalusys/daedalus-core/internal/patrol"
 )
 
-// 装配缝的编译期钉子:巡检二进制把 *fleet.ToolCaller 直接交给网关,不需要适配层。
+// Compile-time pin for the wiring seam: the patrol binary hands *fleet.ToolCaller straight to the gateway with no adapter layer.
 var _ patrol.Fleet = (*fleet.ToolCaller)(nil)
 
 const testNode = "lab-a"
 
-// shellToolDesc 造一条节点自报的只读工具;真实链路上「白名单 ∩ ReadOnlyHint」由
-// 节点侧判定,网关只照单全收,所以夹具里也必须带 ReadOnly 才符合语义。
+// shellToolDesc builds a node-declared read-only tool; on the real link "allowlist ∩ ReadOnlyHint"
+// is decided on the node side and the gateway takes it as given, so the fixture must also carry
+// ReadOnly to match semantics.
 func shellToolDesc() agentv1.ToolDescriptor {
 	return agentv1.ToolDescriptor{
 		PluginId:        "daedalus.shell",
@@ -42,7 +44,7 @@ func shellToolDesc() agentv1.ToolDescriptor {
 	}
 }
 
-// testItems 是本轮清单;三项同名不同 id,便于 severity 表驱动复用同一个网关。
+// testItems is this round's checklist; three items with distinct ids make it reusable across the severity table-driven test on one gateway.
 var testItems = []patrol.Item{
 	{ID: "disk-health", Prompt: "看根分区余量", Severity: patrol.SeverityWarning},
 	{ID: "service-failed", Prompt: "看失败的单元", Severity: patrol.SeverityWarning},
@@ -53,7 +55,7 @@ type fakeCall struct {
 	nodeID, pluginID, toolName, arguments string
 }
 
-// fakeFleet 记录每次调用的参数,便于断言「参数原样透传」。
+// fakeFleet records each call's arguments so tests can assert "arguments pass through verbatim".
 type fakeFleet struct {
 	mu      sync.Mutex
 	tools   []agentv1.ToolDescriptor
@@ -90,8 +92,8 @@ func (f *fakeFleet) lastCall(t *testing.T) fakeCall {
 	return f.calls[len(f.calls)-1]
 }
 
-// memSink 是发现收集器;"没有新增 finding" 是硬校验失败时唯一有意义的断言。
-// delay 用来放大「两个 Append 同时在写」的窗口,maxParallel 就是网关串行化契约的探针。
+// memSink is the finding collector; "no new finding" is the only meaningful assertion when a hard check fails.
+// delay widens the window where two Appends write concurrently; maxParallel is the probe for the gateway's serialization contract.
 type memSink struct {
 	mu       sync.Mutex
 	findings []patrol.Finding
@@ -146,7 +148,7 @@ func (s *memSink) all() []patrol.Finding {
 	return append([]patrol.Finding(nil), s.findings...)
 }
 
-// newGateway 装配网关,并在用例结束时收尾。
+// newGateway assembles the gateway and closes it at test cleanup.
 func newGateway(t *testing.T, items []patrol.Item, f *fakeFleet, sink *memSink) *patrol.Gateway {
 	t.Helper()
 	g := patrol.NewGateway(testNode, items, f, sink)
@@ -154,7 +156,7 @@ func newGateway(t *testing.T, items []patrol.Item, f *fakeFleet, sink *memSink) 
 	return g
 }
 
-// connect 用真实 MCP 客户端连上网关的 Streamable HTTP 端点。
+// connect attaches to the gateway's Streamable HTTP endpoint with a real MCP client.
 func connect(t *testing.T, h http.Handler) *mcp.ClientSession {
 	t.Helper()
 	srv := httptest.NewServer(h)
@@ -197,8 +199,8 @@ func resultText(t *testing.T, res *mcp.CallToolResult) string {
 	return b.String()
 }
 
-// reportArgs 拼一份 report_finding 入参;evidence 的 output 由调用方给,工具名默认
-// 用测试里人工 RecordCall 的 "shell_exec"。
+// reportArgs builds report_finding arguments; evidence outputs come from the caller, and the tool
+// name defaults to "shell_exec" recorded manually by the test.
 func reportArgs(itemID, severity string, outputs ...string) map[string]any {
 	return reportArgsForTool("shell_exec", itemID, severity, outputs...)
 }
@@ -272,7 +274,7 @@ func TestGateway_ReportFinding_AcceptsRealEvidence(t *testing.T) {
 		t.Fatalf("期望 sink 收到 1 条发现,实际 %d 条", len(got))
 	}
 	f := got[0]
-	// 节点由网关盖章:模型只报清单项,不能自己指定哪台机器。
+	// The node is stamped by the gateway: the model reports only the checklist item and cannot name the machine itself.
 	if f.Node != testNode || f.ItemID != "disk-health" || f.Severity != patrol.SeverityWarning {
 		t.Fatalf("落库的发现身份不对: %+v", f)
 	}
@@ -281,8 +283,8 @@ func TestGateway_ReportFinding_AcceptsRealEvidence(t *testing.T) {
 	}
 }
 
-// 摘要会拼进邮件的一行一个 bullet:模型给多行文本必须被压平,否则一条发现被撕成两段。
-// 证据不受影响 —— 证据要逐字原文。
+// Summaries are spliced into one bullet per finding in email: multi-line text from the model must be
+// flattened or one finding splits into two. Evidence is unaffected — evidence must be verbatim.
 func TestGateway_ReportFinding_FlattensMultilineSummary(t *testing.T) {
 	sink := &memSink{}
 	g := newGateway(t, testItems, &fakeFleet{}, sink)
@@ -333,7 +335,7 @@ func TestGateway_ReportFinding_SeverityWhitelist(t *testing.T) {
 	}
 }
 
-// Close 之后不再受理:收尾期才到的调用不能写进已经交出去的证据与发现。
+// No more calls accepted after Close: a late call during teardown must not write into evidence and findings already delivered.
 func TestGateway_ClosedGatewayRejectsCalls(t *testing.T) {
 	f := &fakeFleet{
 		tools: []agentv1.ToolDescriptor{shellToolDesc()},
@@ -359,7 +361,7 @@ func TestGateway_ClosedGatewayRejectsCalls(t *testing.T) {
 	}
 }
 
-// 同一项一轮只收一条:发现文件的唯一性 invariant 不能被两遍报告打破。
+// One finding per item per round: the findings file's uniqueness invariant must not be broken by reporting twice.
 func TestGateway_ReportFinding_RejectsDuplicateItem(t *testing.T) {
 	sink := &memSink{}
 	g := newGateway(t, testItems, &fakeFleet{}, sink)
@@ -378,7 +380,7 @@ func TestGateway_ReportFinding_RejectsDuplicateItem(t *testing.T) {
 	}
 }
 
-// 收集器写失败不能把这一项锁死在「已报」:本轮重报还得能成。
+// A collector write failure must not lock the item as "reported": re-reporting this round must still work.
 func TestGateway_ReportFinding_SinkFailureAllowsRetry(t *testing.T) {
 	sink := &memSink{err: errors.New("磁盘写满")}
 	g := newGateway(t, testItems, &fakeFleet{}, sink)
@@ -403,13 +405,13 @@ func TestGateway_ReportFinding_SinkFailureAllowsRetry(t *testing.T) {
 	}
 }
 
-// 空串与纯空白都是任何文本的子串 —— 不单独拒掉就是「零证据也能过」的后门。
+// Empty strings and whitespace are substrings of any text — not rejecting them separately makes "zero evidence can pass" a backdoor.
 func TestGateway_ReportFinding_RejectsBlankEvidenceOutput(t *testing.T) {
 	for _, blank := range []string{"", " \t ", "\n"} {
 		sink := &memSink{}
 		g := newGateway(t, testItems, &fakeFleet{}, sink)
 		s := connect(t, g.Handler())
-		// 记录里确实含这些空白字符:子串判定会放它们过去,只能靠 TrimSpace 拦。
+		// The records really contain these whitespace chars: substring matching would let them through, only TrimSpace stops them.
 		g.RecordCall("shell_exec", "df -h\n \t \n")
 
 		res := callTool(t, s, "report_finding", reportArgs("disk-health", patrol.SeverityWarning, blank))
@@ -422,7 +424,7 @@ func TestGateway_ReportFinding_RejectsBlankEvidenceOutput(t *testing.T) {
 	}
 }
 
-// evidence.tool 是模型自报的,不核对就能把「另一件工具」的原文挂到这条结论下。
+// evidence.tool is self-reported by the model; without checking it, text from "another tool" could be attached to this conclusion.
 func TestGateway_ReportFinding_RejectsUnrecordedTool(t *testing.T) {
 	sink := &memSink{}
 	g := newGateway(t, testItems, &fakeFleet{}, sink)
@@ -439,8 +441,8 @@ func TestGateway_ReportFinding_RejectsUnrecordedTool(t *testing.T) {
 	}
 }
 
-// 客户端把网关工具显示成 <server>_<网关名>,模型照抄这个名字是最自然的写法;
-// 只认网关名会让每轮都白费几次重试(靶场上每轮 4 次),所以两种写法都要认。
+// Clients display gateway tools as <server>_<gateway name>, so the model copying that name is the most natural spelling;
+// accepting only the gateway name wastes retries every round (4 per round on the lab run), so both spellings must be accepted.
 func TestGateway_ReportFinding_AcceptsClientVisibleToolName(t *testing.T) {
 	sink := &memSink{}
 	g := newGateway(t, testItems, &fakeFleet{}, sink)
@@ -458,7 +460,7 @@ func TestGateway_ReportFinding_AcceptsClientVisibleToolName(t *testing.T) {
 	}
 }
 
-// 「有问题」不带证据等于凭空报警:空数组不是「没有异议」,是放空了举证责任。
+// "Problem" without evidence is an alarm out of thin air: an empty array is not "no objection", it empties the burden of proof.
 func TestGateway_ReportFinding_RejectsProblemWithoutEvidence(t *testing.T) {
 	sink := &memSink{}
 	g := newGateway(t, testItems, &fakeFleet{}, sink)
@@ -521,7 +523,7 @@ func TestGateway_NodeToolExposedAndArgumentsPassThrough(t *testing.T) {
 		t.Fatalf("参数没有原样透传: %+v", call)
 	}
 
-	// 真调用返回的内容同样进证据池:模型可以引用刚看到的那段原文(工具名用暴露名)。
+	// A real call's output also enters the evidence pool: the model can cite the text it just saw (using the exposed tool name).
 	report := callTool(t, s, "report_finding",
 		reportArgsForTool("lab_a_shell_exec", "disk-health", patrol.SeverityWarning, "/dev/vda1 40G 3G 35G 9%"))
 	if report.IsError {
@@ -529,8 +531,9 @@ func TestGateway_NodeToolExposedAndArgumentsPassThrough(t *testing.T) {
 	}
 }
 
-// 真实链路的 ContentJson 是 MCP content 信封;网关必须交解包后的原文,否则模型
-// 照抄的真换行不是信封 JSON 的子串(被误拒),邮件里贴出来的也是 \n 转义串。
+// On the real link ContentJson is an MCP content envelope; the gateway must hand back the unwrapped
+// text, otherwise the real newlines the model copies are not a substring of the envelope JSON (wrongly
+// rejected), and the mail would paste escaped \n text.
 func TestGateway_NodeToolUnwrapsContentEnvelope(t *testing.T) {
 	const inner = "df -h\nFilesystem Size Used Avail Use%\n/dev/vda1 40G 3G 35G 9% /\n"
 	envelope, err := json.Marshal([]map[string]string{
@@ -556,7 +559,7 @@ func TestGateway_NodeToolUnwrapsContentEnvelope(t *testing.T) {
 		t.Fatalf("模型应当看到解包后的原文\n got=%q\nwant=%q", got, want)
 	}
 
-	// 证据用真换行的多行原文(不是 JSON 转义形态),必须过。
+	// Evidence uses the multi-line text with real newlines (not JSON-escaped form) and must pass.
 	line := "/dev/vda1 40G 3G 35G 9% /"
 	report := callTool(t, s, "report_finding",
 		reportArgsForTool("lab_a_shell_exec", "disk-health", patrol.SeverityWarning, line))
@@ -569,7 +572,7 @@ func TestGateway_NodeToolUnwrapsContentEnvelope(t *testing.T) {
 	}
 }
 
-// 两条不同项的并发报告都得进 sink:sink 的串行由网关负责(实现方不该自己加锁)。
+// Two concurrent reports for different items must both reach the sink: the gateway owns sink serialization (implementations should not lock).
 func TestGateway_ConcurrentReportsBothRecorded(t *testing.T) {
 	sink := &memSink{delay: 20 * time.Millisecond}
 	g := newGateway(t, testItems, &fakeFleet{}, sink)
@@ -614,9 +617,9 @@ func TestGateway_ConcurrentReportsBothRecorded(t *testing.T) {
 	}
 }
 
-// 满长工具名撞名时,去重必须收敛:截断后不能回到同一个名字(否则序号循环永不结束)。
+// Same-named full-length tool names must converge during dedup: truncation must not return the same name (otherwise the sequence loop never ends).
 func TestGateway_DuplicateToolNamesDoNotHang(t *testing.T) {
-	// 插件名与工具名同前缀:两级 base 截断后撞成同一个名字,必然落到序号分支。
+	// Plugin id and tool name share the same prefix: after both base truncations collide, the sequence branch must fire.
 	longTool := func() agentv1.ToolDescriptor {
 		return agentv1.ToolDescriptor{
 			PluginId:        strings.Repeat("t", 10),
@@ -675,8 +678,8 @@ func TestGateway_NodeToolBusinessErrorIsReportedAsError(t *testing.T) {
 	}
 }
 
-// 失败文本也在证据池里:否则「工具坏了」这条真实告警拿不出证据,只能改报 ok,
-// 下一轮就被四分类算成 Recovered —— 邮件会把「查不了」读成「恢复了」。
+// Failure text also sits in the evidence pool: otherwise the real alert "tool is broken" has no evidence to cite,
+// so the model can only report ok and next round four-way classification marks it Recovered — mail reads "could not check" as "recovered".
 func TestGateway_NodeToolFailureTextIsCitableEvidence(t *testing.T) {
 	f := &fakeFleet{
 		tools: []agentv1.ToolDescriptor{shellToolDesc()},
@@ -690,7 +693,7 @@ func TestGateway_NodeToolFailureTextIsCitableEvidence(t *testing.T) {
 	if !failure.IsError {
 		t.Fatalf("插件业务错误不能伪装成成功:%s", resultText(t, failure))
 	}
-	// 引用模型实际看到的那一整串(含网关前缀),证明「模型看到 == 池里那份」。
+	// Cite the whole string the model actually saw (including the gateway prefix) to prove "what the model sees == what is in the pool".
 	seen := resultText(t, failure)
 
 	report := callTool(t, s, "report_finding",
@@ -707,7 +710,7 @@ func TestGateway_NodeToolFailureTextIsCitableEvidence(t *testing.T) {
 	}
 }
 
-// 既没响应也没错误是协议异常:最危险的不是报错,而是被当成「工具返回空」。
+// Neither response nor error is a protocol anomaly: the dangerous outcome is not an error report but being treated as "tool returned empty".
 func TestGateway_NodeToolEmptyResponseIsError(t *testing.T) {
 	f := &fakeFleet{tools: []agentv1.ToolDescriptor{shellToolDesc()}}
 	g := newGateway(t, testItems, f, &memSink{})
@@ -719,7 +722,7 @@ func TestGateway_NodeToolEmptyResponseIsError(t *testing.T) {
 	}
 }
 
-// 拉不到工具清单只说明这台机器这轮没得查,不能顺带把 report_finding 也废掉。
+// Failing to fetch the tool list only means this machine has nothing to check this round; it must not take report_finding down with it.
 func TestGateway_ListToolsErrorStillAllowsReport(t *testing.T) {
 	sink := &memSink{}
 	f := &fakeFleet{listErr: errors.New("节点 lab-a 未注册")}
@@ -751,7 +754,7 @@ func TestGateway_TokenAuth(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancel)
 
-	// 没有令牌:握不上手。
+	// Without token: handshake fails.
 	client := mcp.NewClient(&mcp.Implementation{Name: "no-token", Version: "0"}, nil)
 	if _, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             srv.URL,
@@ -762,7 +765,7 @@ func TestGateway_TokenAuth(t *testing.T) {
 		t.Fatal("没带本轮令牌的客户端必须连不进来")
 	}
 
-	// 带上令牌:正常握手。
+	// With token: handshake succeeds.
 	withToken := &http.Client{Transport: tokenHeader{srv.Client().Transport, "X-Patrol-Token", "round-token-1"}}
 	session, err := mcp.NewClient(&mcp.Implementation{Name: "with-token", Version: "0"}, nil).
 		Connect(ctx, &mcp.StreamableClientTransport{
@@ -777,7 +780,7 @@ func TestGateway_TokenAuth(t *testing.T) {
 	t.Cleanup(func() { _ = session.Close() })
 }
 
-// tokenHeader 给每个请求加一个头;base 为 nil 时用 DefaultTransport。
+// tokenHeader adds one header to every request; when base is nil, DefaultTransport is used.
 type tokenHeader struct {
 	base        http.RoundTripper
 	header, val string
@@ -793,7 +796,7 @@ func (h tokenHeader) RoundTrip(r *http.Request) (*http.Response, error) {
 	return base.RoundTrip(clone)
 }
 
-// rawJSON 让参数按原文发出:客户端 marshal 时原样写字节,便于钉住「原样透传」。
+// rawJSON sends arguments as raw text: the client marshals the bytes verbatim, pinning "pass through verbatim".
 type rawJSON string
 
 func (r rawJSON) MarshalJSON() ([]byte, error) { return []byte(r), nil }
@@ -807,9 +810,9 @@ func slicesContains(haystack []string, needle string) bool {
 	return false
 }
 
-// 节点可达但一个只读工具都没有(白名单为空 / 插件未自报只读):本轮必须失败。
-// 否则模型只剩 report_finding,每一项都能报无证据的 ok,轮次以「全绿」收尾 ——
-// 那正是「静默的空轮次让人以为机器健康」。
+// Node reachable but with not a single read-only tool (empty allowlist / plugins do not advertise read-only): this round must fail.
+// Otherwise the model is left with only report_finding, can report evidence-free ok for every item, and the round ends "all green" —
+// exactly the "silent empty round makes people think the machine is healthy" failure.
 func TestGateway_PrepareFailsWhenNodeExposesNoTools(t *testing.T) {
 	g := newGateway(t, testItems, &fakeFleet{}, &memSink{})
 	if err := g.Prepare(); !errors.Is(err, patrol.ErrNoRemoteTools) {
@@ -817,8 +820,8 @@ func TestGateway_PrepareFailsWhenNodeExposesNoTools(t *testing.T) {
 	}
 }
 
-// 只读是节点侧的判定;这里只做传输契约自检 —— agent 哪天漏放行一个写工具,
-// core 不该替它背书。
+// Read-only is decided on the node side; this is only a transport-contract self-check — if agent ever leaks a write tool,
+// core must not endorse it.
 func TestGateway_DoesNotExposeNonReadOnlyTools(t *testing.T) {
 	f := &fakeFleet{tools: []agentv1.ToolDescriptor{
 		{
@@ -847,7 +850,7 @@ func TestGateway_DoesNotExposeNonReadOnlyTools(t *testing.T) {
 	for _, tool := range listed.Tools {
 		names = append(names, tool.Name)
 	}
-	// 工具面 = 那一个只读工具 + 网关自己的 report_finding。
+	// Tool surface = that one read-only tool + the gateway's own report_finding.
 	if len(names) != 2 || !slices.Contains(names, "lab_a_read_file") {
 		t.Fatalf("只该暴露那一个只读工具,实际 %v", names)
 	}
@@ -856,7 +859,7 @@ func TestGateway_DoesNotExposeNonReadOnlyTools(t *testing.T) {
 	}
 }
 
-// 只剩写工具时等价于零工具面:模型没有可观测的面,本轮必须失败。
+// Only write tools left is equivalent to zero tool surface: the model has nothing observable; this round must fail.
 func TestGateway_PrepareFailsWhenOnlyNonReadOnlyTools(t *testing.T) {
 	f := &fakeFleet{tools: []agentv1.ToolDescriptor{{
 		PluginId:        "daedalus.shell",
@@ -870,8 +873,8 @@ func TestGateway_PrepareFailsWhenOnlyNonReadOnlyTools(t *testing.T) {
 	}
 }
 
-// 失败的调用不算「有观测」:工具全坏或全被白名单拒绝时,模型对着错误文案报 ok
-// 仍然是没查过。失败文案本身仍留在证据池里 —— 节点超时也是可以上报的观测。
+// Failed calls do not count as "observed": when tools are all broken or rejected by the allowlist, the model reporting ok
+// against error text still means never checked. Failure text itself stays in the evidence pool — a node timeout is also reportable observation.
 func TestGateway_CallCountOnlyCountsSuccessfulCalls(t *testing.T) {
 	f := &fakeFleet{tools: []agentv1.ToolDescriptor{{
 		PluginId:        "daedalus.service",

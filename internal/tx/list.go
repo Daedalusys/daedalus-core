@@ -1,8 +1,10 @@
-// list.go —— journal 全量枚举,期望视图投影(desiredview)的读取底座。
+// list.go — full journal enumeration, the read base for desired view projection (desiredview).
 //
-// 排序即投影回放序:created_at 升序、同刻按 id 升序(全序,回放结果确定)。
-// 文件名不过 tx-id 形状门的条目(杂散文件)跳过不算错;形状吻合但读不出/
-// 解析失败 = journal 损坏,如实报错(fail-closed,绝不静默丢一条期望)。
+// Sort order is the projection replay order: ascending created_at, ties by ascending
+// id (total order, deterministic replay). Entries whose file names fail the tx-id
+// shape gate (stray files) are skipped without error; shape-valid entries that cannot
+// be read/parsed mean a corrupt journal and are reported as errors (fail-closed, never
+// silently drop a desired state).
 package tx
 
 import (
@@ -14,8 +16,8 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/dirs"
 )
 
-// List 按回放顺序枚举 root 下的全部事务(复用 Load 的读侧纪律:
-// LOCK_SH、内容 id 与文件名一致性、状态全集校验)。
+// List enumerates all transactions under root in replay order (reusing Load's read
+// discipline: LOCK_SH, content id vs file-name consistency, full status-set validation).
 func List() ([]*Transaction, error) {
 	root, err := dirs.TxRoot()
 	if err != nil {
@@ -32,7 +34,7 @@ func List() ([]*Transaction, error) {
 		}
 		id := strings.TrimSuffix(e.Name(), ".json")
 		if !txIDPattern.MatchString(id) {
-			continue // 杂散文件不是 journal,不参与投影
+			continue // a stray file is not a journal and does not participate in projection
 		}
 		t, err := Load(id)
 		if err != nil {

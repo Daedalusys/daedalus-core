@@ -1,40 +1,51 @@
-// 事务(tx)生命周期与日志(journal)原语。
+// Transaction (tx) lifecycle and journal primitives.
 //
-// 职责边界(与后续消费者的分工):
-//   - 本包只做状态机 + 持久化 + 回滚计划生成;不执行任何适配器动作
-//     (service.set 的快照/应用/回滚在 adapter 侧),不写审计(由 daedalus-tx CLI 负责),
-//     不做网络 I/O,不 spawn 任何子进程。
-//   - daedalus-tx CLI 消费本包的 Begin/Load/Append/Mark*/BuildRollbackPlan;
-//     JSON 形态(OpResult 四键、Step 六键、Transaction 五键)是为 JSON 消费者
-//     锁定的线上契约,改动即破坏下游解析。
+// Responsibility boundary (division of labour with consumers):
+//   - This package only does the state machine, persistence and rollback plan
+//     generation; it executes no adapter actions (service.set snapshot/apply/
+//     rollback live on the adapter side), writes no audit entries (owned by the
+//     daedalus-tx CLI), does no network I/O and spawns no child processes.
+//   - The daedalus-tx CLI consumes this package's Begin/Load/Append/Mark*/
+//     BuildRollbackPlan; the JSON shapes (OpResult four keys, Step six keys,
+//     Transaction five keys) are wire contracts locked for JSON consumers —
+//     changing them breaks downstream parsing.
 //
-// 持久化模型:每个事务一个 JSON 文件 `<root>/<tx-id>.json`,root 由
-// daedalus-sdk/dirs.TxRoot() 解析(env DAEDALUS_TX_DIR → /var/lib/daedalus/tx →
-// $HOME/.local/share/daedalus/tx),本包绝不复制任何路径字面量。
-// 整个 Transaction 序列化为一个 JSON 文档,在 flock(LOCK_EX) 下整体重写
-// (镜像 audit.go 的加锁纪律:O_RDWR|O_CREATE 打开 → LOCK_EX →
-// defer 注册晚于 Close → LIFO 退出时先 LOCK_UN 再 Close,保证链式写无竞态、
-// 文件内容永远是完整文档而不是撕裂的半截)。
+// Persistence model: one JSON file per transaction at `<root>/<tx-id>.json`; root
+// is resolved by daedalus-sdk/dirs.TxRoot() (env DAEDALUS_TX_DIR →
+// /var/lib/daedalus/tx → $HOME/.local/share/daedalus/tx) and this package never
+// duplicates any path literal. The whole Transaction serializes to one JSON
+// document and is rewritten as a whole under flock(LOCK_EX) (mirroring audit.go's
+// locking discipline: open O_RDWR|O_CREATE → LOCK_EX → defer registered after
+// Close so LIFO releases LOCK_UN before Close, keeping chained writes race-free
+// and the file content always a complete document, never a torn partial).
 //
-// 比较并写回(CAS):持锁后先读盘、与内存基线(最近一次成功读/写的全文)逐字节
-// 比对,不一致即 ErrConcurrentModify 并**拒绝落盘**。 flock 只串行化写的一瞬间,
-// 不加 CAS 时两个进程各自 Load 到的旧快照会以后写者覆盖前者(read-modify-write
-// 丢写),状态机的非法迁移判定也只看自己内存态、形同虚设。基线缺失(内存构造后
-// 首次保存)同样拒绝——无法证明盘上文档未被第三方改过。
+// Compare-and-swap (CAS) on write-back: after taking the lock, re-read the file and
+// byte-compare it with the in-memory baseline (the full text of the last successful
+// read/write); any mismatch is ErrConcurrentModify and **refuses to write**. flock
+// only serializes the instant of the write; without CAS two processes each Load an
+// old snapshot and the later writer overwrites the former (read-modify-write lost
+// update), and invalid state-machine transitions would only be checked against
+// stale in-memory state. A missing baseline (first save after in-memory
+// construction) is refused too — there is no proof the on-disk document was not
+// modified by another process.
 //
-// 路径安全(三道防线按序生效):
-//  1. 形状门:tx-id 必须匹配 ^[a-f0-9]{16}$(crypto/rand 8 字节小写十六进制)。
-//     Begin 用自带生成器 + 同款正则自检(纵深防御:生成器若被改坏,正则仍拦截);
-//     Load/journalPath 对 CLI 传入的任意 id 先过同一道门,**通过后才允许
-//     filepath.Join 构造路径**——`../`、绝对路径、空字节、大写十六进制在
-//     拼接之前就已被拒绝,正则本身即排除任何路径分隔符。
-//  2. realpath 包含性门:journal 文件的 realpath 必须位于 root 的 realpath
-//     之下(目录段逐字节相等)。落盘/读取之前先断言,不信任 join 的字面结果:
-//     root 被符号链接换址、既有日志文件被换成指向外部的符号链接,都会在这里
-//     被拒,且发生在任何 fs 写之前。
-//  3. 文件名唯一性门:Begin 以 O_CREATE|O_EXCL 创建日志(同 id 二次创建 →
-//     ErrAlreadyExists,绝不覆盖既有事务),配合 16 字节随机 id 使碰撞概率
-//     低于任何可攻击窗口。
+// Path safety (three defenses in order):
+//  1. Shape gate: tx-id must match ^[a-f0-9]{16}$ (crypto/rand 8 bytes lowercase hex).
+//     Begin uses its own generator plus the same regex self-check (defense in depth:
+//     even a broken generator is still caught by the regex); Load/journalPath run
+//     CLI-supplied arbitrary ids through the same gate and **only after passing is
+//     filepath.Join allowed to build the path** — `../`, absolute paths, null bytes
+//     and uppercase hex are rejected before concatenation, and the regex itself
+//     excludes any path separator.
+//  2. realpath containment gate: the journal file's realpath must lie under root's
+//     realpath (directory components byte-equal). Asserted before writing/reading;
+//     never trust the literal join result: a root swapped through a symlink or an
+//     existing log file replaced by a symlink pointing outside is rejected here,
+//     before any filesystem write.
+//  3. Filename uniqueness gate: Begin creates the log with O_CREATE|O_EXCL (a second
+//     create with the same id → ErrAlreadyExists, never overwrite an existing tx);
+//     combined with a 16-hex-digit random id this keeps collision probability below
+//     any practical attack window.
 package tx
 
 import (
@@ -55,15 +66,16 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/dirs"
 )
 
-// Status 是事务生命周期状态,小写线协议 token 与 JSON 消费者逐字节一致。
+// Status is the transaction lifecycle state; lowercase wire tokens are byte-identical
+// to JSON consumers.
 type Status string
 
-// 状态全集。语义:
-//   - proposed   : Begin 后的初始态,可继续 Append;尚未产生任何副作用。
-//   - applying   : apply 执行中(steps 冻结,只允许向 applied/failed 迁移)。
-//   - applied    : 全部步骤成功;回滚计划已固化,唯一合法去向 rolled_back。
-//   - rolled_back: 回滚计划执行完毕,终态。
-//   - failed     : applying 中某步失败(或 proposed 期主动放弃),终态。
+// The full status set. Semantics:
+//   - proposed   : initial state after Begin, may still Append; no side effects yet.
+//   - applying   : apply in progress (steps frozen; only transitions to applied/failed allowed).
+//   - applied    : all steps succeeded; rollback plan is frozen, only legal move is rolled_back.
+//   - rolled_back: rollback plan executed, terminal.
+//   - failed     : a step failed during applying (or abandoned during proposed), terminal.
 const (
 	StatusProposed   Status = "proposed"
 	StatusApplying   Status = "applying"
@@ -72,51 +84,56 @@ const (
 	StatusFailed     Status = "failed"
 )
 
-// 状态迁移表(唯一权威;中文表供评审对照,新增状态必须同步此表与 tx_test 的全表测试):
+// State transition table (single authority; new states must also update this table
+// and the full-table test in tx_test):
 //
 //	from \ to      applying  applied  rolled_back  failed
-//	proposed         ✔        ✘        ✘          ✔   (proposed→failed = apply 前主动放弃)
-//	applying         ✘        ✔        ✘          ✔   (某步失败)
-//	applied          ✘        ✘        ✔          ✘   (回滚)
-//	rolled_back      ✘        ✘        ✘          ✘   (终态)
-//	failed           ✘        ✘        ✘          ✘   (终态)
+//	proposed         ✔        ✘        ✘          ✔   (proposed→failed = abandon before apply)
+//	applying         ✘        ✔        ✘          ✔   (a step failed)
+//	applied          ✘        ✘        ✔          ✘   (rollback)
+//	rolled_back      ✘        ✘        ✘          ✘   (terminal)
+//	failed           ✘        ✘        ✘          ✘   (terminal)
 //
-// 表外一切迁移(含 MarkApplied 跳过 applying 直达)均为 ErrInvalidTransition。
+// Any transition outside the table (including MarkApplied skipping applying) is ErrInvalidTransition.
 var legalTransitions = map[Status]map[Status]bool{
 	StatusProposed: {StatusApplying: true, StatusFailed: true},
 	StatusApplying: {StatusApplied: true, StatusFailed: true},
 	StatusApplied:  {StatusRolledBack: true},
 }
 
-// 哨兵错误:CLI 用 errors.Is 区分退出码(非法 id → exit 2 用法错;
-// 未找到 → exit 1;非法迁移/并发冲突/日志损坏 → exit 1,均为状态冲突)。
+// Sentinel errors: the CLI uses errors.Is to map exit codes (invalid id → exit 2
+// usage error; not found → exit 1; invalid transition / concurrent conflict / corrupt
+// journal → exit 1, all state conflicts).
 var (
-	// ErrInvalidID 表示 tx-id 未通过 ^[a-f0-9]{16}$ 形状门(路径安全第 1 道防线)。
+	// ErrInvalidID means tx-id failed the ^[a-f0-9]{16}$ shape gate (path safety defense 1).
 	ErrInvalidID = errors.New("tx: 事务 ID 非法")
-	// ErrNotFound 表示日志文件不存在(CLI 据此报 "transaction <id> not found")。
+	// ErrNotFound means the log file does not exist (CLI reports "transaction <id> not found").
 	ErrNotFound = errors.New("tx: 事务日志不存在")
-	// ErrAlreadyExists 表示同 id 日志已存在(Begin 幂等防线:绝不覆盖)。
+	// ErrAlreadyExists means a log with the same id already exists (Begin idempotency defense: never overwrite).
 	ErrAlreadyExists = errors.New("tx: 事务日志已存在")
-	// ErrInvalidTransition 表示迁移不在状态迁移表内。
+	// ErrInvalidTransition means the transition is not in the state transition table.
 	ErrInvalidTransition = errors.New("tx: 非法状态迁移")
-	// ErrConcurrentModify 表示盘上日志已被其他进程改写(持锁重读后逐字节比对失败),
-	// 本次写回被拒;调用方必须 Load 最新文档再决定,绝不能假定自己仍持有权威写入权。
+	// ErrConcurrentModify means the on-disk log was rewritten by another process (byte
+	// comparison after locked re-read failed) and this write-back is refused; callers
+	// must Load the latest document before deciding and must never assume they still hold
+	// authoritative write ownership.
 	ErrConcurrentModify = errors.New("tx: 事务日志已被并发修改")
-	// ErrJournalCorrupt 表示持锁重读时盘上文档为空或解析失败(撕裂/手改/被截断),
-	// fail-closed 拒绝覆盖。
+	// ErrJournalCorrupt means the on-disk document was empty or unparseable on locked
+	// re-read (torn/manual edit/truncated); fail-closed and never overwrite.
 	ErrJournalCorrupt = errors.New("tx: 事务日志内容损坏")
 )
 
-// txIDPattern 锁定 tx-id 形状:crypto/rand 8 字节 → 16 位小写十六进制。
-// 该正则同时排除 `/`、`\`、空字节、`..`、大写与前缀多余字符——
-// journalPath 在拼接之前先过这道门。
+// txIDPattern locks the tx-id shape: crypto/rand 8 bytes → 16 lowercase hex digits.
+// The regex also excludes `/`, `\`, null bytes, `..`, uppercase and extra prefix
+// characters — journalPath runs this gate before concatenating any path.
 var txIDPattern = regexp.MustCompile(`^[a-f0-9]{16}$`)
 
-// journalFileMode 是日志文件权限,与审计日志惯例一致(内容非机密,0644)。
+// journalFileMode is the log file mode, consistent with the audit log convention
+// (content is not secret, 0644).
 const journalFileMode = 0o644
 
-// OpResult 是步骤执行的规范化结果,JSON 键为线上契约
-// (集成测试断言 OpResult.returncode;copilot exec.ts 解析 returncode/error)。
+// OpResult is the normalized step execution result; JSON keys are the wire contract
+// (integration tests assert OpResult.returncode; copilot exec.ts parses returncode/error).
 type OpResult struct {
 	Returncode int    `json:"returncode"`
 	Stdout     string `json:"stdout,omitempty"`
@@ -124,26 +141,28 @@ type OpResult struct {
 	Error      string `json:"error,omitempty"`
 }
 
-// Step 是事务中的一个适配器步骤。Args/BeforeState/AfterState 是适配器领域
-// (tx 层不理解内容,只负责持久化与排序);Index 由 Append 自动置为当前步数。
+// Step is one adapter step in a transaction. Args/BeforeState/AfterState belong to
+// the adapter domain (the tx layer does not interpret them, only persists and orders
+// them); Append sets Index to the current step count.
 type Step struct {
 	Index       int             `json:"index"`
 	Adapter     string          `json:"adapter"`
 	Args        json.RawMessage `json:"args,omitempty"`
 	BeforeState json.RawMessage `json:"before_state,omitempty"`
 	AfterState  json.RawMessage `json:"after_state,omitempty"`
-	// OpResult 恒发射(不用 omitzero):已提议但未执行的步骤呈
-	// {"returncode":0},消费者可依赖 op_result 键始终存在。
+	// OpResult is always emitted (no omitzero): a proposed-but-unexecuted step appears
+	// as {"returncode":0}, so consumers can rely on the op_result key always existing.
 	OpResult OpResult `json:"op_result"`
 }
 
-// RollbackPlan 是逆序的回滚步骤集合;生成规则见 rollback.go。
+// RollbackPlan is the reverse-order set of rollback steps; generation rules are in rollback.go.
 type RollbackPlan struct {
 	Steps []Step `json:"steps,omitempty"`
 }
 
-// Transaction 是一个事务的完整内存态,序列化后即日志文件全文(JSON 五键为
-// 即 status 子命令的线上契约)。未导出字段(journalPath/互斥锁)不参与序列化。
+// Transaction is the full in-memory state of a transaction; serialized it is the
+// entire log file (the five JSON keys are the wire contract of the status
+// subcommand). Unexported fields (journalPath/mutex) are not serialized.
 type Transaction struct {
 	ID           string       `json:"id"`
 	CreatedAt    time.Time    `json:"created_at"`
@@ -151,17 +170,20 @@ type Transaction struct {
 	Steps        []Step       `json:"steps,omitempty"`
 	RollbackPlan RollbackPlan `json:"rollback_plan"`
 
-	// journalPath 是构造期即锁定的日志路径(已过三道路径安全门)。
+	// journalPath is the log path fixed at construction time (already past the three path-safety gates).
 	journalPath string
-	// diskDoc 是 CAS 基线:最近一次成功读盘(Load)或成功写盘(create/save)得到的
-	// 日志全文逐字节。nil = 尚无基线,此时 save 拒绝写盘。只在持 t.mu 的路径上读写。
+	// diskDoc is the CAS baseline: the byte-for-byte full log text from the last
+	// successful read (Load) or write (create/save). nil = no baseline yet, in which
+	// case save refuses to write. Only touched while holding t.mu.
 	diskDoc []byte
-	// mu 串行化同进程内对同一 *Transaction 的并发 Append/Mark*(跨进程由 flock + diskDoc 兜底)。
+	// mu serializes concurrent Append/Mark* on the same *Transaction within a process
+	// (cross-process is covered by flock + diskDoc).
 	mu sync.Mutex
 }
 
-// Begin 生成新事务:随机 id(自检正则)→ dirs 解析日志根 → journalPath 构造 +
-// 包含性断言 → O_EXCL 创建 + flock 写入初始 proposed 态。任何一步失败都不留半成品。
+// Begin creates a new transaction: random id (regex self-check) → resolve log root
+// via dirs → build journalPath + containment assertion → O_EXCL create + flock write
+// of the initial proposed state. Any failed step leaves no partial artifact.
 func Begin() (*Transaction, error) {
 	id, err := newTxID()
 	if err != nil {
@@ -170,8 +192,8 @@ func Begin() (*Transaction, error) {
 	return beginWithID(id)
 }
 
-// beginWithID 是 Begin 的可注入 id 内核,同时充当同 id 幂等防线的测试缝:
-// 日志已存在 → ErrAlreadyExists(绝不覆盖既有事务)。
+// beginWithID is the injectable-id core of Begin and the test seam for same-id
+// idempotency: an existing log → ErrAlreadyExists (never overwrite an existing tx).
 func beginWithID(id string) (*Transaction, error) {
 	root, err := dirs.TxRoot()
 	if err != nil {
@@ -193,9 +215,9 @@ func beginWithID(id string) (*Transaction, error) {
 	return t, nil
 }
 
-// Load 按 id 读取日志:先过与 Begin 相同的 id 形状门(journalPath 内含),
-// 再在共享锁(LOCK_SH)下读取,内容 id 与文件名 id 必须逐字节一致
-// (防文件被掉包);状态非法 → 拒绝(日志被手改即 fail-closed)。
+// Load reads a log by id: first the same id shape gate as Begin (inside journalPath),
+// then reads under a shared lock (LOCK_SH); the content id and file-name id must match
+// byte-for-byte (anti-swap); an invalid status is rejected (hand-edited logs fail closed).
 func Load(id string) (*Transaction, error) {
 	root, err := dirs.TxRoot()
 	if err != nil {
@@ -213,11 +235,12 @@ func Load(id string) (*Transaction, error) {
 		return nil, fmt.Errorf("tx: 打开日志失败: %w", err)
 	}
 	defer f.Close()
-	// 读侧取共享锁:与写侧 LOCK_EX 互斥,保证解析到的永远是完整文档。
+	// Read side takes a shared lock: mutually exclusive with the writer's LOCK_EX,
+	// so the parsed text is always a complete document.
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
 		return nil, fmt.Errorf("tx: flock(LOCK_SH) 失败: %w", err)
 	}
-	// defer LIFO:先 LOCK_UN 再 Close(与 audit 同纪律)。
+	// defer LIFO: LOCK_UN before Close (same discipline as audit).
 	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
 
 	data, err := io.ReadAll(f)
@@ -235,14 +258,17 @@ func Load(id string) (*Transaction, error) {
 		return nil, fmt.Errorf("tx: 日志 %s 含未知状态 %q", id, t.Status)
 	}
 	t.journalPath = path
-	// 读到的全文即 CAS 基线:此后任何写盘都以"盘上仍是这一份字节"为前提。
+	// The full text just read is the CAS baseline: any later write-back assumes the
+	// on-disk bytes are still these.
 	t.diskDoc = data
 	return &t, nil
 }
 
-// Append 追加一个步骤,仅允许在 proposed 态(steps 在 applying 起冻结)。
-// 校验次序:状态门 → Adapter 非空 → Index 非负 → 自动置 Index=len(Steps)
-// (覆盖调用方传值,序号权威在 tx 层)→ flock 下整体重写;写失败回滚内存态。
+// Append appends one step, allowed only in proposed state (steps freeze from
+// applying on). Validation order: status gate → non-empty Adapter → non-negative
+// Index → set Index=len(Steps) automatically (overriding any caller value; sequence
+// authority lives in the tx layer) → full rewrite under flock; a failed write rolls
+// back the in-memory step slice.
 func (t *Transaction) Append(step Step) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -265,20 +291,23 @@ func (t *Transaction) Append(step Step) error {
 	return nil
 }
 
-// MarkApplying / MarkApplied / MarkRolledBack / MarkFailed 按状态迁移表推进
-// 生命周期并持久化;非法迁移或写失败均保持原状态(内存与日志不分叉)。
+// MarkApplying / MarkApplied / MarkRolledBack / MarkFailed advance the lifecycle per
+// the transition table and persist; an illegal transition or write failure keeps the
+// original state (memory and log never diverge).
 func (t *Transaction) MarkApplying() error { return t.mark(StatusApplying) }
 func (t *Transaction) MarkApplied() error  { return t.mark(StatusApplied) }
 
-// MarkRolledBack 完成回滚后调用;MarkFailed 供 applying 中某步失败或
-// proposed 阶段主动放弃(见状态迁移表)。
+// MarkRolledBack is called after rollback completes; MarkFailed is for a failed step
+// during applying or an explicit abandon during proposed (see the transition table).
 func (t *Transaction) MarkRolledBack() error { return t.mark(StatusRolledBack) }
 func (t *Transaction) MarkFailed() error     { return t.mark(StatusFailed) }
 
-// mark 是所有状态迁移的唯一入口(表驱动,表外即拒)。置为 applied 时顺带
-// 固化回滚计划(BuildRollbackPlan 纯函数,适配器逆向动作不属于本包)。
-// 迁移失败有两类:内存态非法迁移(ErrInvalidTransition)与写盘时的跨进程冲突
-// (ErrConcurrentModify / ErrJournalCorrupt)—— 两类都回退内存态,保证内存与日志不分叉。
+// mark is the single entry point for all state transitions (table-driven; anything
+// outside the table is rejected). Moving to applied also freezes the rollback plan
+// (BuildRollbackPlan is a pure function; adapter reverse actions do not belong to this
+// package). Transition failures are of two kinds: in-memory illegal transition
+// (ErrInvalidTransition) and cross-process conflict on write (ErrConcurrentModify /
+// ErrJournalCorrupt) — both restore the in-memory state so memory and log never diverge.
 func (t *Transaction) mark(to Status) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -298,8 +327,9 @@ func (t *Transaction) mark(to Status) error {
 	return nil
 }
 
-// newTxID 用 crypto/rand 生成 8 字节小写十六进制 id,并过同款正则自检
-// (纵深防御:即使生成逻辑被改坏,非法形状也绝不出门)。
+// newTxID generates an 8-byte lowercase hex id with crypto/rand and self-checks it
+// against the same regex (defense in depth: even a broken generator can never emit
+// an invalid shape).
 func newTxID() (string, error) {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -312,13 +342,15 @@ func newTxID() (string, error) {
 	return id, nil
 }
 
-// journalPath 构造并校验 `<root>/<id>.json`:
-//  1. id 先过形状门(不过则**绝不**拼接路径);
-//  2. root 取 realpath(dirs 探测后 root 必存在);
-//  3. 文件已存在时其 realpath 的父目录必须逐字节等于 root realpath(符号链接
-//     逃逸在此拒绝);新建场景由第 1 道门保证名字无分隔符,天然在 root 下。
+// journalPath builds and validates `<root>/<id>.json`:
+//  1. id first passes the shape gate (otherwise **never** concatenate a path);
+//  2. root takes realpath (root exists after dirs probing);
+//  3. if the file already exists, its realpath's parent directory must byte-equal
+//     root's realpath (symlink escapes are rejected here); for new files gate 1
+//     guarantees the name has no separators and naturally stays under root.
 //
-// 返回的是未解析的落盘路径(与 root 同一命名空间),检查通过后才允许任何 fs 写。
+// Returns the unresolved write path (same namespace as root); no fs write is allowed
+// until these checks pass.
 func journalPath(root, id string) (string, error) {
 	if !txIDPattern.MatchString(id) {
 		return "", fmt.Errorf("%w: %q(需匹配 %s)", ErrInvalidID, id, txIDPattern.String())
@@ -341,26 +373,34 @@ func journalPath(root, id string) (string, error) {
 	return path, nil
 }
 
-// create 以 O_EXCL 独占创建日志并写入初始态(幂等防线,见 beginWithID 注释):
-// O_EXCL 命中已存在文件 → ErrAlreadyExists(Begin 绝不覆盖)。
-// save 以 CAS 重写日志:持锁后先重读盘上文档并与基线比对,分歧即拒。
-// 两者仅由持 t.mu 的调用路径使用(进程内一致性由互斥锁保证),
-// 跨进程串行交给文件 flock + 基线比对。
+// create exclusively creates the log with O_EXCL and writes the initial state
+// (idempotency defense, see beginWithID): O_EXCL hitting an existing file →
+// ErrAlreadyExists (Begin never overwrites).
+// save rewrites the log with CAS: after locking it re-reads the on-disk document and
+// compares it with the baseline, rejecting any divergence.
+// Both are only used by callers holding t.mu (in-process consistency via the mutex);
+// cross-process serialization is delegated to file flock + baseline comparison.
 func (t *Transaction) create() error { return t.persist(os.O_RDWR|os.O_CREATE|os.O_EXCL, false) }
 func (t *Transaction) save() error   { return t.persist(os.O_RDWR|os.O_CREATE, true) }
 
-// persist 以指定 flags 打开日志,在 LOCK_EX 下(可选)校验盘上文档、再重写全文。
-// 加锁纪律镜像 audit.go:open → LOCK_EX → defer 注册晚于 Close → LIFO 退出时先
-// LOCK_UN 再 Close;锁加在文件自身 fd 上,跨进程互斥,保证文件内容永远是完整
-// JSON 文档(撕裂写不可能;截断只发生在持锁之后,读者绝看不到半截文档)。
+// persist opens the log with the given flags, optionally validates the on-disk
+// document under LOCK_EX, and rewrites the full text.
+// Locking discipline mirrors audit.go: open → LOCK_EX → defer registered after Close
+// → LIFO releases LOCK_UN before Close; the lock is on the file's own fd, mutually
+// exclusive across processes, keeping the content a complete JSON document (no torn
+// writes; truncation happens only under the lock so readers never see a partial document).
 //
-// cas=true 时的写门(全部在持锁之后、截断之前):
-//  1. 盘上文档必须非空、可解析、内容 id 与文件名 id 一致、状态在全集内,
-//     否则 ErrJournalCorrupt(绝不覆盖已被外部改坏的文件);
-//  2. 内存基线必须存在,否则 ErrConcurrentModify(无基线无法证明盘上文档权威);
-//  3. 盘上字节必须与基线逐字节相等,否则 ErrConcurrentModify(其他进程已改写)。
+// Write gates with cas=true (all after taking the lock, before truncating):
+//  1. The on-disk document must be non-empty, parseable, its content id equal to the
+//     file-name id and its status in the full set, otherwise ErrJournalCorrupt (never
+//     overwrite a file corrupted externally);
+//  2. An in-memory baseline must exist, otherwise ErrConcurrentModify (no baseline means
+//     no proof the on-disk document is authoritative);
+//  3. On-disk bytes must equal the baseline byte-for-byte, otherwise ErrConcurrentModify
+//     (another process already rewrote it).
 //
-// 序列化放在截断之前:marshal 失败也只返回错误,不会留下被清空的日志。
+// Serialization happens before truncation: a marshal failure only returns an error and
+// never leaves an emptied log.
 func (t *Transaction) persist(flags int, cas bool) error {
 	f, err := os.OpenFile(t.journalPath, flags, journalFileMode)
 	if err != nil {
@@ -409,8 +449,9 @@ func (t *Transaction) persist(flags int, cas bool) error {
 	return nil
 }
 
-// readLocked 在**已持 LOCK_EX** 的 fd 上读出并校验日志全文,返回原始字节供
-// CAS 逐字节比对。空文档、非法 JSON、内容 id 掉包、未知状态一律 fail-closed。
+// readLocked reads and validates the full log text on an fd **already holding
+// LOCK_EX**, returning the raw bytes for CAS byte comparison. Empty document, invalid
+// JSON, swapped content id and unknown status all fail closed.
 func readLocked(f *os.File, id string) ([]byte, error) {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return nil, fmt.Errorf("tx: 定位日志失败: %w", err)
@@ -435,7 +476,8 @@ func readLocked(f *os.File, id string) ([]byte, error) {
 	return current, nil
 }
 
-// validStatus 判定状态 token 是否在全集内(Load 的 fail-closed 内容门)。
+// validStatus reports whether a status token is in the full set (Load's fail-closed
+// content gate).
 func validStatus(s Status) bool {
 	switch s {
 	case StatusProposed, StatusApplying, StatusApplied, StatusRolledBack, StatusFailed:

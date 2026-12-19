@@ -1,8 +1,10 @@
-// round.go 编排一轮巡检:清单 → 网关 → AI 客户端 → 分类 → 发信 → 状态。
+// round.go orchestrates one patrol round: checklist → gateway → AI client → classify → notify → state.
 //
-// 只读纪律:节点侧只暴露只读工具,AI 客户端唯一的写出口是网关的 report_finding。
-// 失败也是发现:节点不可达、客户端失败或超时、清单解析失败、成功退出却没交齐清单项,
-// 都产出一条巡检级发现(SelfCheckItemID)并照常投递 —— 静默的空轮次会让人以为机器健康。
+// Read-only discipline: the node side exposes only read-only tools; the AI client's only write
+// outlet is the gateway's report_finding. Failures are findings too: node unreachable, client
+// failure or timeout, checklist parse failure, or a clean exit that did not cover every checklist
+// item all produce a patrol-level finding (SelfCheckItemID) and are delivered as usual — a
+// silent empty round would make people think the machine is healthy.
 package patrol
 
 import (
@@ -24,94 +26,98 @@ import (
 )
 
 const (
-	// SelfCheckItemID 是巡检自身的失败项。它不是清单项:网关只收清单内 id,
-	// 这一条由编排层直接追加。
+	// SelfCheckItemID is the patrol's own failure item. It is not a checklist item: the gateway
+	// accepts only checklist ids, and the orchestrator appends this one directly.
 	SelfCheckItemID = "patrol-self-check"
 
-	// defaultNodeTimeout 是 AI 客户端的兜底执行时限;patrol.toml 可覆盖。
+	// defaultNodeTimeout is the fallback AI client execution limit; patrol.toml can override it.
 	defaultNodeTimeout = 10 * time.Minute
-	// shutdownTimeout 是收摊时等 handler 结束的时限(客户端已退出,正常毫秒级)。
+	// shutdownTimeout is how long teardown waits for handlers to finish (the client has already exited; normally milliseconds).
 	shutdownTimeout = 10 * time.Second
 
 	findingsFileName = "findings.jsonl"
 	promptFileName   = "prompt.txt"
 	aiStdoutFileName = "ai-client.stdout.log"
 	aiStderrFileName = "ai-client.stderr.log"
-	// stateErrorFileName 记录本轮遇到的状态文件损坏与备份路径:轮次目录是这一轮
-	// 唯一的事后现场,坏状态被重置的原因必须能在这里查到。
+	// stateErrorFileName records state-file corruption and the backup path for this round: the
+	// round directory is the only post-mortem scene of this round, so the reason a bad state was
+	// reset must be findable here.
 	stateErrorFileName = "state-error.txt"
-	// promptPlaceholder 让 [patrol.ai_client].command 自行决定提示词放在哪个参数上;
-	// 没有占位符时提示词追加为最后一个位置参数(opencode run 的提示词就是位置参数)。
+	// promptPlaceholder lets [patrol.ai_client].command choose which argument carries the prompt;
+	// without it the prompt is appended as the last positional argument (opencode run takes the
+	// prompt as a positional argument).
 	promptPlaceholder = "{prompt}"
 	roundTimeLayout   = "20060102T150405Z"
 	roundDirAttempts  = 10
 	tokenBytes        = 32
 
-	// 轮次目录里有本轮令牌与工具返回原文,同机不可读。
+	// The round directory holds this round's token and raw tool outputs; unreadable on the same machine.
 	roundDirMode  = 0o700
 	roundFileMode = 0o600
 )
 
-// errIncompleteRound 标记「客户端正常退出,但本轮发现没覆盖全部启用项」。
+// errIncompleteRound marks "the client exited cleanly, but this round's findings did not cover every enabled item".
 var errIncompleteRound = errors.New("本轮发现没有覆盖全部启用的清单项")
 
-// errNoToolCalls 标记「客户端正常退出,但一次节点工具都没调」:没有观测就没有结论。
+// errNoToolCalls marks "the client exited cleanly, but called no node tool at all": no observation means no conclusion.
 var errNoToolCalls = errors.New("本轮没有成功调用任何节点工具")
 
-// roundKeep 是每节点保留的轮次目录数(30 分钟一轮约等于 25 小时)。轮次目录里
-// 有生成的客户端配置(可能内联 provider 凭据),不设上限会让密钥无限期留存。
+// roundKeep is the number of round directories kept per node (a round every 30 minutes is about 25 hours).
+// Round directories hold generated client configs (which may inline provider credentials); without a cap keys would remain indefinitely.
 const roundKeep = 50
 
-// RunConfig 是一轮巡检的全部输入。Zero 值不可用:除 NodeTimeout 外都必填。
+// RunConfig is the full input for one patrol round. The zero value is unusable: everything except NodeTimeout is required.
 type RunConfig struct {
-	// ChecklistPath 是 patrol.toml 路径;Runner 自己读并按 NodeID 合并清单。
+	// ChecklistPath is the patrol.toml path; Runner reads it and merges the checklist by NodeID itself.
 	ChecklistPath string
-	// StatePath 是跨轮状态文件(<state 目录>/<node>.json)。
+	// StatePath is the cross-round state file (<state dir>/<node>.json).
 	StatePath string
-	// RoundRoot 是轮次目录根,一轮一个子目录。
+	// RoundRoot is the round directory root, one subdirectory per round.
 	RoundRoot string
 	NodeID    string
-	// AICommand 是 AI 客户端命令;命令里可写 {prompt} 占位符。
+	// AICommand is the AI client command; it may include a {prompt} placeholder.
 	AICommand []string
-	// NodeTimeout 只约束 AI 客户端的执行时长,零值回落 defaultNodeTimeout;
-	// 网关起停与投递不在其内(前者在本机,后者有 SMTP 连接时限)。
+	// NodeTimeout bounds only the AI client's execution time; zero falls back to defaultNodeTimeout.
+	// Gateway startup/teardown and mail delivery are outside it (the former is local, the latter has SMTP deadlines).
 	NodeTimeout time.Duration
 }
 
-// Runner 跑一轮巡检。Fleet 是节点调用面(fleet.ToolCaller 满足它),
-// Mail 是投递面(mailer.Sender 满足它);两者都可以为 nil,那样这一轮只落盘不发信。
+// Runner runs one patrol round. Fleet is the node call surface (fleet.ToolCaller satisfies it);
+// Mail is the delivery surface (mailer.Sender satisfies it); both may be nil, in which case the
+// round only persists state and sends no mail.
 type Runner struct {
 	Config RunConfig
 	Fleet  Fleet
 	Mail   Sender
-	// Now 是时钟注入缝;零值用 time.Now。
+	// Now is the clock injection seam; zero uses time.Now.
 	Now func() time.Time
-	// runAI 是 AI 客户端的执行缝;零值走真实子进程(execAI)。
+	// runAI is the AI client execution seam; zero runs the real subprocess (execAI).
 	runAI aiClientRunner
 }
 
-// aiClientRun 是一次 AI 客户端执行需要的全部上下文。
+// aiClientRun is the full context needed for one AI client execution.
 type aiClientRun struct {
-	// ConfigPath 是生成的客户端配置;通过 OPENCODE_CONFIG 交给客户端。
+	// ConfigPath is the generated client config, handed to the client via OPENCODE_CONFIG.
 	ConfigPath string
-	// Prompt 是本轮提示词。
+	// Prompt is this round's prompt.
 	Prompt string
-	// Dir 是轮次目录:客户端的工作目录,stdout/stderr 也落这里。
+	// Dir is the round directory: the client's working directory, where stdout/stderr also land.
 	Dir string
 }
 
-// aiClientRunner 执行 AI 客户端并等它退出。
+// aiClientRunner executes the AI client and waits for it to exit.
 type aiClientRunner func(ctx context.Context, spec aiClientRun) error
 
-// roundFailure 是本轮没跑完的原因:摘要进邮件,err 决定退出码。
+// roundFailure is why this round did not finish: summary goes into the mail, err decides the exit code.
 type roundFailure struct {
 	summary string
 	cause   error
 }
 
-// Run 跑一轮,返回相对上一轮的变化。error 非 nil 表示本轮没跑完,或有需要人处理的
-// 异常(例如状态文件损坏,已备份并重置),但发现、邮件与状态照常落 —— 失败本身也要
-// 送到人手里。
+// Run runs one round and returns the change relative to the previous round. A non-nil error means
+// the round did not finish cleanly, or hit an anomaly needing human attention (e.g. a corrupt
+// state file, already backed up and reset), while findings, mail and state are still persisted as
+// usual — failures themselves must reach humans too.
 func (r *Runner) Run(ctx context.Context) (Changes, error) {
 	if err := r.validate(); err != nil {
 		return Changes{}, err
@@ -123,7 +129,7 @@ func (r *Runner) Run(ctx context.Context) (Changes, error) {
 	}
 	items := EnabledItems(checklist.Items)
 	if len(items) == 0 {
-		// 没有清单项就没有一轮巡检:不起网关、不拉客户端、不发信。
+		// No checklist items means no patrol round: do not start the gateway, pull the client, or send mail.
 		return Changes{}, nil
 	}
 
@@ -133,9 +139,9 @@ func (r *Runner) Run(ctx context.Context) (Changes, error) {
 	}
 	findings, toolCalls, failure := r.inspect(ctx, dir, items)
 	if failure == nil {
-		// 成功轮也要核对覆盖:少报一项会被四分类当成「恢复」,那是假恢复。
-		// 缺项与「一次都没调」可以同时成立,两条都要说 —— 只报缺项会把
-		// 「本轮没有任何观测」这个更关键的事实盖掉。
+		// Successful rounds also check coverage: a missed item would be classified as "recovered", a false recovery.
+		// Missing items and "never called a tool" can hold together, and both must be reported — reporting only
+		// the missing items would hide the more important fact "this round had no observation at all".
 		var reasons []string
 		var causes []error
 		if missing := missingItems(items, findings); len(missing) > 0 {
@@ -158,7 +164,7 @@ func (r *Runner) Run(ctx context.Context) (Changes, error) {
 	return r.finish(ctx, dir, findings, &self, failure.cause)
 }
 
-// roundFailed 把巡检自身的失败收成一条发现,并走同一条收尾路径。
+// roundFailed condenses a patrol-level failure into one finding and takes the same finish path.
 func (r *Runner) roundFailed(ctx context.Context, summary string, cause error) (Changes, error) {
 	dir, err := r.createRoundDir()
 	if err != nil {
@@ -168,8 +174,9 @@ func (r *Runner) roundFailed(ctx context.Context, summary string, cause error) (
 	return r.finish(ctx, dir, []Finding{self}, &self, cause)
 }
 
-// inspect 起网关、跑客户端、收本轮发现。节点不可达时不再拉客户端:对着空工具面
-// 下结论只会产出无证据的噪音。
+// inspect starts the gateway, runs the client and collects this round's findings. When the node is
+// unreachable it does not pull the client: concluding against an empty tool surface only produces
+// evidence-free noise.
 func (r *Runner) inspect(ctx context.Context, dir string, items []Item) ([]Finding, int, *roundFailure) {
 	buf := &findingBuffer{}
 	g := NewGateway(r.Config.NodeID, items, r.Fleet, buf)
@@ -208,12 +215,12 @@ func (r *Runner) inspect(ctx context.Context, dir string, items []Item) ([]Findi
 	defer cancel()
 	runErr := r.aiRunner()(runCtx, aiClientRun{ConfigPath: cfgPath, Prompt: prompt, Dir: dir})
 
-	// 收摊顺序:等 handler 收尾 → 封网关(拒新发现)→ 取快照。客户端已退出,
-	// Shutdown 正常毫秒级返回,独立时限只防迟到的长连接。
+	// Teardown order: wait for handlers → close gateway (reject new findings) → take snapshot. The client
+	// has exited and Shutdown normally returns in milliseconds; the separate timeout only guards late long-lived connections.
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	_ = srv.Shutdown(shutCtx)
 	shutCancel()
-	// 计数必须在 Close 之前取:Close 会把证据池(连带调用记录)清掉。
+	// The count must be read before Close: Close clears the evidence pool (and with it the call records).
 	calls := g.CallCount()
 	_ = g.Close()
 	serveFailure := <-serveErr
@@ -227,20 +234,23 @@ func (r *Runner) inspect(ctx context.Context, dir string, items []Item) ([]Findi
 	return buf.snapshot(), calls, nil
 }
 
-// finish 是本轮的唯一收尾:落发现 → 读回 → 分类 → 发信 → 写状态。
+// finish is the round's single closing path: write findings → read back → classify → notify → save state.
 //
-// self 非 nil 表示失败轮:本轮没有观测,不能把「本轮没出现」当成恢复,状态也不覆盖
-// 上一轮的活跃项。投递失败一律不写状态 —— 下一轮重算才能重发。状态文件损坏不走失败
-// 轮:备份原件后按「没有基线」照常分类,不让一次损坏把巡检永久卡死。
+// self != nil marks a failed round: there was no observation this round, so "absent this round" must not
+// count as recovery, and state must not overwrite the previous round's active items. Delivery failure
+// writes no state — only recomputing next round can resend. A corrupt state file does not take the
+// failed-round path: back up the original and classify as "no baseline" as usual, so one corruption
+// does not stall patrol forever.
 func (r *Runner) finish(ctx context.Context, dir string, findings []Finding, self *Finding, roundErr error) (Changes, error) {
 	path := filepath.Join(dir, findingsFileName)
 
 	prev, err := LoadState(r.Config.StatePath)
 	stateReset := err != nil
 	if stateReset {
-		// 坏状态不能让这台机器永久停摆:原件改名留证,本轮按「没有基线」继续。
-		// 代价是这一轮的活跃项全会被算成新增 —— 宁可多报一遍,也不能因为一次
-		// 损坏就再不巡检;备份文件、轮次目录里的说明与退出码一起把异常留在审计里。
+		// A corrupt state must not stall this machine forever: rename the original to preserve evidence and
+		// continue this round without a baseline. The cost is that this round's active items all count as
+		// added — better to over-report once than to stop patrolling after one corruption; the backup file,
+		// the note in the round directory and the exit code leave the anomaly in the audit trail together.
 		backup, backupErr := quarantineState(r.Config.StatePath, r.now())
 		if backupErr != nil {
 			return Changes{}, errors.Join(roundErr, err, backupErr)
@@ -248,7 +258,7 @@ func (r *Runner) finish(ctx context.Context, dir string, findings []Finding, sel
 		audit := fmt.Sprintf("%s 巡检状态损坏,已备份为 %s,本轮按无基线处理:%v\n",
 			r.now().UTC().Format(time.RFC3339), backup, err)
 		if writeErr := os.WriteFile(filepath.Join(dir, stateErrorFileName), []byte(audit), roundFileMode); writeErr != nil {
-			// 留不下审计文件也要把这一轮巡检跑完,但不能吞掉写失败。
+			// Finish the round even when the audit file cannot be written, but do not swallow the write failure.
 			err = errors.Join(err, writeErr)
 		}
 		prev = map[string]Finding{}
@@ -279,8 +289,9 @@ func (r *Runner) finish(ctx context.Context, dir string, findings []Finding, sel
 		changes = Classify(prev, stored)
 		next = ActiveFindings(stored)
 		if stateReset {
-			// 状态损坏是本轮的一次性事故,已经报过;它不是节点健康基线的一部分,
-			// 不落进状态,免得下一轮平白多一封「恢复 patrol-self-check」的邮件。
+			// State corruption is a one-off incident this round, already reported; it is not part of the
+			// node's health baseline, so it does not enter state — otherwise next round would produce a
+			// gratuitous "recovered patrol-self-check" email.
 			delete(next, SelfCheckItemID)
 		}
 	}
@@ -293,8 +304,9 @@ func (r *Runner) finish(ctx context.Context, dir string, findings []Finding, sel
 	return changes, roundErr
 }
 
-// failureChanges 只保留「上一轮活跃项仍活跃」与「self-check 若是新发现」。
-// 失败轮没有观测,把缺席算成恢复会让同一封邮件既报新增又报全部旧问题恢复。
+// failureChanges keeps only "previously active items still active" and "self-check if newly found".
+// A failed round has no observation; counting absent items as recovered would make one email report
+// both new findings and every old problem recovered.
 func failureChanges(prev map[string]Finding, self Finding) Changes {
 	var ch Changes
 	for _, id := range slices.Sorted(maps.Keys(prev)) {
@@ -306,8 +318,9 @@ func failureChanges(prev map[string]Finding, self Finding) Changes {
 	return ch
 }
 
-// failureState 保留上一轮活跃项并合入 self-check(同名覆盖):下一轮成功时
-// 旧问题仍是持续,不会又变成新增;self-check 消失才算恢复。
+// failureState keeps the previous active items and merges self-check (overwriting by id): when the
+// next round succeeds old problems remain ongoing instead of becoming added again; self-check only
+// counts as recovered once it disappears.
 func failureState(prev map[string]Finding, self Finding) map[string]Finding {
 	next := make(map[string]Finding, len(prev)+1)
 	maps.Copy(next, prev)
@@ -315,8 +328,8 @@ func failureState(prev map[string]Finding, self Finding) map[string]Finding {
 	return next
 }
 
-// missingItems 返回清单里没有任何发现覆盖的 item_id(清单顺序)。网关已拒重复,
-// 所以只查缺项。
+// missingItems returns item_ids from the checklist (in checklist order) not covered by any finding.
+// The gateway already rejects duplicates, so only missing items are checked.
 func missingItems(items []Item, findings []Finding) []string {
 	seen := make(map[string]struct{}, len(findings))
 	for _, f := range findings {
@@ -331,7 +344,7 @@ func missingItems(items []Item, findings []Finding) []string {
 	return missing
 }
 
-// notify 走统一的 Notify:空变化不发信,那条判断只该有一处。
+// notify goes through the shared Notify: empty changes send no mail, and that decision should have one place only.
 func (r *Runner) notify(ctx context.Context, changes Changes) error {
 	if r.Mail == nil {
 		return nil
@@ -344,7 +357,7 @@ func (r *Runner) notify(ctx context.Context, changes Changes) error {
 	return nil
 }
 
-// serveGateway 在回环上开随机端口;返回的 channel 收到 Serve 的结局(缓冲 1)。
+// serveGateway listens on a random loopback port; the returned channel receives Serve's outcome (buffered 1).
 func serveGateway(g *Gateway) (*http.Server, string, <-chan error, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -353,11 +366,11 @@ func serveGateway(g *Gateway) (*http.Server, string, <-chan error, error) {
 	srv := &http.Server{Handler: g.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()
-	// 令牌走 Authorization 头,不拼进 URL(会进日志)。
+	// The token goes in the Authorization header, not in the URL (which would end up in logs).
 	return srv, "http://" + ln.Addr().String() + "/mcp", done, nil
 }
 
-// aiRunner 返回本轮使用的执行器:测试注入优先,否则走真实子进程。
+// aiRunner returns the executor for this round: an injected test runner takes priority, otherwise the real subprocess.
 func (r *Runner) aiRunner() aiClientRunner {
 	if r.runAI != nil {
 		return r.runAI
@@ -365,7 +378,7 @@ func (r *Runner) aiRunner() aiClientRunner {
 	return r.execAI
 }
 
-// execAI 拉起 AI 客户端:不经 shell,stdout/stderr 落轮次目录便于事后核对。
+// execAI launches the AI client without a shell; stdout/stderr land in the round directory for later inspection.
 func (r *Runner) execAI(ctx context.Context, spec aiClientRun) error {
 	argv := expandPrompt(r.Config.AICommand, spec.Prompt)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
@@ -390,7 +403,7 @@ func (r *Runner) execAI(ctx context.Context, spec aiClientRun) error {
 	return nil
 }
 
-// expandPrompt 把提示词交给客户端:命令里写了 {prompt} 就替换,否则追加为最后一个参数。
+// expandPrompt hands the prompt to the client: if the command contains {prompt} it is replaced, otherwise appended as the last argument.
 func expandPrompt(argv []string, prompt string) []string {
 	out := make([]string, len(argv))
 	found := false
@@ -408,8 +421,8 @@ func expandPrompt(argv []string, prompt string) []string {
 	return out
 }
 
-// mergeEnv 覆盖一个环境变量。直接 append 会留下两条同名项,exec 传下去后
-// libc 取第一条,新值反而看不见。
+// mergeEnv overrides one environment variable. Appending directly would leave two entries with the
+// same name, and libc reads the first after exec, so the new value would be invisible.
 func mergeEnv(env []string, key, value string) []string {
 	prefix := key + "="
 	out := make([]string, 0, len(env)+1)
@@ -430,7 +443,7 @@ func newRoundToken() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
-// buildPrompt 把清单项拼成提示词。tools 是提示级建议,不是强制白名单。
+// buildPrompt assembles the prompt from the checklist items. tools is hint-level guidance, not an enforced allowlist.
 func buildPrompt(nodeID string, items []Item) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "对节点 %q 做一轮只读巡检。只观察、只报告,不要执行任何修复动作。\n\n", nodeID)
@@ -447,11 +460,11 @@ func buildPrompt(nodeID string, items []Item) string {
 	return b.String()
 }
 
-// selfCheckFinding 把巡检自身的失败变成一条发现。证据是对端错误的原文
-// (巡检自己的事实,不是模型的转述),因此不过网关那道「工具返回子串」校验。
-// 摘要压成一行:它要拼进邮件的 bullet,而 errors.Join 的 Error() 用换行连接各条
-// cause,原样拼进去会把一条发现撕成两段。证据侧保留原文 —— findings.jsonl 是 JSON,
-// 换行会被转义,不存在断行问题。
+// selfCheckFinding turns a patrol-level failure into one finding. Evidence is the verbatim error text
+// from the peer (patrol's own fact, not the model's paraphrase), so it skips the gateway's "substring
+// of tool output" check. The summary is flattened to one line: it goes into an email bullet, and
+// errors.Join's Error() joins causes with newlines, which would split one finding into two. Evidence
+// keeps the verbatim text — findings.jsonl is JSON, so newlines are escaped and there is no line break issue.
 func selfCheckFinding(nodeID, summary string, cause error) Finding {
 	return Finding{
 		Node:     nodeID,
@@ -463,7 +476,8 @@ func selfCheckFinding(nodeID, summary string, cause error) Finding {
 	}
 }
 
-// appendSelfCheck 保证巡检级发现唯一:清单里若恰好有同名项,巡检自身的失败优先。
+// appendSelfCheck guarantees patrol-level findings are unique: if the checklist happens to contain an
+// item with the same id, patrol's own failure wins.
 func appendSelfCheck(findings []Finding, self Finding) []Finding {
 	out := make([]Finding, 0, len(findings)+1)
 	for _, f := range findings {
@@ -474,8 +488,8 @@ func appendSelfCheck(findings []Finding, self Finding) []Finding {
 	return append(out, self)
 }
 
-// findingBuffer 是网关的发现收集器。网关保证 Append 串行,收摊时仍可能与迟到的
-// handler 交错 —— 加锁让快照与 Append 不可能并发。
+// findingBuffer is the gateway's finding collector. The gateway guarantees serial Append, but at
+// teardown a late handler can still interleave — locking keeps snapshot and Append from racing.
 type findingBuffer struct {
 	mu       sync.Mutex
 	findings []Finding

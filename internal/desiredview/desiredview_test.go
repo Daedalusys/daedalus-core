@@ -1,8 +1,8 @@
 package desiredview
 
-// desiredview_test.go —— 钉死 docs/desired-state-projection.md 的投影语义:
-// T1/T2/T3 锚例、五类失败路径、封闭映射与 fail-closed 解析门、
-// List→Project 全链路(临时 journal 根)。
+// desiredview_test.go pins the projection semantics in docs/desired-state-projection.md:
+// the T1/T2/T3 anchor case, five failure paths, the closed mapping and fail-closed
+// parse gate, and the full List→Project chain (temporary journal root).
 
 import (
 	"encoding/json"
@@ -31,13 +31,14 @@ func setStep(t *testing.T, adapter, name, desired string) tx.Step {
 	return tx.Step{Adapter: adapter, Args: raw}
 }
 
-// TestT1T2T3 锚例:T1 active、T2 inactive、rollback T2(状态翻 rolled_back)
-// ⇒ 当前期望回到 active,source_tx 指回 T1。
+// TestT1T2T3 anchor case: T1 active, T2 inactive, rollback T2 (status flips to
+// rolled_back) => the current desired state returns to active and source_tx points
+// back to T1.
 func TestT1T2T3(t *testing.T) {
 	t0 := time.Unix(1767225600, 0).UTC()
 	t1 := appliedTx("1111111111111111", t0, setStep(t, "service.set", "nginx", "active"))
 	t2 := appliedTx("2222222222222222", t0.Add(time.Hour), setStep(t, "service.set", "nginx", "inactive"))
-	t2.Status = tx.StatusRolledBack // 模拟 tx rollback 后的最新状态
+	t2.Status = tx.StatusRolledBack // simulate the latest status after a tx rollback
 
 	v, err := Project([]*tx.Transaction{t1, t2})
 	if err != nil {
@@ -52,8 +53,8 @@ func TestT1T2T3(t *testing.T) {
 	}
 }
 
-// TestOnlyAppliedContributes 钉失败路径:proposed/applying/failed 一律不进视图
-// (apply failed、partial apply、abandoned 共用这条规则)。
+// TestOnlyAppliedContributes pins the failure path: proposed/applying/failed
+// never enter the view (apply failed, partial apply and abandoned share this rule).
 func TestOnlyAppliedContributes(t *testing.T) {
 	t0 := time.Unix(1767225600, 0).UTC()
 	step := setStep(t, "service.set", "nginx", "inactive")
@@ -73,8 +74,9 @@ func TestOnlyAppliedContributes(t *testing.T) {
 	}
 }
 
-// TestLastWriteWins 同事务内多步 + 跨事务:同资源后写覆盖前写;
-// superseded 无需显式状态。
+// TestLastWriteWins covers multiple steps in one transaction and across
+// transactions: later writes to the same resource override earlier ones;
+// superseded needs no explicit state.
 func TestLastWriteWins(t *testing.T) {
 	t0 := time.Unix(1767225600, 0).UTC()
 	a := appliedTx("aaaaaaaaaaaaaaaa", t0,
@@ -83,7 +85,7 @@ func TestLastWriteWins(t *testing.T) {
 		setStep(t, "package.set", "curl", "present"),
 	)
 	b := appliedTx("bbbbbbbbbbbbbbbb", t0.Add(time.Minute),
-		setStep(t, "service.set", "nginx", "unmanaged-nope")) // 词汇表外也照投:provider 层管词表
+		setStep(t, "service.set", "nginx", "unmanaged-nope")) // out-of-vocabulary values still project: the provider layer owns the vocabulary
 	v, err := Project([]*tx.Transaction{a, b})
 	if err != nil {
 		t.Fatal(err)
@@ -96,15 +98,16 @@ func TestLastWriteWins(t *testing.T) {
 	if !ok || pkg.DesiredState != "present" || pkg.SourceTx != a.ID {
 		t.Fatalf("同事务其他资源行丢失或错源: %+v", pkg)
 	}
-	// Entries 确定性排序:(kind,name) 升序 → package 在 service 前。
+	// Entries sorts deterministically: ascending (kind,name) → package before service.
 	es := v.Entries()
 	if len(es) != 2 || es[0].Kind != objectmodel.KindPackage {
 		t.Fatalf("Entries 排序异常: %+v", es)
 	}
 }
 
-// TestClosedMapping 封闭映射:表外 adapter 忽略;表内 args 损坏/未知键/空名
-// 一律整体报错(fail-closed,不静默丢期望)。
+// TestClosedMapping: the mapping is closed — out-of-table adapters are ignored;
+// in-table corrupt args, unknown keys and empty names all fail the whole projection
+// (fail-closed, never silently drop a desired state).
 func TestClosedMapping(t *testing.T) {
 	t0 := time.Unix(1767225600, 0).UTC()
 
@@ -125,8 +128,9 @@ func TestClosedMapping(t *testing.T) {
 	}
 }
 
-// TestListAndLoadRoundTrip 全链路:真实 journal 根(temp dir)下
-// begin→propose→apply 两笔 + 一笔 rolled_back,Load 投影正确。
+// TestListAndLoadRoundTrip covers the full chain: under a real journal root
+// (temp dir) with two begin→propose→apply transactions and one rolled_back,
+// Load projects them correctly.
 func TestListAndLoadRoundTrip(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("DAEDALUS_TX_DIR", root)
@@ -172,8 +176,8 @@ func TestListAndLoadRoundTrip(t *testing.T) {
 	}
 }
 
-// TestListOrderingAndStrays 钉 List:杂散文件跳过、同刻按 id 升序、
-// 合法命名但内容损坏 → fail-closed 报错。
+// TestListOrderingAndStrays pins List: stray files are skipped, equal timestamps
+// order by ascending id, and a valid name with corrupt content fails closed.
 func TestListOrderingAndStrays(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("DAEDALUS_TX_DIR", root)

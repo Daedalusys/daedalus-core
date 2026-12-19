@@ -1,9 +1,10 @@
 package patrol
 
-// 本文件钉住一轮巡检的编排语义:变化才发信、失败也是发现、空清单什么都不做,
-// 以及生成的客户端配置真的把「除本轮网关外全 deny」表达出来了。
-// 假 AI 客户端走真实 MCP 连接(从轮次目录里读配置),配置生成、令牌与网关三者
-// 一起被钉住,而不是绕过装配直接调内部函数。
+// This file pins the orchestration semantics of one patrol round: mail only on change, failure is also
+// a finding, an empty checklist does nothing, and the generated client config really expresses
+// "deny everything except this round's gateway". The fake AI client goes over a real MCP connection
+// (reading config from the round directory), so config generation, token and gateway are pinned
+// together rather than bypassed by calling internals directly.
 
 import (
 	"context"
@@ -27,7 +28,7 @@ import (
 
 const roundTestNode = "lab-a"
 
-// roundFleet 是节点调用面的测试替身:固定工具表、固定返回原文。
+// roundFleet is the node call surface test double: fixed tool table, fixed output text.
 type roundFleet struct {
 	tools   []agentv1.ToolDescriptor
 	listErr error
@@ -65,7 +66,7 @@ func serviceTool() agentv1.ToolDescriptor {
 	}
 }
 
-// mailSpy 记录投递;err 用来模拟 SMTP 故障。
+// mailSpy records deliveries; err simulates an SMTP failure.
 type mailSpy struct {
 	mu       sync.Mutex
 	subjects []string
@@ -105,7 +106,7 @@ func (m *mailSpy) lastBody() string {
 	return m.bodies[len(m.bodies)-1]
 }
 
-// aiReport 是要交给网关的一条发现;evidence 为真时先从节点工具取一段原文。
+// aiReport is one finding to hand to the gateway; when evidence is true, first fetch a raw snippet from the node tool.
 type aiReport struct {
 	itemID   string
 	status   string
@@ -114,8 +115,8 @@ type aiReport struct {
 	evidence bool
 }
 
-// bearerTransport 让测试客户端按配置里的 Authorization 头访问网关 ——
-// 与生产客户端读同一份配置、走同一条令牌中间件。
+// bearerTransport lets the test client reach the gateway with the Authorization header from the config —
+// the same config production clients read and the same token middleware.
 type bearerTransport struct{ token string }
 
 func (b bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -124,8 +125,8 @@ func (b bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(clone)
 }
 
-// newFakeAIClient 用真实 MCP 客户端跑一轮:配置从轮次目录读,工具名与放行规则
-// 都在这里被核对,任何一处漂移都会让本轮测试失败。
+// newFakeAIClient runs one round with a real MCP client: config is read from the round directory and tool names
+// and allow rules are checked here, so any drift fails the test.
 func newFakeAIClient(t *testing.T, nodeID string, reports []aiReport) aiClientRunner {
 	t.Helper()
 	return func(ctx context.Context, spec aiClientRun) error {
@@ -176,9 +177,9 @@ func newFakeAIClient(t *testing.T, nodeID string, reports []aiReport) aiClientRu
 				"severity": rep.severity,
 				"summary":  rep.summary,
 			}
-			// 真实模型报 ok 之前也查过机器:每次都调一次节点工具,只有报问题
-			// 时才把返回原文当证据贴上去。「一次都没调过」的形态由
-			// newFakeAIClientNoTools 单独覆盖。
+			// The real model also checks the machine before reporting ok: it calls the node tool every time, and only
+			// attaches the raw output as evidence when reporting a problem. The "never called a tool at all" shape is
+			// covered separately by newFakeAIClientNoTools.
 			res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: nodeTool})
 			if err != nil {
 				t.Fatalf("调用节点工具 %s 失败: %v", nodeTool, err)
@@ -196,8 +197,9 @@ func newFakeAIClient(t *testing.T, nodeID string, reports []aiReport) aiClientRu
 	}
 }
 
-// newFakeAIClientNoTools 造一个只交结论、不查机器的客户端:每项都报 ok,
-// 一次节点工具都不调。这是「静默的空轮次」的形状,本轮必须判失败。
+// newFakeAIClientNoTools builds a client that only submits conclusions without checking the machine:
+// reports ok for every item and calls no node tool at all. This is the "silent empty round" shape and
+// the round must be judged failed.
 func newFakeAIClientNoTools(t *testing.T, nodeID string, reports []aiReport) aiClientRunner {
 	t.Helper()
 	return func(ctx context.Context, spec aiClientRun) error {
@@ -240,7 +242,7 @@ func newFakeAIClientNoTools(t *testing.T, nodeID string, reports []aiReport) aiC
 	}
 }
 
-// textOf 取 MCP 结果里的文本内容。
+// textOf extracts the text content from an MCP result.
 func textOf(t *testing.T, res *mcp.CallToolResult) string {
 	t.Helper()
 	var b strings.Builder
@@ -252,7 +254,7 @@ func textOf(t *testing.T, res *mcp.CallToolResult) string {
 	return b.String()
 }
 
-// readAIClientConfig 解析生成的客户端配置。
+// readAIClientConfig parses the generated client config.
 type parsedAIClientConfig struct {
 	Permissions []struct {
 		Action   string `json:"action"`
@@ -285,7 +287,7 @@ func readAIClientConfig(path string) (parsedAIClientConfig, error) {
 	return cfg, nil
 }
 
-// ruleMatches 只支持一个 * 通配:测试只用来钉 patrol-node_* 这类前缀规则。
+// ruleMatches supports a single * wildcard only: tests use it to pin prefix rules like patrol-node_*.
 func ruleMatches(pattern, action string) bool {
 	i := strings.IndexByte(pattern, '*')
 	if i < 0 {
@@ -294,7 +296,7 @@ func ruleMatches(pattern, action string) bool {
 	return strings.HasPrefix(action, pattern[:i]) && strings.HasSuffix(action, pattern[i+1:])
 }
 
-// writeChecklist 落一份清单夹具并返回路径。
+// writeChecklist writes a checklist fixture and returns its path.
 func writeChecklist(t *testing.T, body string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "patrol.toml")
@@ -319,7 +321,7 @@ prompt = "系统日志里有没有值得报的异常?"
 severity = "info"
 `
 
-// roundDir 找出本轮目录(只有一个轮次时)。
+// roundDir finds this round's directory (when there is only one round).
 func roundDir(t *testing.T, root string) string {
 	t.Helper()
 	dirs, err := filepath.Glob(filepath.Join(root, roundTestNode+"-*"))
@@ -333,7 +335,7 @@ func roundDir(t *testing.T, root string) string {
 }
 
 func TestRunner_RoundClassifiesAndSendsOnlyChanges(t *testing.T) {
-	// 屏蔽宿主全局客户端配置:这条用例只钉「无全局配置」分支。
+	// Mask the host's global client config: this case pins only the "no global config" branch.
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	root := t.TempDir()
@@ -372,7 +374,7 @@ func TestRunner_RoundClassifiesAndSendsOnlyChanges(t *testing.T) {
 		t.Errorf("证据原文必须进邮件:\n%s", body)
 	}
 
-	// 第二轮:同样的发现 → 持续项,不再发信。
+	// Round 2: same finding → ongoing, no more mail.
 	r.Now = func() time.Time { return now.Add(30 * time.Minute) }
 	changes, err = r.Run(context.Background())
 	if err != nil {
@@ -388,7 +390,7 @@ func TestRunner_RoundClassifiesAndSendsOnlyChanges(t *testing.T) {
 		t.Fatalf("同一发现第二轮不该重复发信,实际累计 %d 封", got)
 	}
 
-	// 状态文件只留活跃项:ok 项不进去,下一轮再出问题才算新增。
+	// The state file keeps only active items: ok items do not enter, so a problem next round counts as added.
 	st, err := LoadState(r.Config.StatePath)
 	if err != nil {
 		t.Fatalf("读状态失败: %v", err)
@@ -414,7 +416,7 @@ func TestRunner_NodeUnreachableBecomesFinding(t *testing.T) {
 		Fleet: &roundFleet{listErr: status.Error(codes.Unavailable, "fleet: 节点 lab-a 未注册")},
 		Mail:  mail,
 	}
-	// 节点不可达时不该再拉起 AI 客户端:朝空工具面下结论只会产出无证据的噪音。
+	// Do not pull the AI client when the node is unreachable: concluding against an empty tool surface only produces evidence-free noise.
 	r.runAI = func(context.Context, aiClientRun) error {
 		t.Error("节点不可达时不该拉起 AI 客户端")
 		return nil
@@ -435,7 +437,7 @@ func TestRunner_NodeUnreachableBecomesFinding(t *testing.T) {
 		t.Errorf("邮件必须说清是哪一步失败:\n%s", body)
 	}
 
-	// 发现照常落盘:证据可核对。
+	// Findings still persist as usual: evidence can be checked.
 	findings, err := ReadFindings(filepath.Join(roundDir(t, r.Config.RoundRoot), findingsFileName))
 	if err != nil {
 		t.Fatalf("读发现文件失败: %v", err)
@@ -444,7 +446,7 @@ func TestRunner_NodeUnreachableBecomesFinding(t *testing.T) {
 		t.Fatalf("落盘的发现不对: %+v", findings)
 	}
 
-	// 第二轮仍然不可达 → 持续项,不再重复打扰。
+	// Round 2 still unreachable → ongoing, no repeated disturbance.
 	r.Now = func() time.Time { return time.Date(2026, 11, 25, 9, 30, 0, 0, time.UTC) }
 	changes, err = r.Run(context.Background())
 	if err == nil {
@@ -488,7 +490,7 @@ func TestRunner_EmptyChecklistDoesNothing(t *testing.T) {
 	if mail.count() != 0 {
 		t.Fatalf("空清单不该发信,实际 %d 封", mail.count())
 	}
-	// 没有清单项就没有这一轮:连轮次目录都不建。
+	// No checklist items means no round: not even a round directory is created.
 	if _, err := os.Stat(r.Config.RoundRoot); !os.IsNotExist(err) {
 		t.Fatalf("空清单不该创建轮次目录,stat err=%v", err)
 	}
@@ -501,7 +503,7 @@ func TestRunner_ChecklistParseFailureBecomesFinding(t *testing.T) {
 	mail := &mailSpy{}
 	r := &Runner{
 		Config: RunConfig{
-			// 未知键:清单解析 fail-closed。
+			// Unknown key: checklist parsing is fail-closed.
 			ChecklistPath: writeChecklist(t, "[patrol]\nbogus_key = 1\n"),
 			StatePath:     filepath.Join(root, "state", roundTestNode+".json"),
 			RoundRoot:     filepath.Join(root, "round"),
@@ -538,7 +540,7 @@ func TestRunner_AIClientFailureBecomesFinding(t *testing.T) {
 			StatePath:     filepath.Join(root, "state", roundTestNode+".json"),
 			RoundRoot:     filepath.Join(root, "round"),
 			NodeID:        roundTestNode,
-			// 真实子进程路径:/bin/false 以非零退出。
+			// Real subprocess path: /bin/false exits non-zero.
 			AICommand:   []string{"/bin/false"},
 			NodeTimeout: 30 * time.Second,
 		},
@@ -556,7 +558,7 @@ func TestRunner_AIClientFailureBecomesFinding(t *testing.T) {
 	if body := mail.lastBody(); !strings.Contains(body, "AI 客户端失败") {
 		t.Errorf("邮件必须点明 AI 客户端失败:\n%s", body)
 	}
-	// 客户端日志照常落盘,方便事后核对它到底说了什么。
+	// Client logs land on disk as usual, so what it actually said can be checked afterwards.
 	if _, err := os.Stat(filepath.Join(roundDir(t, r.Config.RoundRoot), aiStderrFileName)); err != nil {
 		t.Errorf("AI 客户端 stderr 日志缺失: %v", err)
 	}
@@ -607,7 +609,7 @@ func TestRunner_ExecPassesPromptAndWritesRoundDir(t *testing.T) {
 			StatePath:     filepath.Join(root, "state", roundTestNode+".json"),
 			RoundRoot:     filepath.Join(root, "round"),
 			NodeID:        roundTestNode,
-			// 占位符替换:提示词作为参数交给客户端,不走 shell。
+			// Placeholder replacement: the prompt is passed as an argument to the client, never through a shell.
 			AICommand:   []string{"/bin/echo", "start", "{prompt}"},
 			NodeTimeout: 10 * time.Second,
 		},
@@ -616,7 +618,7 @@ func TestRunner_ExecPassesPromptAndWritesRoundDir(t *testing.T) {
 	}
 
 	changes, err := r.Run(context.Background())
-	// echo 只回显,不交任何发现:成功退出但清单一项都没覆盖,按失败轮处理。
+	// echo only echoes and submits no finding: clean exit with zero checklist coverage counts as a failed round.
 	if err == nil {
 		t.Fatal("客户端没交任何发现时必须判本轮失败")
 	}
@@ -644,7 +646,7 @@ func TestRunner_ExecPassesPromptAndWritesRoundDir(t *testing.T) {
 			t.Errorf("轮次目录缺少 %s: %v", name, err)
 		}
 	}
-	// 配置里有本轮令牌:必须只有属主可读。
+	// The config holds this round's token: must be owner-readable only.
 	info, err := os.Stat(filepath.Join(dir, aiConfigName))
 	if err != nil {
 		t.Fatalf("stat 客户端配置失败: %v", err)
@@ -668,7 +670,7 @@ func TestActionName_RuleMatchesEveryTool(t *testing.T) {
 		}
 	}
 
-	// 网关可能暴露的工具名形态:report_finding、节点前缀、插件消歧、序号后缀。
+	// Tool name shapes the gateway may expose: report_finding, node prefix, plugin disambiguation, sequence suffix.
 	tools := []string{
 		"report_finding",
 		"lab_a_service_list",
@@ -680,7 +682,7 @@ func TestActionName_RuleMatchesEveryTool(t *testing.T) {
 			t.Errorf("放行规则 %q 命中不了工具 %q 的动作名 %q", allowRule(), tool, ActionName(aiServerName, tool))
 		}
 	}
-	// 下划线形态一条也命中不了:这是「规则必须保留 -」的回归钉子。
+	// The underscore spelling matches nothing: this is the regression pin for "the rule must keep -".
 	if ruleMatches("patrol_node_*", ActionName(aiServerName, "report_finding")) {
 		t.Errorf("patrol_node_* 不该命中 patrol-node_report_finding")
 	}
@@ -717,7 +719,7 @@ func TestWriteAIClientConfig_DenyAllThenAllowGateway(t *testing.T) {
 	if got := server.Headers["Authorization"]; got != "Bearer round-token" {
 		t.Errorf("Authorization = %q", got)
 	}
-	// 没有全局配置时不该凭空写模型字段:模型由命令行 --model 或全局配置决定。
+	// With no global config, do not invent model fields: the model comes from the CLI --model or the global config.
 	if cfg.Model != "" || cfg.SmallModel != "" || len(cfg.Provider) != 0 {
 		t.Errorf("无全局配置时不该有模型字段: %+v", cfg)
 	}
@@ -824,7 +826,7 @@ func TestSelfCheckFinding_CarriesErrorText(t *testing.T) {
 	if len(f.Evidence) != 1 || !strings.Contains(f.Evidence[0].Output, "未注册") {
 		t.Fatalf("证据必须是错误原文: %+v", f.Evidence)
 	}
-	// 证据保留原文(多行也在),摘要压成一行:摘要进邮件是「一行一条」。
+	// Evidence keeps the verbatim text (even multi-line); summary is flattened to one line: summaries enter email as "one line per finding".
 	multi := selfCheckFinding("lab-a", "本轮不完整", errors.Join(
 		fmt.Errorf("本轮发现没有覆盖全部启用的清单项"),
 		fmt.Errorf("本轮没有成功调用任何节点工具")))
@@ -834,14 +836,14 @@ func TestSelfCheckFinding_CarriesErrorText(t *testing.T) {
 	if !strings.Contains(multi.Evidence[0].Output, "\n") {
 		t.Fatalf("证据要保留原文换行: %q", multi.Evidence[0].Output)
 	}
-	// 清单里若恰好有同名项,巡检自身的失败优先,避免同一轮两条同 id 落盘失败。
+	// If the checklist happens to contain an item with the same id, patrol's own failure wins, avoiding two same-id findings failing to persist in one round.
 	got := appendSelfCheck([]Finding{{ItemID: SelfCheckItemID, Node: "lab-a"}, {ItemID: "disk-health"}}, f)
 	if len(got) != 2 || got[len(got)-1].Summary != f.Summary {
 		t.Fatalf("追加巡检级发现后形状不对: %+v", got)
 	}
 }
 
-// newRoundRunner 装配一份各用例共用的 Runner;state/round 目录隔离在 root 下。
+// newRoundRunner assembles a Runner shared by the cases; state/round dirs are isolated under root.
 func newRoundRunner(t *testing.T, root string, fleet Fleet, mail Sender) *Runner {
 	t.Helper()
 	return &Runner{

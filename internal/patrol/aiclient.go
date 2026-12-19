@@ -1,8 +1,10 @@
-// aiclient.go 生成本轮 AI 客户端(默认 opencode)的临时配置。
+// aiclient.go generates the temporary config for this round's AI client (opencode by default).
 //
-// 客户端配置是**追加层**:OPENCODE_CONFIG 指向的文件叠加在全局配置之上,不替换它。
-// 因此 deny-all 必须写在这里(规则按序匹配、后者胜),不能指望全局没有别的 allow。
-// 轮次令牌只落轮次目录(0600);模型凭据在客户端自己的 auth.json,不抄进这里。
+// The client config is an **overlay layer**: the file pointed to by OPENCODE_CONFIG is
+// layered on top of the global config rather than replacing it. So deny-all must be
+// written here (rules match in order, later wins); do not rely on the global config
+// having no other allow. The round token is written only to the round directory (0600);
+// model credentials live in the client's own auth.json and are not copied here.
 package patrol
 
 import (
@@ -14,22 +16,25 @@ import (
 )
 
 const (
-	// aiServerName 是网关在客户端配置里的 server 名;动作名 = <server>_<tool>(见 ActionName)。
+	// aiServerName is the gateway's server name in the client config; action name = <server>_<tool> (see ActionName).
 	aiServerName = "patrol-node"
-	// aiConfigName / aiConfigMode:配置里有本轮令牌,与轮次目录同生命周期、同机不可读。
+	// aiConfigName / aiConfigMode: the config holds this round's token and matches the round
+	// directory's lifetime and machine-local unreadability.
 	aiConfigName = "opencode.json"
 	aiConfigMode = 0o600
 
 	aiConfigSchema = "https://opencode.ai/config.json"
-	// aiGlobalConfigRel 是全局配置相对用户配置目录的位置:模型配置从这里继承。
+	// aiGlobalConfigRel is the global config's location relative to the user config dir:
+	// model config is inherited from here.
 	aiGlobalConfigRel = "opencode/opencode.json"
 )
 
-// ActionName 把「server 名 + 工具名」拼成客户端动作名:只把字母、数字、_、- 之外的
-// 字符换成 _,保留 - 与 _。
+// ActionName joins "server name + tool name" into a client action name: anything other
+// than letters, digits, _, - is replaced with _, keeping - and _.
 //
-// server 名 patrol-node 的工具动作名是 patrol-node_report_finding,不是
-// patrol_node_report_finding —— 写错前缀的放行规则一条也命中不了,客户端会被 deny-all 挡住。
+// For server name patrol-node the tool action name is patrol-node_report_finding, not
+// patrol_node_report_finding — a rule with the wrong prefix matches nothing and the
+// client gets blocked by deny-all.
 func ActionName(server, tool string) string {
 	return normalizeActionPart(server) + "_" + normalizeActionPart(tool)
 }
@@ -77,7 +82,7 @@ type aiClientConfig struct {
 	Provider    json.RawMessage    `json:"provider,omitempty"`
 }
 
-// WriteAIClientConfig 在 dir 下写本轮客户端配置,返回配置路径(供 OPENCODE_CONFIG 使用)。
+// WriteAIClientConfig writes this round's client config under dir and returns the config path (for OPENCODE_CONFIG).
 func WriteAIClientConfig(dir, endpoint, token string) (string, error) {
 	cfg := aiClientConfig{
 		Schema: aiConfigSchema,
@@ -104,7 +109,7 @@ func WriteAIClientConfig(dir, endpoint, token string) (string, error) {
 	}
 
 	path := filepath.Join(dir, aiConfigName)
-	// 先按 0600 建文件再写:WriteFile 不会收紧已存在文件的权限。
+	// Create the file at 0600 before writing: WriteFile does not tighten an existing file's mode.
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, aiConfigMode)
 	if err != nil {
 		return "", fmt.Errorf("创建 AI 客户端配置 %s 失败: %w", path, err)
@@ -119,12 +124,14 @@ func WriteAIClientConfig(dir, endpoint, token string) (string, error) {
 	return path, nil
 }
 
-// mergeGlobalAIConfig 把全局配置的 model / small_model / provider 抄进本轮配置 ——
-// 客户端不会自动继承全局 provider(靶场实测),缺了它模型就没有来源。
+// mergeGlobalAIConfig copies the global config's model / small_model / provider into
+// this round's config — the client does not inherit the global provider automatically
+// (measured on a lab run), and without it the model has no source.
 //
-// provider 整块原样继承:若全局把它内联成含 apiKey 的字面量,密钥就会出现在轮次
-// 目录的 opencode.json 里(0600,但轮次目录无保留策略);敏感环境请改用 command 的
-// --model。auth.json 里的凭据不在配置里,不抄。
+// provider is inherited as a whole block: if the global config inlines it as a literal
+// containing apiKey, the key ends up in the round directory's opencode.json (0600, but
+// the round directory has no retention policy); sensitive environments should switch to
+// the command's --model. Credentials in auth.json are not in the config and are not copied.
 func mergeGlobalAIConfig(cfg *aiClientConfig) error {
 	path, ok := globalAIConfigPath()
 	if !ok {
@@ -150,7 +157,7 @@ func mergeGlobalAIConfig(cfg *aiClientConfig) error {
 	return nil
 }
 
-// globalAIConfigPath 返回全局客户端配置路径;不存在时 ok=false(不是错误)。
+// globalAIConfigPath returns the global client config path; ok=false when absent (not an error).
 func globalAIConfigPath() (string, bool) {
 	base, err := os.UserConfigDir()
 	if err != nil {

@@ -1,19 +1,22 @@
-// 回滚计划生成器。
+// Rollback plan generator.
 //
-// 职责切分:本文件只做**排序与筛选**——逆序排列、剔除无逆可执行的步骤。
-// "怎么逆"是适配器领域(service.set 的单元文件恢复 + ActiveState 反动词由
-// daedalus-tx 适配器实现),tx 层不理解、也不得理解任何适配器语义;计划步骤里的
-// BeforeState 保持适配器写入的原始 JSON,原样持久化、原样交还执行者。
+// Responsibility split: this file only does **ordering and filtering** — reverse
+// ordering and dropping steps with no executable inverse. "How to invert" is
+// adapter-domain (service.set's unit file restore and ActiveState reverse verb are
+// implemented by the daedalus-tx adapter); the tx layer neither understands nor may
+// understand any adapter semantics. BeforeState in plan steps stays the raw JSON the
+// adapter wrote, persisted verbatim and returned verbatim to the executor.
 package tx
 
-// BuildRollbackPlan 由正向步骤列表生成逆序回滚计划:
-//   - 逆序:最后施加的副作用最先解除(LIFO 补偿事务语义);
-//   - 筛选:只有 BeforeState 非空的步骤才有"有意义的逆"——没有快照就没有
-//     可恢复状态,空 BeforeState 的步骤(纯读探测、无副作用声明)直接剔除;
-//   - 纯函数:不修改入参(逐步值拷贝),可安全对任意步骤切片调用。
+// BuildRollbackPlan generates a reverse-order rollback plan from the forward step list:
+//   - reverse order: the last applied side effect is undone first (LIFO compensating transaction semantics);
+//   - filter: only steps with non-empty BeforeState have a "meaningful inverse" — without
+//     a snapshot there is no restorable state, so steps with empty BeforeState (pure read
+//     probes, no declared side effect) are dropped;
+//   - pure function: does not mutate its input (steps are copied by value) and is safe to call on any step slice.
 //
-// 调用点:mark(applied) 固化计划(daedalus-tx 的 rollback 子命令从日志读取
-// RollbackPlan.Steps,按序交给适配器逆向执行)。
+// Call sites: mark(applied) freezes the plan (the daedalus-tx rollback subcommand reads
+// RollbackPlan.Steps from the log and hands them in order to adapters for reverse execution).
 func BuildRollbackPlan(steps []Step) RollbackPlan {
 	plan := RollbackPlan{}
 	for i := len(steps) - 1; i >= 0; i-- {

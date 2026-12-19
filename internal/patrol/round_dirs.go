@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// createRoundDir 建本轮目录 <RoundRoot>/<node>-<ts>;同一秒重跑时加序号后缀。
+// createRoundDir creates this round's directory <RoundRoot>/<node>-<ts>; a rerun in the same second gets a numeric suffix.
 func (r *Runner) createRoundDir() (string, error) {
 	if err := os.MkdirAll(r.Config.RoundRoot, roundDirMode); err != nil {
 		return "", fmt.Errorf("创建轮次目录根 %s 失败: %w", r.Config.RoundRoot, err)
@@ -37,9 +37,10 @@ func (r *Runner) createRoundDir() (string, error) {
 	return "", fmt.Errorf("轮次目录 %s 已存在且加序号仍冲突", base)
 }
 
-// pruneRoundDirs 只保留最近 keep 个本节点的轮次目录。目录名以 UTC 时间戳结尾,
-// 字典序即时间序;别的节点的现场不碰。清理失败不影响本轮 —— 留一堆旧目录比
-// 因为清理失败停掉巡检轻得多。
+// pruneRoundDirs keeps only the most recent keep round dirs for this node. Directory names
+// end in a UTC timestamp, so lexicographic order is time order; other nodes' scenes are
+// untouched. Prune failure does not affect the round — keeping a pile of old dirs is much
+// lighter than stopping patrol because pruning failed.
 func pruneRoundDirs(root, nodeID string, keep int) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -60,8 +61,8 @@ func pruneRoundDirs(root, nodeID string, keep int) {
 	}
 }
 
-// sortRoundDirs 按 (时间戳, 序号) 排序。纯字典序会把同秒的 -10 排到 -2 前面,
-// 清理时先删掉的就不是最旧的那批。
+// sortRoundDirs sorts by (timestamp, sequence). Plain lexicographic order puts same-second
+// -10 before -2, so pruning would not delete the oldest batch first.
 func sortRoundDirs(names []string) {
 	slices.SortFunc(names, func(a, b string) int {
 		ta, sa := roundDirKey(a)
@@ -73,7 +74,7 @@ func sortRoundDirs(names []string) {
 	})
 }
 
-// roundDirKey 从已通过 isRoundDirName 的目录名里取 (时间戳, 序号)。
+// roundDirKey extracts (timestamp, sequence) from a directory name that already passed isRoundDirName.
 func roundDirKey(name string) (string, int) {
 	rest, seq := name, 1
 	if i := strings.LastIndexByte(rest, '-'); i >= 0 {
@@ -87,9 +88,9 @@ func roundDirKey(name string) (string, int) {
 	return rest[len(rest)-len("20060102T150405Z"):], seq
 }
 
-// isRoundDirName 核对 name 是否真是本节点的轮次目录:<node>-<UTC 时间戳>[-<序号>]。
-// 只看字符串前缀不够 —— 节点 A 的 id 可能是节点 B 的 id 加一段后缀,
-// 「A-」会连 B 的现场一起算进来,清理时就把别人的证据删了。
+// isRoundDirName checks that name is really this node's round directory: <node>-<UTC timestamp>[-<sequence>].
+// A plain string prefix is not enough — node A's id could be node B's id plus a suffix, and
+// "A-" would swallow B's scene too and prune someone else's evidence.
 func isRoundDirName(name, nodeID string) bool {
 	rest, ok := strings.CutPrefix(name, nodeID+"-")
 	if !ok {

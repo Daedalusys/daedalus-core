@@ -1,7 +1,8 @@
 package patrol_test
 
-// 本文件钉住跨轮状态与变化四分类:身份是 (node, item_id),problem 才是「有问题」,
-// 同一时刻一条清单项最多一条活跃发现;新增 / 恶化 / 恢复 / 持续 四类的边界都不许含糊。
+// This file pins cross-round state and four-way change classification: identity is (node, item_id),
+// only problem counts as "problem", a checklist item has at most one active finding at a time, and the
+// boundaries of added / worsened / recovered / ongoing must not be ambiguous.
 
 import (
 	"os"
@@ -17,9 +18,9 @@ func TestClassify_FourKinds(t *testing.T) {
 		"fixed-one":   {ItemID: "fixed-one", Status: "problem", Severity: "warning"},
 	}
 	cur := []patrol.Finding{
-		{ItemID: "disk-health", Status: "problem", Severity: "critical"}, // 恶化
-		{ItemID: "fixed-one", Status: "ok"},                              // 恢复
-		{ItemID: "new-one", Status: "problem", Severity: "warning"},      // 新增
+		{ItemID: "disk-health", Status: "problem", Severity: "critical"}, // worsened
+		{ItemID: "fixed-one", Status: "ok"},                              // recovered
+		{ItemID: "new-one", Status: "problem", Severity: "warning"},      // added
 	}
 	ch := patrol.Classify(prev, cur)
 
@@ -78,13 +79,13 @@ func TestClassify_SeverityDowngradeIsOngoing(t *testing.T) {
 	if len(ch.Recovered) != 0 {
 		t.Error("严重级下调不是恢复")
 	}
-	// 下调以条目自身的严重级标注:持续条目带本轮(更低)的严重级。
+	// A downgrade is labeled with the item's own severity: the ongoing entry carries this round's (lower) severity.
 	if ch.Ongoing[0].Severity != "warning" {
 		t.Errorf("持续条目的严重级应为本轮的 warning,实际 %q", ch.Ongoing[0].Severity)
 	}
 }
 
-// 本轮清单项压根没出现(= 模型没再报它)也算恢复:身份消失即恢复。
+// A checklist item that does not appear at all this round (= the model stopped reporting it) also counts as recovered: identity gone means recovered.
 func TestClassify_VanishedItemIsRecovered(t *testing.T) {
 	prev := map[string]patrol.Finding{
 		"disk-health":    {ItemID: "disk-health", Status: "problem", Severity: "warning", Summary: "磁盘快满了"},
@@ -103,7 +104,7 @@ func TestClassify_VanishedItemIsRecovered(t *testing.T) {
 	}
 }
 
-// 上一轮正常(ok)的项本轮出问题,算新增;ok 不该被当成活跃问题。
+// An item that was ok last round and has a problem this round counts as added; ok must not be treated as an active problem.
 func TestClassify_PreviouslyOKNowProblemIsAdded(t *testing.T) {
 	prev := map[string]patrol.Finding{
 		"disk-health": {ItemID: "disk-health", Status: "ok", Severity: "warning"},
@@ -121,7 +122,7 @@ func TestClassify_PreviouslyOKNowProblemIsAdded(t *testing.T) {
 	}
 }
 
-// 本轮 ok 且上一轮也没有活跃问题:没有任何变化,四类都为空。
+// Current-round ok with no active problem last round: no change at all, all four categories empty.
 func TestClassify_QuietRound(t *testing.T) {
 	ch := patrol.Classify(nil, []patrol.Finding{{ItemID: "disk-health", Status: "ok"}})
 	if len(ch.Added)+len(ch.Worsened)+len(ch.Recovered)+len(ch.Ongoing) != 0 {
@@ -129,7 +130,7 @@ func TestClassify_QuietRound(t *testing.T) {
 	}
 }
 
-// 状态文件里带上一轮的节点标识:节点不同就不是同一条发现(身份 = node + item_id)。
+// The state file carries the previous round's node identity: different nodes mean different findings (identity = node + item_id).
 func TestClassify_DifferentNodeIsNotSameIdentity(t *testing.T) {
 	prev := map[string]patrol.Finding{
 		"disk-health": {Node: "lab-a", ItemID: "disk-health", Status: "problem", Severity: "warning"},
@@ -202,7 +203,7 @@ func TestSaveState_RoundTrip(t *testing.T) {
 	}
 }
 
-// 状态文件整体替换:上一轮的键不会残留在新一轮里。
+// The state file is replaced as a whole: keys from the previous round do not linger in the new one.
 func TestSaveState_ReplacesWholeFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lab-a.json")
 	if err := patrol.SaveState(path, map[string]patrol.Finding{
@@ -227,7 +228,7 @@ func TestSaveState_ReplacesWholeFile(t *testing.T) {
 	}
 }
 
-// 空状态落盘后读回来仍是空状态:nil map 不该序列化成含义含糊的 null。
+// An empty state written to disk reads back as empty state: a nil map must not serialize to ambiguous null.
 func TestSaveState_NilMapWritesEmptyObject(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lab-a.json")
 	if err := patrol.SaveState(path, nil); err != nil {
@@ -293,8 +294,9 @@ func TestReadFindings_BlankLinesSkipped(t *testing.T) {
 	}
 }
 
-// 同一清单项一轮只能有一条发现:重复的 item_id 会让四分类把同一项同时算成
-// 恢复与持续(或新增两条),邮件自相矛盾。读侧 fail-closed 拒掉。
+// One checklist item may have only one finding per round: duplicate item_ids would make four-way
+// classification count the same item as both recovered and ongoing (or as two added), yielding a
+// contradictory email. The read side rejects them fail-closed.
 func TestReadFindings_DuplicateItemIDRejected(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "findings.jsonl")
 	body := `{"item_id":"disk-health","status":"ok"}` + "\n" +
@@ -307,7 +309,7 @@ func TestReadFindings_DuplicateItemIDRejected(t *testing.T) {
 	}
 }
 
-// 读侧拒空 item_id,写侧也必须拒:库不能写出自己读不回的文件。
+// The read side rejects empty item_id, so the write side must too: the library cannot write files it cannot read back.
 func TestWriteFindings_EmptyItemIDRejected(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "findings.jsonl")
 	if err := patrol.WriteFindings(path, []patrol.Finding{{Status: "problem", Severity: "warning"}}); err == nil {
@@ -318,8 +320,8 @@ func TestWriteFindings_EmptyItemIDRejected(t *testing.T) {
 	}
 }
 
-// 同理:读侧拒重复 item_id,写侧也必须拒 —— 否则网关落盘的这一轮发现,
-// 下一轮 ReadFindings 整轮读不回来。
+// Likewise: the read side rejects duplicate item_id, so the write side must too — otherwise the findings
+// the gateway persists this round could not be read back next round by ReadFindings and the round would fail.
 func TestWriteFindings_DuplicateItemIDRejected(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "findings.jsonl")
 	err := patrol.WriteFindings(path, []patrol.Finding{
@@ -334,7 +336,7 @@ func TestWriteFindings_DuplicateItemIDRejected(t *testing.T) {
 	}
 }
 
-// 同理:SaveState 与 LoadState 对「键 == item_id」的口径必须一致。
+// Likewise: SaveState and LoadState must agree on "key == item_id".
 func TestSaveState_KeyItemIDMismatchRejected(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lab-a.json")
 	err := patrol.SaveState(path, map[string]patrol.Finding{
@@ -345,7 +347,7 @@ func TestSaveState_KeyItemIDMismatchRejected(t *testing.T) {
 	}
 }
 
-// 0 字节/纯空白的状态文件是最可能的截断形状:按「文件损坏」处理,不当空状态。
+// A zero-byte or whitespace-only state file is the most likely truncation shape: treat it as a corrupt file, not empty state.
 func TestLoadState_EmptyFileRejected(t *testing.T) {
 	for _, body := range []string{"", " \n\t\n"} {
 		path := filepath.Join(t.TempDir(), "lab-a.json")
@@ -389,7 +391,7 @@ func TestWriteFindings_RoundTrip(t *testing.T) {
 	}
 }
 
-// findingIDs 抽出条目 id,失败信息里直接可比对。
+// findingIDs extracts item ids so failure messages can compare directly.
 func findingIDs(fs []patrol.Finding) []string {
 	ids := make([]string, 0, len(fs))
 	for _, f := range fs {

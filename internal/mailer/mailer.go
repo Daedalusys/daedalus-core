@@ -1,7 +1,9 @@
-// mailer.go 用标准库把一封邮件投到 SMTP 服务器。
+// mailer.go delivers one email to an SMTP server using the standard library.
 //
-// 只做投递:不重试、不排队、不落盘 —— 失败原样返回,由调用方决定记审计还是下一轮再发。
-// 凭据不进配置文件,装配层从 systemd LoadCredential 读出后填进 Config。
+// Delivery only: no retry, no queue, no disk persistence — failures are returned
+// as-is and the caller decides whether to audit or resend next round. Credentials
+// never come from config files; the wiring layer reads them from systemd
+// LoadCredential and fills in Config.
 package mailer
 
 import (
@@ -19,13 +21,15 @@ import (
 	"unicode/utf8"
 )
 
-// dialTimeout 既是建连超时,也是整条 SMTP 会话的读写截止时间:SMTP 会话没有 ctx,
-// 只设建连超时的话,对端在 DATA 阶段不说话仍会把这一轮挂到天荒地老。
+// dialTimeout is both the dial timeout and the read/write deadline for the whole
+// SMTP session: SMTP has no ctx, so with only a dial timeout a peer that stays
+// silent during DATA would hang the round forever.
 const dialTimeout = 30 * time.Second
 
-// Config 是一次投递需要的全部参数。
+// Config holds every parameter needed for one delivery.
 //
-// StartTLS 为真表示「必须升级到 TLS」:服务器不支持就失败,不降级明文投递。
+// StartTLS true means "must upgrade to TLS": if the server does not support it,
+// fail rather than fall back to plaintext delivery.
 type Config struct {
 	Host     string
 	Port     int
@@ -36,15 +40,17 @@ type Config struct {
 	StartTLS bool
 }
 
-// Sender 按配置投递邮件。零值不可用:至少要填 Host / Port / From / To。
+// Sender delivers mail according to Config. The zero value is unusable: at least
+// Host / Port / From / To must be filled in.
 type Sender struct {
 	Config Config
 }
 
-// Send 把一封邮件投出去。投递失败一律返回错误,调用方不得把失败当成功吞掉。
+// Send delivers one email. Any delivery failure returns an error; callers must
+// not swallow it as success.
 //
-// ctx 决定连接阶段的取消与截止时间;SMTP 会话本身在连接建立后不再看 ctx,
-// 靠连接截止时间兜底。
+// ctx controls cancellation and deadline while connecting; the SMTP session
+// itself stops observing ctx once connected and relies on the connection deadline.
 func (s *Sender) Send(ctx context.Context, subject, body string) error {
 	from, to, err := s.Config.envelope()
 	if err != nil {
@@ -92,16 +98,18 @@ func (s *Sender) Send(ctx context.Context, subject, body string) error {
 	if err := w.Close(); err != nil {
 		return fmt.Errorf("SMTP 结束投递失败: %w", err)
 	}
-	// DATA 收尾成功就意味着对方已经收下这封信。QUIT 只结束会话,它的失败不能把
-	// 「已投递」改判成失败 —— 调用方会因此重发,收件人就会收到重复通知。
+	// A successful DATA close means the peer has accepted the message. QUIT only
+	// ends the session; its failure must not turn "delivered" into an error —
+	// callers would resend and the recipient would get duplicate notifications.
 	_ = client.Quit()
 	return nil
 }
 
-// envelope 校验并规范化发件人与收件人地址。
+// envelope validates and normalizes sender and recipient addresses.
 //
-// 地址只取 mail.Address.Address:带显示名的写法原样塞进 MAIL FROM 会让
-// 反垃圾网关拒收,显示名也不该由投递面替调用方决定。
+// Addresses use only mail.Address.Address: putting a display-name form verbatim
+// into MAIL FROM makes anti-spam gateways reject it, and the delivery layer should
+// not choose display names for callers either.
 func (c Config) envelope() (string, []string, error) {
 	if c.Host == "" {
 		return "", nil, errors.New("SMTP 配置缺少 host")
@@ -127,7 +135,7 @@ func (c Config) envelope() (string, []string, error) {
 	return from, to, nil
 }
 
-// parseAddress 校验单个地址,空地址与带换行的地址一律拒。
+// parseAddress validates one address; empty or newline-bearing addresses are rejected.
 func parseAddress(raw string) (string, error) {
 	if strings.TrimSpace(raw) == "" {
 		return "", errors.New("地址为空")
@@ -142,7 +150,7 @@ func parseAddress(raw string) (string, error) {
 	return addr.Address, nil
 }
 
-// dial 建立到 SMTP 服务器的连接,并把 ctx 的截止时间落到连接上。
+// dial connects to the SMTP server and applies ctx's deadline to the connection.
 func dial(ctx context.Context, addr string) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -163,8 +171,9 @@ func dial(ctx context.Context, addr string) (net.Conn, error) {
 	return conn, nil
 }
 
-// startTLS 按配置决定是否升级到 TLS。配置要求 TLS 而服务器不支持时报错 ——
-// 明文投递凭据与明文投递正文都不是「降级」能接受的事。
+// startTLS decides whether to upgrade to TLS according to config. When TLS is
+// required but the server does not support it, fail: neither credentials nor body
+// may go out in plaintext as a "fallback".
 func startTLS(client *smtp.Client, cfg Config) error {
 	supported, _ := client.Extension("STARTTLS")
 	if !cfg.StartTLS {
@@ -179,8 +188,9 @@ func startTLS(client *smtp.Client, cfg Config) error {
 	return nil
 }
 
-// checkCredentials 在连接前拒绝「明文链路 + 凭据」的组合:凭据不能裸奔。
-// 本机回环放行,与 net/smtp 的 PlainAuth 同一条底线(本地靶场是常见测试形态)。
+// checkCredentials rejects the "plaintext link + credentials" combination before
+// connecting: credentials must not travel in the clear. Loopback hosts are allowed,
+// matching net/smtp PlainAuth's boundary (a local target is a common test shape).
 func (c Config) checkCredentials() error {
 	if c.Username == "" || c.StartTLS || isLoopback(c.Host) {
 		return nil
@@ -188,7 +198,8 @@ func (c Config) checkCredentials() error {
 	return fmt.Errorf("SMTP 主机 %s 不是本机回环且未启用 starttls,拒绝明文投递凭据", c.Host)
 }
 
-// authenticate 用配置的凭据登录。没有用户名就不认证(免密投递是常见形态)。
+// authenticate logs in with the configured credentials. Without a username there is
+// no auth (passwordless delivery is a common shape).
 func authenticate(client *smtp.Client, cfg Config) error {
 	if cfg.Username == "" {
 		return nil
@@ -203,7 +214,8 @@ func authenticate(client *smtp.Client, cfg Config) error {
 	return nil
 }
 
-// isLoopback 判断主机是否本机回环。本机回环的明文投递是常见测试形态。
+// isLoopback reports whether host is loopback. Plaintext delivery to loopback is a
+// common test shape.
 func isLoopback(host string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true
@@ -212,9 +224,10 @@ func isLoopback(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// message 拼出 RFC 5322 邮件:头部 + 空行 + 正文。
+// message builds an RFC 5322 email: headers + blank line + body.
 //
-// 正文按字节原样带上:SMTP 传输层负责行尾与点转义,这里不做任何改写。
+// The body goes in byte-for-byte: the SMTP transport handles line endings and dot
+// escaping, and nothing is rewritten here.
 func message(cfg Config, from string, to []string, subject, body string) []byte {
 	var b strings.Builder
 	fmt.Fprintf(&b, "From: %s\r\n", from)
@@ -229,7 +242,8 @@ func message(cfg Config, from string, to []string, subject, body string) []byte 
 	return []byte(b.String())
 }
 
-// encodeHeader 对非 ASCII 头部值做 RFC 2047 编码,纯 ASCII 保持原样便于人读。
+// encodeHeader RFC 2047-encodes non-ASCII header values; pure ASCII stays verbatim
+// for readability.
 func encodeHeader(v string) string {
 	if isASCII(v) {
 		return v
@@ -237,7 +251,8 @@ func encodeHeader(v string) string {
 	return mime.QEncoding.Encode("UTF-8", v)
 }
 
-// isASCII 判断字符串是否全部由 ASCII 字节组成(纯 ASCII 的头部不编码,便于人读)。
+// isASCII reports whether s consists only of ASCII bytes (pure ASCII headers are
+// left unencoded for readability).
 func isASCII(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] >= utf8.RuneSelf {
