@@ -17,8 +17,9 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/grant"
 )
 
-// fakeGrantLookup 是纯函数测试用的用户表: 既按账号名也按数字 uid 查,
-// 与 lookupNameOrUID 的两种解析形状一致。
+// fakeGrantLookup is the user table for the pure-function tests: it looks up by
+// account name as well as by numeric uid, matching the two resolution shapes of
+// lookupNameOrUID.
 func fakeGrantLookup(users ...*user.User) func(string) (*user.User, error) {
 	return func(key string) (*user.User, error) {
 		for _, u := range users {
@@ -30,8 +31,9 @@ func fakeGrantLookup(users ...*user.User) func(string) (*user.User, error) {
 	}
 }
 
-// TestPlanGrantIssue 覆盖 root 分支: 测试进程是非 root, 跑不到 euid 0 的入口,
-// 只能把身份解析抽成纯函数后直接喂 euid/SUDO_USER。
+// TestPlanGrantIssue covers the root branch: the test process is non-root and cannot
+// reach the euid 0 entry point, so identity resolution is extracted into a pure
+// function that is fed euid/SUDO_USER directly.
 func TestPlanGrantIssue(t *testing.T) {
 	alice := &user.User{Uid: "1001", Username: "alice"}
 	rootUser := &user.User{Uid: "0", Username: "root"}
@@ -158,8 +160,9 @@ func TestPlanGrantIssue(t *testing.T) {
 	})
 }
 
-// TestGrantAddWithoutForLeavesUnbound 钉非 root 不带 --for 的正常签发:
-// 条子属主是自己, 文件里不出现 for_uid 键(未绑定不是「绑定到 0」)。
+// TestGrantAddWithoutForLeavesUnbound pins the ordinary non-root issuance without
+// --for: the grant owner is oneself and the file carries no for_uid key (unbound is
+// not "bound to 0").
 func TestGrantAddWithoutForLeavesUnbound(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root 不写 --for 按设计被拒, 本用例只测非 root 的未绑定签发")
@@ -206,7 +209,7 @@ func TestGrantAddWithoutForLeavesUnbound(t *testing.T) {
 	}
 }
 
-// TestGrantAddWithForRefusedForNonRoot 钉 --for 是 root 专属: 非 root 用它就是用法错(退出码 2)。
+// TestGrantAddWithForRefusedForNonRoot pins that --for is root-only: using it as non-root is a usage error (exit code 2).
 func TestGrantAddWithForRefusedForNonRoot(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root 用 --for 是合法路径, 本用例只测非 root 的拒绝")
@@ -230,7 +233,7 @@ func TestGrantAddWithForRefusedForNonRoot(t *testing.T) {
 	}
 }
 
-// TestGrantListShowsBindingFields 钉 grant list 的 owner / for_uid / for_user / usage_known 形状。
+// TestGrantListShowsBindingFields pins the owner / for_uid / for_user / usage_known shape of grant list.
 func TestGrantListShowsBindingFields(t *testing.T) {
 	dir, _, rc := newGrantEnv(t)
 	me, err := user.Current()
@@ -288,18 +291,19 @@ func TestGrantListShowsBindingFields(t *testing.T) {
 	if doc.Grants[1].ForUID == nil || *doc.Grants[1].ForUID != boundUID || doc.Grants[1].ForUser != "alice" {
 		t.Errorf("绑定条子字段异常: %+v", doc.Grants[1])
 	}
-	// 非 root 属主却声明了 for_uid ⇒ 这张条子没有合法执行者, used 只是占位。
+	// A non-root owner that declares for_uid => this grant has no legal executor, so used is only a placeholder.
 	if doc.Grants[1].UsageKnown {
 		t.Errorf("非 root 属主声明 for_uid 时 usage_known 必须为 false: %+v", doc.Grants[1])
 	}
-	// 属主自己的未绑定条子: 账本不存在 ⇒ 真实 0 次。
+	// The owner's own unbound grant: no ledger exists => a real zero count.
 	if !doc.Grants[0].UsageKnown || doc.Grants[0].Used != 0 {
 		t.Errorf("空账本应给出 used=0 且 usage_known=true: %+v", doc.Grants[0])
 	}
 }
 
-// TestGrantListUsageFromBoundExecutorLedger 钉用量从**唯一合法执行者**的账本读:
-// 测试进程签的条子属主是自己, 账本落在 usage-<自己 uid>.jsonl。
+// TestGrantListUsageFromBoundExecutorLedger pins that usage is read from the ledger of
+// the **unique legal executor**: the grant issued by the test process is owned by
+// oneself, so the ledger lands in usage-<own uid>.jsonl.
 func TestGrantListUsageFromBoundExecutorLedger(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root 未绑定条子按设计被拒, 本用例依赖非 root 自签")
@@ -342,7 +346,7 @@ func TestGrantListUsageFromBoundExecutorLedger(t *testing.T) {
 	}
 }
 
-// TestGrantListMissingLedgerIsKnownZero 钉「账本不存在」是真实的 0 次, 不是不可信计数。
+// TestGrantListMissingLedgerIsKnownZero pins that "ledger absent" is a real zero count, not an untrusted count.
 func TestGrantListMissingLedgerIsKnownZero(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root 未绑定条子按设计被拒, 本用例依赖非 root 自签")

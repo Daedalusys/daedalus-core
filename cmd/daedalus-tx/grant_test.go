@@ -1,9 +1,10 @@
 package main
 
-// grant_test.go —— grant add/list/revoke 的 CLI 全链路测试。
+// grant_test.go -- full CLI loop tests for grant add/list/revoke.
 //
-// 钉住签发面的契约: 身份取文件属主(SUDO_USER 优先)、全局硬上限、
-// 签发侧 Authorize 自检(范围/危险名单)、撤销的属主门、审计条目与 stdout 单文档。
+// Contracts pinned on the issuance surface: file-owner identity (SUDO_USER preferred), a
+// global hard ceiling, the issuance-side Authorize self-check (scope / dangerous target
+// list), the revoke owner gate, the audit entry, and one stdout document.
 
 import (
 	"bytes"
@@ -27,12 +28,15 @@ import (
 
 const testGrantScope = "systemd:user:restart:nginx.service"
 
-// grantIDPattern 是签发命令自己生成的 id 形状: g-<UTC 日期>-<8 位随机 hex>。
-// 生产代码不消费它(revoke 按文件找条子, 不能硬卡形状), 只在这里钉住签发面的输出契约。
+// grantIDPattern is the id shape the issuance command generates: g-<UTC date>-<8 random hex>.
+// Production code does not consume it (revoke finds grants by file, so the shape
+// cannot be hard-enforced); it pins the issuance surface's output contract here.
 var grantIDPattern = regexp.MustCompile(`^g-[0-9]{8}-[0-9a-f]{8}$`)
 
-// newGrantEnv 建隔离环境: 审计/事务目录(harness)+ 条子目录 + 默认不存在的档位表。
-// 档位表路径必须显式指向不存在的位置: 否则测试会读到宿主机 /etc 下的真实配置。
+// newGrantEnv builds an isolated environment: the audit/transaction dirs (harness) + the
+// grants dir + a tier table that does not exist by default.
+// The tier table path must point at a non-existent location, otherwise the test would read
+// the host's real config under /etc.
 func newGrantEnv(t *testing.T) (grantsDir, logPath string, rc func(...string) (int, string, string)) {
 	t.Helper()
 	logPath, rc = harness(t)
@@ -43,7 +47,7 @@ func newGrantEnv(t *testing.T) (grantsDir, logPath string, rc func(...string) (i
 	return grantsDir, logPath, rc
 }
 
-// writeAutonomy 把档位表写到临时文件并指向它。
+// writeAutonomy writes the tier table to a temp file and points at it.
 func writeAutonomy(t *testing.T, body string) {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "agent-autonomy.toml")
@@ -53,9 +57,9 @@ func writeAutonomy(t *testing.T, body string) {
 	t.Setenv(autonomy.EnvPath, p)
 }
 
-// signerContext 配置「本进程的真实发起人」可签发的最小档位表。
-// root 恒可签且无需档位表(SUDO_USER 清空 ⇒ 当前 uid 0);
-// 非 root 走 SUDO_USER=当前用户, chown 到自己的 uid 不需要特权。
+// signerContext configures the minimal tier table allowing "the real issuer of this process" to sign.
+// root can always sign and needs no tier table (SUDO_USER cleared => current uid 0); non-root
+// goes through SUDO_USER=current user, and chowning to one's own uid needs no privilege.
 func signerContext(t *testing.T) (name string, uid uint32) {
 	t.Helper()
 	u, err := user.Current()
@@ -74,7 +78,7 @@ func signerContext(t *testing.T) (name string, uid uint32) {
 	return u.Username, uint32(parsed)
 }
 
-// nonRootUser 找一个非 root 账号(测试要绕过 root 的无条件放行)。
+// nonRootUser finds a non-root account (the tests must bypass root's unconditional pass).
 func nonRootUser(t *testing.T) *user.User {
 	t.Helper()
 	if u, err := user.Current(); err == nil && u.Uid != "0" {
@@ -89,7 +93,7 @@ func nonRootUser(t *testing.T) *user.User {
 	return nil
 }
 
-// otherNonRootUser 找一个 uid 与 excludeUID 不同的非 root 账号。
+// otherNonRootUser finds a non-root account whose uid differs from excludeUID.
 func otherNonRootUser(t *testing.T, excludeUID string) *user.User {
 	t.Helper()
 	for _, name := range []string{"daemon", "nobody", "games", "bin", "lp"} {
@@ -101,7 +105,7 @@ func otherNonRootUser(t *testing.T, excludeUID string) *user.User {
 	return nil
 }
 
-// writeTestGrant 直写一张条子文件(列表/撤销测试用; add 的写入路径另测)。
+// writeTestGrant writes a grant file directly (for the list/revoke tests; the add write path is tested separately).
 func writeTestGrant(t *testing.T, dir string, g *grant.Grant) string {
 	t.Helper()
 	data, err := json.Marshal(g)
@@ -115,7 +119,7 @@ func writeTestGrant(t *testing.T, dir string, g *grant.Grant) string {
 	return path
 }
 
-// oneJSONDoc 断言 stdout 恰有一份 JSON 文档。
+// oneJSONDoc asserts that stdout holds exactly one JSON document.
 func oneJSONDoc(t *testing.T, out string) {
 	t.Helper()
 	dec := json.NewDecoder(strings.NewReader(out))
@@ -128,7 +132,7 @@ func oneJSONDoc(t *testing.T, out string) {
 	}
 }
 
-// grantAuditLine 是签发面审计中断言所需的最小视图。
+// grantAuditLine is the minimal view needed to assert on the issuance-side audit entries.
 type grantAuditLine struct {
 	Identity string         `json:"identity"`
 	Tool     string         `json:"tool"`
@@ -415,7 +419,8 @@ func TestGrantListShowsGrantsAndUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("解析当前 uid 失败: %v", err)
 	}
-	// 条子属主是测试进程自己且未绑定执行者 ⇒ 唯一合法执行者就是属主, 账本按该 uid 分文件。
+	// The grant owner is the test process itself and no executor is bound => the unique
+	// legal executor is the owner, and the ledger is split per that uid.
 	usagePath, err := grant.UsageLogPathFor(uint32(wantUID))
 	if err != nil {
 		t.Fatalf("解析用量日志路径失败: %v", err)
@@ -511,7 +516,8 @@ func TestGrantAddRefusesForeignSudoUserAsNonRoot(t *testing.T) {
 		t.Fatalf("取当前用户失败: %v", err)
 	}
 	other := otherNonRootUser(t, own.Uid)
-	// SUDO_USER 伪造得再像也没用: 非 root chown 到别人的 uid 必然失败, 签发整体拒绝。
+	// A forged SUDO_USER is useless: a non-root chown to another uid necessarily fails,
+	// so the issuance is rejected as a whole.
 	t.Setenv("SUDO_USER", other.Username)
 	writeAutonomy(t, fmt.Sprintf(
 		"[[signer]]\nuser = %q\nmax_scope = [\"systemd:user:restart:*\"]\nmax_ttl = \"2h\"\nmax_uses = 5\n",
@@ -645,8 +651,8 @@ func TestGrantUsageMentionsSubcommands(t *testing.T) {
 	}
 }
 
-// TestCanRevoke 直接钉「文件属主 ≠ 自己」这道门: 非 root 下造不出别人拥有的文件,
-// 只能把判定本身拿来做单元测试。
+// TestCanRevoke pins the "file owner != oneself" gate directly: as non-root one cannot create
+// a file owned by somebody else, so the decision itself is unit-tested.
 func TestCanRevoke(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -678,7 +684,8 @@ func TestCanRevoke(t *testing.T) {
 	}
 }
 
-// TestIssuerIdentity 钉死代签语义: 属主与签发权限都跟着真实发起人(SUDO_USER 优先)。
+// TestIssuerIdentity pins the proxy-signing semantics: ownership and signing permission
+// both follow the real issuer (SUDO_USER preferred).
 func TestIssuerIdentity(t *testing.T) {
 	lookupUsers := func(users map[string]*user.User) func(string) (*user.User, error) {
 		return func(name string) (*user.User, error) {
@@ -743,7 +750,7 @@ func TestIssuerIdentity(t *testing.T) {
 	})
 }
 
-// TestGrantAddChownsToIssuer 钉 chown 的正向: 断言 (path, uid) 逐字正确。
+// TestGrantAddChownsToIssuer pins the positive chown: it asserts (path, uid) verbatim.
 func TestGrantAddChownsToIssuer(t *testing.T) {
 	dir, _, rc := newGrantEnv(t)
 	_, uid := signerContext(t)
@@ -792,7 +799,7 @@ func TestGrantAddChownsToIssuer(t *testing.T) {
 	}
 }
 
-// TestGrantAddFailsAfterIDCollisions 钉「三次撞车不许静默覆盖」。
+// TestGrantAddFailsAfterIDCollisions pins that three collisions must never silently overwrite.
 func TestGrantAddFailsAfterIDCollisions(t *testing.T) {
 	dir, _, rc := newGrantEnv(t)
 	signerContext(t)
@@ -823,7 +830,7 @@ func TestGrantAddFailsAfterIDCollisions(t *testing.T) {
 	}
 }
 
-// TestGrantDirRejectsRelativePath 钉 DAEDALUS_GRANTS_DIR 必须是绝对路径。
+// TestGrantDirRejectsRelativePath pins that DAEDALUS_GRANTS_DIR must be an absolute path.
 func TestGrantDirRejectsRelativePath(t *testing.T) {
 	tests := []struct {
 		name string
@@ -856,7 +863,8 @@ func TestGrantDirRejectsRelativePath(t *testing.T) {
 	}
 }
 
-// TestGrantListKeysIDByFileName 钉「列出来的 id 一定能撤销」: 手写文件另写 id 只进 invalid[]。
+// TestGrantListKeysIDByFileName pins "a listed id can always be revoked": a hand-written file
+// carrying a different id only reaches invalid[].
 func TestGrantListKeysIDByFileName(t *testing.T) {
 	dir, _, rc := newGrantEnv(t)
 	now := time.Now().UTC()
@@ -887,14 +895,14 @@ func TestGrantListKeysIDByFileName(t *testing.T) {
 		t.Errorf("文件名与 id 不一致的条子应进 invalid[]: %+v", doc.Invalid)
 	}
 
-	// 反证: 该 id 本来也撤不掉, 所以列出来只会骗人。
+	// Counter-proof: that id could not be revoked anyway, so listing it would only mislead.
 	code, _, errOut = rc("grant", "revoke", g.ID)
 	if code != exitRuntime || !strings.Contains(errOut, "不存在") {
 		t.Errorf("按文件里自报的 id 撤销应失败: code=%d stderr=%q", code, errOut)
 	}
 }
 
-// TestGrantHelpExitsOK 钉帮助是成功路径, 不是用法错。
+// TestGrantHelpExitsOK pins that help is a success path, not a usage error.
 func TestGrantHelpExitsOK(t *testing.T) {
 	for _, argv := range [][]string{
 		{"grant", "-h"},
@@ -918,7 +926,8 @@ func TestGrantHelpExitsOK(t *testing.T) {
 	}
 }
 
-// TestGrantAddNoteValues 钉 --note 的空值合法、以 -- 开头的值视为缺值。
+// TestGrantAddNoteValues pins that an empty --note is legal while a value starting with --
+// counts as a missing value.
 func TestGrantAddNoteValues(t *testing.T) {
 	t.Run("空备注合法", func(t *testing.T) {
 		dir, _, rc := newGrantEnv(t)
@@ -964,7 +973,8 @@ func TestGrantAddNoteValues(t *testing.T) {
 	})
 }
 
-// TestGrantAddDistinguishesBrokenAutonomyConfig 钉「没有档位表」与「档位表非法」两种提示。
+// TestGrantAddDistinguishesBrokenAutonomyConfig pins the two distinct messages for
+// "no tier table" and "tier table invalid".
 func TestGrantAddDistinguishesBrokenAutonomyConfig(t *testing.T) {
 	_, _, rc := newGrantEnv(t)
 	if os.Geteuid() != 0 {

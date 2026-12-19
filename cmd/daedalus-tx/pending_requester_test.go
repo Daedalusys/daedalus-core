@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// statOwnerUID 从文件系统独立读出属主 uid: 断言的期望值不能来自被测实现。
+// statOwnerUID reads the owner uid independently from the filesystem: the expected value in an assertion must not come from the implementation under test.
 func statOwnerUID(t *testing.T, path string) uint32 {
 	t.Helper()
 	fi, err := os.Lstat(path)
@@ -27,8 +27,9 @@ func statOwnerUID(t *testing.T, path string) uint32 {
 	return st.Uid
 }
 
-// TestPendingListShowsRequesterName 钉住审批的人能看到「这是谁要的」: 账号名由
-// stat 属主反查, 反查不到时留空串(uid 才是判定依据)。
+// TestPendingListShowsRequesterName pins that the approver can see "who asked for this":
+// the account name is looked up from the stat owner, and stays an empty string when the
+// lookup fails (uid is the decision basis).
 func TestPendingListShowsRequesterName(t *testing.T) {
 	root, _, _, rc := newPendingEnv(t)
 	writePendingFile(t, root, testPendingID, []string{"systemctl", "--user", "stop", "nginx.service"}, time.Now().UTC().Add(time.Hour))
@@ -57,8 +58,9 @@ func TestPendingListShowsRequesterName(t *testing.T) {
 	}
 }
 
-// TestPendingShowFindsAcrossUserDirs 钉住 show 的跨目录查找: id 反推不出 uid,
-// 只能遍历; 找到之后归属仍按真实属主报。
+// TestPendingShowFindsAcrossUserDirs pins show's cross-directory search: the uid cannot
+// be derived back from the id, so it must walk the directories; once found, the
+// attribution still reports the real owner.
 func TestPendingShowFindsAcrossUserDirs(t *testing.T) {
 	root, _, _, rc := newPendingEnv(t)
 	id := "p-20261120-othershow"
@@ -79,15 +81,17 @@ func TestPendingShowFindsAcrossUserDirs(t *testing.T) {
 	if entry.ArgvSHA256 != testPendingArgvSHA256 {
 		t.Errorf("argv_sha256 = %q, want %q", entry.ArgvSHA256, testPendingArgvSHA256)
 	}
-	// 期望值从文件系统独立读出, 不从被测实现推 —— 文件落在 <root>/<另一个 uid>/ 里,
-	// 报的必须是它真实的 stat 属主, 谁写的才是关键, 目录叫什么不是。
+	// Expected value is read independently from the filesystem, not inferred from the
+	// implementation under test -- the file sits in <root>/<another uid>/ and the reported
+	// owner must be its real stat owner; who wrote it matters, not what the directory is named.
 	if got, want := entry.RequestedByUID, int(statOwnerUID(t, otherPath)); got != want {
 		t.Errorf("requested_by_uid = %d, want %d(属主不是目录名)", got, want)
 	}
 }
 
-// TestPendingShowRejectsSameIDInTwoUserDirs 钉住「id 全局唯一」这条前提: id 里带执行者
-// uid, 同一个 id 出现在两个用户目录里只可能是伪造 —— 两份都不采信, 而不是挑一份当真的。
+// TestPendingShowRejectsSameIDInTwoUserDirs pins the "id is globally unique" premise: the
+// id embeds the executor uid, so the same id appearing in two user directories can only
+// be forged -- neither copy is trusted, rather than picking one as genuine.
 func TestPendingShowRejectsSameIDInTwoUserDirs(t *testing.T) {
 	root, _, _, rc := newPendingEnv(t)
 	writePendingFile(t, root, testPendingID, []string{"systemctl", "--user", "stop", "nginx.service"}, time.Now().UTC().Add(time.Hour))
@@ -103,8 +107,9 @@ func TestPendingShowRejectsSameIDInTwoUserDirs(t *testing.T) {
 	}
 }
 
-// TestApproveRecordsRequesterFromFileOwner 钉住批准记录的请求者来源: 权威是待办文件的
-// stat 属主, 不是待办 JSON 里的任何字段(那种字段谁都能写)。
+// TestApproveRecordsRequesterFromFileOwner pins the requester source of the approval
+// record: the authority is the stat owner of the pending file, not any field in the
+// pending JSON (anyone can write such a field).
 func TestApproveRecordsRequesterFromFileOwner(t *testing.T) {
 	root, approvalsDir, _, rc := newPendingEnv(t)
 	pendingPath := writePendingFile(t, root, testPendingID, []string{"systemctl", "--user", "stop", "nginx.service"}, time.Now().UTC().Add(time.Hour))
@@ -131,8 +136,9 @@ func TestApproveRecordsRequesterFromFileOwner(t *testing.T) {
 	}
 }
 
-// TestPendingListKeepsNineFieldPendings 钉住兼容性: 加请求者归属时不许改待办的线上形状,
-// 上一轮发出去的 9 字段待办必须原样读得出来。
+// TestPendingListKeepsNineFieldPendings pins compatibility: adding requester attribution
+// must not change the on-wire shape of pendings, and the 9-field pendings emitted in
+// the previous round must read back unchanged.
 func TestPendingListKeepsNineFieldPendings(t *testing.T) {
 	root, _, _, rc := newPendingEnv(t)
 	path := writePendingFile(t, root, testPendingID, []string{"systemctl", "--user", "stop", "nginx.service"}, time.Now().UTC().Add(time.Hour))

@@ -1,11 +1,14 @@
 package main
 
-// task_observe_test.go —— task-observe 子命令的契约测试。
+// task_observe_test.go -- contract tests for the task-observe subcommand.
 //
-// 夹具一律复用 service_observe_test.go 的 fakeSystemctlShow(覆写包级注入缝
-// systemctlUserBinary), 绝不触碰宿主真实 systemd。承重断言: stdout 恰一份 JSON
-// 且恰五键、单元不存在与进程级故障分开(前者 exit 0 + known=false, 后者 exit 1)、
-// 只收 .timer 且绝不隐式补后缀、只读承诺(只发 is-enabled、不写审计、不落盘)。
+// Fixtures always reuse fakeSystemctlShow from service_observe_test.go (overriding the
+// package-level injection seam systemctlUserBinary); the host's real systemd is never
+// touched. Load-bearing assertions: stdout is exactly one JSON document with exactly five
+// keys; a missing unit is distinct from a process-level failure (former exit 0 +
+// known=false, latter exit 1); only .timer is accepted and no suffix is ever appended
+// implicitly; the read-only promise (only is-enabled is issued, no audit written, nothing
+// persisted).
 
 import (
 	"encoding/json"
@@ -16,8 +19,9 @@ import (
 	"testing"
 )
 
-// taskObserveResult 是测试侧镜像 taskObserveDoc 的期望视图(独立定义: 测试在实现
-// 落地前即可编译, 红灯落在行为上而非编译期)。
+// taskObserveResult is the test-side mirror of taskObserveDoc (defined independently so
+// tests compile before the implementation lands, red landing on behavior rather than
+// compile time).
 type taskObserveResult struct {
 	Timer          string `json:"timer"`
 	EnabledState   string `json:"enabled_state"`
@@ -26,8 +30,9 @@ type taskObserveResult struct {
 	Known          bool   `json:"known"`
 }
 
-// parseTaskObserve 解析 task-observe stdout 为契约文档, 并断言键集合恰为五键
-// (不多不少)且只有一份单行文档。
+// parseTaskObserve decodes task-observe stdout into the contract document, asserting the
+// key set is exactly five keys (no more, no less) and there is exactly one single-line
+// document.
 func parseTaskObserve(t *testing.T, out string) taskObserveResult {
 	t.Helper()
 	trimmed := strings.TrimSpace(out)
@@ -54,7 +59,7 @@ func parseTaskObserve(t *testing.T, out string) taskObserveResult {
 	return doc
 }
 
-// dirEntryNames 列目录条目名(排序后拼接): 用于断言「调用前后工作目录文件集合不变」。
+// dirEntryNames lists directory entry names (sorted and joined): used to assert "the set of files in the working directory is unchanged before and after the call".
 func dirEntryNames(dir string) (string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -99,7 +104,7 @@ func TestTaskObserve_DocShape(t *testing.T) {
 func TestTaskObserve_UnitNotFound_KnownFalseExitZero(t *testing.T) {
 	_, rc := harness(t)
 	unitDir := t.TempDir()
-	// 单元不存在: systemctl 退出码非 0 且无输出。这是合法观测结果 → 退出码 0。
+	// Unit does not exist: systemctl exits non-zero with no output. This is a legal observation result -> exit code 0.
 	fakeSystemctlShow(t, nil, 1)
 
 	code, out, errOut := rc("task-observe", "--unit-dir", unitDir, "--name", "ghost.timer")
@@ -124,7 +129,7 @@ func TestTaskObserve_UnitNotFound_KnownFalseExitZero(t *testing.T) {
 func TestTaskObserve_ProcFailure_ExitOne(t *testing.T) {
 	_, rc := harness(t)
 	unitDir := t.TempDir()
-	// systemctl 进程根本起不来(二进制缺失)是部署故障, 不是该单元的观测结果 ⇒ exit 1。
+	// The systemctl process cannot start at all (binary missing) -- a deployment fault, not an observation result for this unit => exit 1.
 	orig := systemctlUserBinary
 	systemctlUserBinary = filepath.Join(t.TempDir(), "missing-systemctl")
 	t.Cleanup(func() { systemctlUserBinary = orig })
@@ -146,8 +151,9 @@ func TestTaskObserve_RejectsBareName(t *testing.T) {
 	_, rc := harness(t)
 	capture := fakeSystemctlShow(t, []string{"enabled"}, 0)
 
-	// 裸名(无 .timer)显式拒绝(用法错 exit 2), 不静默补成 foo.timer ——
-	// 静默补后缀会让调用方以为观测 A、实际查 B。
+	// A bare name (no .timer) is explicitly rejected (usage error exit 2) rather than
+	// silently suffixed to foo.timer -- a silent suffix would make the caller think it observed
+	// A while actually querying B.
 	code, out, errOut := rc("task-observe", "--name", "foo")
 	if code != exitUsage {
 		t.Fatalf("裸名退出码 = %d, want 2; out=%s", code, out)
@@ -159,7 +165,7 @@ func TestTaskObserve_RejectsBareName(t *testing.T) {
 	if json.Unmarshal([]byte(strings.TrimSpace(out)), &e) != nil || e.Error == "" {
 		t.Fatalf("用法错误应回 {\"error\":...}: %q", out)
 	}
-	// 拒绝发生在拼 argv 之前: 假 systemctl 一次都没被调起。
+	// The rejection happens before argv assembly: the fake systemctl is never invoked.
 	if got := captureCalls(t, capture); len(got) != 0 {
 		t.Fatalf("裸名应在拼 argv 之前被拒, 实得调用 %v", got)
 	}
@@ -209,15 +215,15 @@ func TestTaskObserve_ZeroSideEffect(t *testing.T) {
 	if after != before {
 		t.Fatalf("观测前后工作目录文件集合变了:\nbefore=%s\nafter =%s", before, after)
 	}
-	// 不写审计(证据层归消费侧): 审计日志文件根本不该被创建。
+	// No audit write (the evidence layer belongs to the consumer): the audit log file must not even be created.
 	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
 		t.Fatalf("task-observe 不得写审计日志: stat err=%v", err)
 	}
-	// 不建事务: DAEDALUS_TX_DIR 目录从未被创建。
+	// No transaction is created: the DAEDALUS_TX_DIR directory is never created.
 	if _, err := os.Stat(os.Getenv("DAEDALUS_TX_DIR")); !os.IsNotExist(err) {
 		t.Fatalf("task-observe 不得创建事务目录: stat err=%v", err)
 	}
-	// 只发只读子命令: argv 里只有 is-enabled 一条调用。
+	// Only a read-only subcommand is issued: the only argv call is is-enabled.
 	wantCalls := []string{"--user is-enabled demo.timer"}
 	if got := captureCalls(t, capture); strings.Join(got, "|") != strings.Join(wantCalls, "|") {
 		t.Fatalf("argv = %v, want %v(只读子命令)", got, wantCalls)

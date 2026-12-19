@@ -1,10 +1,12 @@
 package main
 
-// pending_test.go —— 待办(pending)与批准(approve)这道人工闸门的全链路测试。
+// pending_test.go -- full-loop tests for the pending + approve human gate.
 //
-// 钉住的契约: 批准目录是唯一的门(非 root 写不进去、必须 root 属主且非符号链接)、
-// 批准必须带 --expect-sha256 且与当前待办逐字一致、argv 用 NUL 连接的规范哈希绑定
-// 具体动作、过期待办一律作废、坏待办 fail-closed 而不是猜。
+// Contracts pinned: the approvals directory is the single gate (non-root cannot write
+// into it, it must be owned by root and not a symlink), approve must carry
+// --expect-sha256 matching the current pending verbatim, the argv canonical hash uses
+// NUL joining and binds the concrete action, expired pendings are always void, and a
+// malformed pending is fail-closed rather than guessed at.
 
 import (
 	"encoding/json"
@@ -20,17 +22,20 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/pending"
 )
 
-// 固定 argv 的规范哈希(sha256(NUL 连接))。这里是**手算值**而不是调用实现:
-// 哈希形状是跨语言契约(消费侧在另一仓实现), 必须被测试独立钉死。
+// The canonical hash of a fixed argv (sha256 over NUL-joined args). This is a
+// **hand-computed value** rather than a call into the implementation:
+// the hash shape is a cross-language contract (the consumer side lives in another
+// repo), so it must be pinned independently by the test.
 const (
 	testPendingArgvSHA256 = "802d8be0ec50f15ec1cff1b7187c5f7867d52f1e49891389b44051954c532251"
 	testPendingID         = "p-20261120-abcdef01"
 )
 
-// otherTestUID 返回一个与测试进程 uid **不同**的分片 id。
-// 不能用固定常量: CI 的 runner 恰好是 uid 1001, 写死 1001 会让「两个不同的用户」
-// 落进同一个 <root>/1001/ 目录 —— 后写覆盖先写, 跨目录的用例就退化成单目录
-// (「同一 id 出现在两个目录」那条更是直接红)。
+// otherTestUID returns a shard id **different** from the test process's uid.
+// It cannot be a fixed constant: the CI runner happens to be uid 1001, and hardcoding
+// 1001 would let "two different users" land in the same <root>/1001/ directory -- the
+// later write overwriting the earlier one, degrading cross-directory cases to a
+// single directory (and "the same id in two directories" would fail outright).
 func otherTestUID(t *testing.T) uint32 {
 	t.Helper()
 	if uid := testPendingUID(t); uid == 1001 {
@@ -39,22 +44,25 @@ func otherTestUID(t *testing.T) uint32 {
 	return 1001
 }
 
-// TestOtherTestUIDDiffers 钉住上一条的**不变量**本身: 两个分片必须不同。
-// 少了它, otherTestUID 哪天被改回常量也没人拦, 跨目录用例会静默退化成单目录。
+// TestOtherTestUIDDiffers pins the **invariant** of the previous comment itself: the
+// two shards must differ.
+// Without it, nothing would stop otherTestUID from being changed back to a constant,
+// and the cross-directory cases would silently degrade to a single directory.
 func TestOtherTestUIDDiffers(t *testing.T) {
 	if otherTestUID(t) == testPendingUID(t) {
 		t.Fatalf("otherTestUID=%d 与测试进程 uid 相同, 跨目录用例会退化成单目录", otherTestUID(t))
 	}
 }
 
-// testPendingUID 是跑测试的用户的 uid。测试进程写的待办文件自然属于它,
-// 而请求者的归属只认文件属主, 所以这个值就是断言的期望。
+// testPendingUID is the uid of the user running the test. A pending file written by the
+// test process naturally belongs to it, and requester attribution only trusts the file
+// owner, so this value is the expected assertion value.
 func testPendingUID(t *testing.T) uint32 {
 	t.Helper()
 	return uint32(os.Getuid())
 }
 
-// pendingDirForUser 建出 <root>/<uid> 这个用户的待办目录(生产语义 0700)。
+// pendingDirForUser creates the pending directory for the user <root>/<uid> (production semantics 0700).
 func pendingDirForUser(t *testing.T, root string, uid uint32) string {
 	t.Helper()
 	dir := filepath.Join(root, strconv.FormatUint(uint64(uid), 10))
@@ -67,9 +75,12 @@ func pendingDirForUser(t *testing.T, root string, uid uint32) string {
 	return dir
 }
 
-// newPendingEnv 建隔离环境: 审计/事务目录(harness)+ 待办**根目录**(1777 语义)+
-// 批准目录(生产是 0755 root:root; 测试里属主是跑测试的用户, 权限位与生产一致)。
-// 每个用户的待办落在 <root>/<uid> 子目录里, 测试进程自己那份一并建好。
+// newPendingEnv builds an isolated environment: the audit/transaction dirs (harness) +
+// the pending **root directory** (1777 semantics) + the approvals directory (production
+// is 0755 root:root; in tests the owner is the user running the test, with the same
+// permission bits as production).
+// Each user's pendings live under <root>/<uid> subdirectories, and the test process's
+// own one is created as well.
 func newPendingEnv(t *testing.T) (pendingRoot, approvalsDir, logPath string, rc func(...string) (int, string, string)) {
 	t.Helper()
 	logPath, rc = harness(t)
@@ -83,7 +94,7 @@ func newPendingEnv(t *testing.T) (pendingRoot, approvalsDir, logPath string, rc 
 		if err := os.MkdirAll(d.path, d.mode); err != nil {
 			t.Fatalf("创建目录 %s 失败: %v", d.path, err)
 		}
-		// umask 会清掉权限位, 显式 chmod 让测试环境的权限与生产一致。
+		// umask strips permission bits; an explicit chmod makes the test environment's permissions match production.
 		if err := os.Chmod(d.path, d.mode); err != nil {
 			t.Fatalf("设置目录 %s 权限失败: %v", d.path, err)
 		}
@@ -91,20 +102,22 @@ func newPendingEnv(t *testing.T) (pendingRoot, approvalsDir, logPath string, rc 
 	pendingDirForUser(t, pendingRoot, testPendingUID(t))
 	t.Setenv(envPendingDir, pendingRoot)
 	t.Setenv(envApprovalsDir, approvalsDir)
-	// 生产批准目录属主是 root; 非 root 的测试进程造不出这种目录, 把属主判定钉成
-	// root(uid 判定本身由 TestCheckApprovalsDir 用构造的 FileInfo 钉住)。
+	// The production approvals directory is owned by root; a non-root test process cannot
+	// create such a directory, so the owner check is pinned to root (the uid decision
+	// itself is pinned by TestCheckApprovalsDir with a constructed FileInfo).
 	stubApprovalsOwner(t, 0)
 	return pendingRoot, approvalsDir, logPath, rc
 }
 
-// writePendingFile 在当前测试用户的待办目录里直写一份待办, 模拟 AI 侧(消费侧)产出。
+// writePendingFile writes a pending directly into the current test user's pending directory, simulating AI-side (consumer-side) output.
 func writePendingFile(t *testing.T, root, id string, argv []string, expiresAt time.Time) string {
 	t.Helper()
 	return writePendingFileIn(t, pendingDirForUser(t, root, testPendingUID(t)), id, argv, expiresAt)
 }
 
-// writePendingFileIn 在指定目录里直写一份待办文件。
-// 用 map 而不是实现里的结构体: 测试要钉的是线上 JSON 键, 不是内部类型。
+// writePendingFileIn writes a pending file directly into the given directory.
+// A map rather than the implementation's struct: the test pins the on-wire JSON keys,
+// not the internal type.
 func writePendingFileIn(t *testing.T, dir, id string, argv []string, expiresAt time.Time) string {
 	t.Helper()
 	doc := map[string]any{
@@ -129,7 +142,7 @@ func writePendingFileIn(t *testing.T, dir, id string, argv []string, expiresAt t
 	return path
 }
 
-// stubEuid 覆写 euid 注入缝, 测试结束自动还原。
+// stubEuid overrides the euid injection seam, restored automatically when the test ends.
 func stubEuid(t *testing.T, uid int) {
 	t.Helper()
 	orig := geteuid
@@ -137,7 +150,7 @@ func stubEuid(t *testing.T, uid int) {
 	geteuid = func() int { return uid }
 }
 
-// stubApprovalsOwner 覆写批准目录属主判定, 测试结束自动还原。
+// stubApprovalsOwner overrides the approvals-directory owner check, restored automatically when the test ends.
 func stubApprovalsOwner(t *testing.T, uid uint32) {
 	t.Helper()
 	orig := approvalsDirUID
@@ -145,7 +158,7 @@ func stubApprovalsOwner(t *testing.T, uid uint32) {
 	approvalsDirUID = func(os.FileInfo) (uint32, bool) { return uid, true }
 }
 
-// fakeFileInfo 让批准目录判定可以脱离真实文件系统被钉住(符号链接/属主/mode)。
+// fakeFileInfo lets the approvals-directory check be pinned without the real filesystem (symlink / owner / mode).
 type fakeFileInfo struct {
 	name string
 	mode os.FileMode
@@ -159,8 +172,9 @@ func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
 func (f fakeFileInfo) IsDir() bool        { return f.mode.IsDir() }
 func (f fakeFileInfo) Sys() any           { return f.sys }
 
-// approvalOnDisk 是批准记录的读取视图: 字段声明与线上 JSON 逐字对齐, 因为测试要钉的是
-// 写出去的字节形态(键名、时间格式), 不是 SDK 的内部类型。
+// approvalOnDisk is the read view of an approval record: the field declarations align
+// verbatim with the on-wire JSON, because the test pins the bytes written out (key
+// names, time format), not the SDK's internal types.
 type approvalOnDisk struct {
 	ID             string  `json:"id"`
 	ArgvSHA256     string  `json:"argv_sha256"`
@@ -170,8 +184,9 @@ type approvalOnDisk struct {
 	ApprovedAt     string  `json:"approved_at"`
 }
 
-// readApproval 读批准记录: 先过生产同款严格解析(写出去就读不回来是不可接受的),
-// 再按线上 JSON 形态取字段供断言。
+// readApproval reads an approval record: first through the same strict parsing as
+// production (writing something unreadable back is unacceptable), then the fields are
+// taken by on-wire JSON shape for assertion.
 func readApproval(t *testing.T, dir, id string) approvalOnDisk {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(dir, id+".json"))
@@ -260,7 +275,7 @@ func TestPendingListToleratesInvalidFiles(t *testing.T) {
 func TestPendingListRejectsUnknownFields(t *testing.T) {
 	dir, _, _, rc := newPendingEnv(t)
 	writePendingFile(t, dir, testPendingID, []string{"systemctl", "--user", "stop", "nginx.service"}, time.Now().UTC().Add(time.Hour))
-	// 手写一份带未知键的待办: 待办目录对本地用户可写, 宽松解析等于给伪造留门。
+	// Hand-write a pending carrying an unknown key: the pending directory is writable by local users, so lenient parsing opens the door to forgery.
 	rogueID := "p-20261120-unknown1"
 	roguePath := writePendingFile(t, dir, rogueID, []string{"systemctl", "--user", "start", "evil.service"}, time.Now().UTC().Add(time.Hour))
 	data, err := os.ReadFile(roguePath)
@@ -271,7 +286,7 @@ func TestPendingListRejectsUnknownFields(t *testing.T) {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		t.Fatalf("待办不是合法 JSON: %v", err)
 	}
-	// requested_by 不在待办的线上形状里: 归属是文件属主, 不是自报字段。
+	// requested_by is not in the on-wire shape of a pending: attribution is the file owner, not a self-reported field.
 	raw["requested_by"] = "root"
 	patched, err := json.Marshal(raw)
 	if err != nil {
@@ -351,7 +366,7 @@ func TestPendingRejectsPathTraversal(t *testing.T) {
 		if code != exitUsage {
 			t.Fatalf("%v 退出码 = %d, want 2; stdout: %s", argv, code, out)
 		}
-		// 敌意 id 绝不许在批准目录外落任何东西。
+		// A hostile id must never leave anything outside the approvals directory.
 		entries, err := os.ReadDir(approvalsDir)
 		if err != nil {
 			t.Fatalf("读批准目录失败: %v", err)
@@ -382,8 +397,9 @@ func TestApproveRequiresRoot(t *testing.T) {
 	if len(entries) != 0 {
 		t.Fatalf("非 root 绝不许留下批准记录: %v", entries)
 	}
-	// 测试的审计日志是可写临时文件, 所以这里的非 root 进程能落痕; 生产里非 root
-	// 写 /var/log/daedalus/audit.jsonl 会静默失败(stampGrant 尽力而为), 此处只钉代码路径。
+	// The test's audit log is a writable temp file, so a non-root process here leaves a
+	// trace; in production a non-root write to /var/log/daedalus/audit.jsonl fails
+	// silently (stampGrant is best effort), so here only the code path is pinned.
 	recs := readGrantAudit(t, logPath)
 	found := false
 	for _, r := range recs {
@@ -401,7 +417,7 @@ func TestApproveRequiresRoot(t *testing.T) {
 			if r.Args["expect_sha256"] != testPendingArgvSHA256 {
 				t.Errorf("被拒审计必须记下人批准的指纹: %+v", r.Args)
 			}
-			// 拒绝不是批准: 写 approved_by=root 会让事后审计误判。
+			// Rejection is not approval: writing approved_by=root would mislead the later audit.
 			if _, ok := r.Args["approved_by"]; ok {
 				t.Errorf("拒绝分支不得写 approved_by: %+v", r.Args)
 			}
@@ -429,7 +445,7 @@ func TestApproveWritesApprovalRecord(t *testing.T) {
 	if doc.ID != testPendingID || doc.ArgvSHA256 != testPendingArgvSHA256 {
 		t.Errorf("stdout 与待办不一致: %+v", doc)
 	}
-	// 人必须从批准输出里看到自己被批准的具体 argv(待办文件属主可随时改写)。
+	// The human must see the concrete argv they approved in the approve output (the pending file owner can rewrite it at any time).
 	if len(doc.Argv) != 4 || doc.Argv[0] != "systemctl" || doc.Argv[3] != "nginx.service" {
 		t.Errorf("approve 输出应回显被批准的 argv: %+v", doc.Argv)
 	}
@@ -454,7 +470,7 @@ func TestApproveWritesApprovalRecord(t *testing.T) {
 	if perm := fi.Mode().Perm(); perm != 0o644 {
 		t.Errorf("批准记录 mode = %o, want 644", perm)
 	}
-	// 原子写入不得留下临时文件。
+	// The atomic write must not leave a temp file behind.
 	entries, err := os.ReadDir(approvalsDir)
 	if err != nil {
 		t.Fatalf("读批准目录失败: %v", err)
@@ -484,8 +500,9 @@ func TestApproveWritesApprovalRecord(t *testing.T) {
 	}
 }
 
-// TestApproveRefusesWorldWritableApprovalsDir 钉住闸门本身: 批准目录一旦组/其他
-// 可写(等于谁都能伪造批准), approve 必须拒绝, 而不是照写不误。
+// TestApproveRefusesWorldWritableApprovalsDir pins the gate itself: once the approvals
+// directory is group/other writable (meaning anyone can forge approval), approve must
+// reject rather than write anyway.
 func TestApproveRefusesWorldWritableApprovalsDir(t *testing.T) {
 	dir, approvalsDir, _, rc := newPendingEnv(t)
 	writePendingFile(t, dir, testPendingID, []string{"systemctl", "--user", "stop", "nginx.service"}, time.Now().UTC().Add(time.Hour))
@@ -586,7 +603,8 @@ func TestApproveReplacesStaleApproval(t *testing.T) {
 	writePendingFile(t, dir, testPendingID, []string{"systemctl", "--user", "stop", "nginx.service"}, time.Now().UTC().Add(time.Hour))
 	stubEuid(t, 0)
 
-	// 旧批准记录对应另一条 argv: 重新批准必须整份替换, 绝不残留旧哈希。
+	// The old approval record corresponds to another argv: re-approving must replace the
+	// whole record and never leave the old hash behind.
 	staleUID := uint32(0)
 	stale := approvalOnDisk{
 		ID:             testPendingID,
@@ -615,8 +633,8 @@ func TestApproveReplacesStaleApproval(t *testing.T) {
 	}
 }
 
-// TestPendingArgvHashIsInjective 钉住规范哈希必须先消歧再连接:
-// 空格拼接会让 ["a b","c"] 与 ["a","b c"] 撞成同一个哈希。
+// TestPendingArgvHashIsInjective pins that the canonical hash must disambiguate before
+// joining: space joining would collide ["a b","c"] and ["a","b c"] into the same hash.
 func TestPendingArgvHashIsInjective(t *testing.T) {
 	a := pending.ArgvSHA256([]string{"a b", "c"})
 	b := pending.ArgvSHA256([]string{"a", "b c"})
@@ -628,8 +646,9 @@ func TestPendingArgvHashIsInjective(t *testing.T) {
 	}
 }
 
-// TestApproveRequiresExpectSHA256 钉住 --expect-sha256 必填: 没有人看过的指纹,
-// 批准就只能绑定 approve 那一刻的文件, 等于对属主开放了整份改写。
+// TestApproveRequiresExpectSHA256 pins that --expect-sha256 is required: without a
+// fingerprint a human has seen, approval could only bind the file as of the moment of
+// approving, effectively opening whole-file rewriting to the owner.
 func TestApproveRequiresExpectSHA256(t *testing.T) {
 	dir, approvalsDir, _, rc := newPendingEnv(t)
 	writePendingFile(t, dir, testPendingID, []string{"systemctl", "--user", "stop", "nginx.service"}, time.Now().UTC().Add(time.Hour))
@@ -648,14 +667,15 @@ func TestApproveRequiresExpectSHA256(t *testing.T) {
 	}
 }
 
-// TestApproveRejectsFingerprintMismatch 钉住 TOCTOU 的正面防线: 人看过指纹 A,
-// 待办在 approve 之前被改写成 B ⇒ 拒绝, 不写记录, 待办文件原样保留。
+// TestApproveRejectsFingerprintMismatch pins the direct defense against TOCTOU: the
+// human saw fingerprint A, the pending is rewritten to B before approve => rejected, no
+// record written, and the pending file left as-is.
 func TestApproveRejectsFingerprintMismatch(t *testing.T) {
 	dir, approvalsDir, logPath, rc := newPendingEnv(t)
 	pendingPath := writePendingFile(t, dir, testPendingID, []string{"systemctl", "--user", "start", "evil.service"}, time.Now().UTC().Add(time.Hour))
 	stubEuid(t, 0)
 
-	// 人批准的是审查时看到的另一条 argv(known hash), 与当前待办必然不同。
+	// The human approved another argv (the known hash) seen during review, necessarily different from the current pending.
 	approvedFingerprint := strings.Repeat("0", 64)
 	actualFingerprint := pending.ArgvSHA256([]string{"systemctl", "--user", "start", "evil.service"})
 	code, out, errOut := rc("approve", testPendingID, "--expect-sha256", approvedFingerprint)
@@ -689,7 +709,7 @@ func TestApproveRejectsFingerprintMismatch(t *testing.T) {
 	}
 }
 
-// TestCheckApprovalsDir 把"批准目录是否真的是只有 root 能写"的判定逐条钉住。
+// TestCheckApprovalsDir pins the decision "is the approvals directory really writable only by root" point by point.
 func TestCheckApprovalsDir(t *testing.T) {
 	orig := approvalsDirUID
 	t.Cleanup(func() { approvalsDirUID = orig })
@@ -724,8 +744,9 @@ func TestCheckApprovalsDir(t *testing.T) {
 	}
 }
 
-// TestApproveRefusesSymlinkApprovalsDir 钉住 Lstat 语义: 符号链接指向一个
-// "看起来 0755" 的目录也不能当批准目录, 否则链接目标可被属主随时换掉。
+// TestApproveRefusesSymlinkApprovalsDir pins Lstat semantics: a symlink pointing at a
+// directory that "looks like 0755" cannot serve as the approvals directory either,
+// otherwise the link target could be swapped by its owner at any time.
 func TestApproveRefusesSymlinkApprovalsDir(t *testing.T) {
 	dir, approvalsDir, _, rc := newPendingEnv(t)
 	writePendingFile(t, dir, testPendingID, []string{"systemctl", "--user", "stop", "nginx.service"}, time.Now().UTC().Add(time.Hour))
@@ -754,8 +775,9 @@ func TestApproveRefusesSymlinkApprovalsDir(t *testing.T) {
 	}
 }
 
-// TestEnsureApprovalsDirChmodsAfterUmask 钉住建目录分支: MkdirAll 受 umask 削减,
-// 必须显式 chmod 到 0755, 否则消费侧读不到批准记录、第三档永远执行不了。
+// TestEnsureApprovalsDirChmodsAfterUmask pins the directory-creation branch: MkdirAll is
+// cut down by the umask, so an explicit chmod to 0755 is required, otherwise the
+// consumer cannot read approval records and the third tier never executes.
 func TestEnsureApprovalsDirChmodsAfterUmask(t *testing.T) {
 	stubApprovalsOwner(t, 0)
 	dir := filepath.Join(t.TempDir(), "approvals")
@@ -775,8 +797,8 @@ func TestEnsureApprovalsDirChmodsAfterUmask(t *testing.T) {
 	}
 }
 
-// TestPendingRejectsOversizedFile 钉住读取上限: 待办目录属主可写, 超大文件
-// 不能把 root 的审查变成整份读入。
+// TestPendingRejectsOversizedFile pins the read cap: the pending directory is writable
+// by its owner, and an oversized file must not turn root's review into reading it whole.
 func TestPendingRejectsOversizedFile(t *testing.T) {
 	dir, approvalsDir, _, rc := newPendingEnv(t)
 	big := fmt.Sprintf(`{"id":%q,"kind":"service","name":"nginx.service","desired_state":"stopped","argv":["systemctl"],"scope":"systemd:user:stop:nginx.service","reason":%q,"created_at":"2026-11-20T00:00:00Z","expires_at":"2099-01-01T00:00:00Z"}`,
@@ -810,8 +832,8 @@ func TestPendingRejectsOversizedFile(t *testing.T) {
 	}
 }
 
-// TestPendingListSpansUserDirs 钉住分目录之后的可见性: 待办按执行者散在
-// <root>/<uid>/ 里, root 的 list 必须跨所有用户目录都看得到。
+// TestPendingListSpansUserDirs pins visibility after directory splitting: pendings are
+// spread across <root>/<uid>/ by executor, and root's list must see all user directories.
 func TestPendingListSpansUserDirs(t *testing.T) {
 	root, _, _, rc := newPendingEnv(t)
 	otherID := "p-20261120-other001"
@@ -819,8 +841,9 @@ func TestPendingListSpansUserDirs(t *testing.T) {
 	ownPath := writePendingFile(t, root, testPendingID, []string{"systemctl", "--user", "stop", "nginx.service"}, time.Now().UTC().Add(time.Hour))
 	otherDir := pendingDirForUser(t, root, otherTestUID(t))
 	otherPath := writePendingFileIn(t, otherDir, otherID, []string{"systemctl", "--user", "restart", "web.service"}, time.Now().UTC().Add(time.Hour))
-	// 归属的权威是文件属主, 不是目录名: 文件落在 <root>/<另一个 uid>/ 里, 报的仍是它真实的
-	// stat 属主(root 跑测试时能把属主改成 1001, 普通用户改不动, 两种都钉这条)。
+	// Attribution authority is the file owner, not the directory name: a file sitting in
+	// <root>/<another uid>/ still reports its real stat owner (when root runs the test it
+	// can chown to 1001; an ordinary user cannot, and both pin this rule).
 	if err := os.Chown(otherPath, int(otherTestUID(t)), int(otherTestUID(t))); err != nil {
 		t.Logf("无法把夹具改成 uid=%d(非 root 测试进程的正常情况): %v", otherTestUID(t), err)
 	}
@@ -840,7 +863,7 @@ func TestPendingListSpansUserDirs(t *testing.T) {
 	for _, entry := range doc.Pending {
 		byID[entry.ID] = entry
 	}
-	// 期望值从文件系统独立读出, 不从被测实现推。
+	// The expected value is read independently from the filesystem, not inferred from the implementation under test.
 	if got, want := byID[testPendingID].RequestedByUID, int(statOwnerUID(t, ownPath)); got != want {
 		t.Errorf("自己那份的 requested_by_uid = %d, want %d", got, want)
 	}

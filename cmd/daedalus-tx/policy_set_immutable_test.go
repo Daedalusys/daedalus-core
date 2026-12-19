@@ -1,15 +1,17 @@
 package main
 
-// policy_set_immutable_test.go —— policy.set 在 immutable(bootc)节点上的
-// fail-closed 论证防线测试。
+// policy_set_immutable_test.go -- fail-closed defense line tests for policy.set on
+// immutable (bootc) nodes.
 //
-// 判据两条:
-//   - bootc 节点: 三段(Propose/Apply/Rollback)都在副作用前拒绝, 拒绝串逐字一致;
-//     Apply/Rollback 即使被手改 journal 直接调用, 也不得改动 policy 文件;
-//   - 普通节点: 行为零变化(由既有 policy_set_test.go / policy_set_cli_test.go 覆盖)。
+// Decision rules, two:
+//   - bootc node: all three segments (Propose/Apply/Rollback) reject before side
+//     effects, with identical rejection strings; even if Apply/Rollback are called
+//     directly on a hand-edited journal, they must not modify the policy file;
+//   - normal node: zero behavior change (covered by the existing policy_set_test.go /
+//     policy_set_cli_test.go).
 //
-// bootc 判定复用 package_set_immutable_test.go 的 TestMain 与 stubBootcMarker /
-// bootcMarkerFile 注入缝, 不重复造夹具。
+// The bootc decision reuses TestMain and the stubBootcMarker / bootcMarkerFile
+// injection seams from package_set_immutable_test.go, with no duplicated fixtures.
 
 import (
 	"bytes"
@@ -22,8 +24,9 @@ import (
 	"github.com/Daedalusys/daedalus-core/internal/tx"
 )
 
-// TestPolicySet_Propose_RejectsImmutableNode 钉 bootc 节点上 Propose 被拒 +
-// 拒绝串逐字一致, 且拒绝发生在 euid/快照/ref 解析之前(bootc 语义与调用者无关)。
+// TestPolicySet_Propose_RejectsImmutableNode pins rejection on a bootc node +
+// verbatim identical rejection string, and that the rejection happens before
+// euid/snapshot/ref resolution (bootc semantics are independent of the caller).
 func TestPolicySet_Propose_RejectsImmutableNode(t *testing.T) {
 	stubBootcMarker(t, bootcMarkerFile(t))
 
@@ -40,9 +43,9 @@ func TestPolicySet_Propose_RejectsImmutableNode(t *testing.T) {
 	}
 }
 
-// TestPolicySet_Apply_RejectsImmutableNodeBeforeWrite 钉 Apply 侧纵深防御:
-// 手改 journal 绕过 Propose 也不得写盘(拒绝串与 Propose 同串), 且目标文件
-// 内容逐字节不变。
+// TestPolicySet_Apply_RejectsImmutableNodeBeforeWrite pins Apply-side defense in depth:
+// a hand-edited journal bypassing Propose must still not write to disk (rejection string
+// identical to Propose), and the target file's content is byte-for-byte unchanged.
 func TestPolicySet_Apply_RejectsImmutableNodeBeforeWrite(t *testing.T) {
 	stubBootcMarker(t, bootcMarkerFile(t))
 
@@ -72,8 +75,9 @@ func TestPolicySet_Apply_RejectsImmutableNodeBeforeWrite(t *testing.T) {
 	}
 }
 
-// TestPolicySet_Rollback_RejectsImmutableNodeBeforeWrite 钉 Rollback 侧:
-// 即使 before_state 齐全, immutable 节点也必须在写回之前拒绝, 文件不变。
+// TestPolicySet_Rollback_RejectsImmutableNodeBeforeWrite pins the Rollback side: even
+// with a complete before_state, an immutable node must reject before writing back, and
+// the file is unchanged.
 func TestPolicySet_Rollback_RejectsImmutableNodeBeforeWrite(t *testing.T) {
 	stubBootcMarker(t, bootcMarkerFile(t))
 

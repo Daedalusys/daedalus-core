@@ -1,10 +1,12 @@
 package main
 
-// package_set_exec_test.go —— 进程助手的最小无-dnf 测试子集(plan Scope Must-have #10 第一批)。
+// package_set_exec_test.go -- the minimal no-dnf test subset for the process helpers.
 //
-// 原则: 纯函数(sidecar 落盘 / history 解析)直接钉; 进程路径只钉可注入的规范化
-// 内核 runNormalized 与"名称门不 exec"边界——单测不真启 dnf/rpm(慢且依赖机器
-// 状态, 端到端断言归 v3 构建机 F 阶段)。
+// Principle: pure functions (sidecar persistence / history parsing) are pinned
+// directly; the process path only pins the injectable normalization kernel
+// runNormalized and the "name gate does not exec" boundary -- unit tests never
+// genuinely spawn dnf/rpm (slow and machine-state dependent; end-to-end assertions
+// belong to the build machine).
 
 import (
 	"context"
@@ -18,9 +20,10 @@ import (
 	"github.com/Daedalusys/daedalus-core/internal/tx"
 )
 
-// TestWriteDnfHistorySidecar_Happy: Given tx 根目录经 env 指向临时目录,
-// When 写入 (txID, stepIndex, historyID) 三元组, Then 落盘路径为
-// `<txID>-<stepIndex>.dnf_history_id`、内容为十进制 ID、权限位 == 0o600。
+// TestWriteDnfHistorySidecar_Happy: Given the tx root dir pointed at a temp dir via
+// env, When writing the (txID, stepIndex, historyID) triple, Then the persisted path
+// is `<txID>-<stepIndex>.dnf_history_id`, the content is the decimal ID, and the
+// permission bits == 0o600.
 func TestWriteDnfHistorySidecar_Happy(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("DAEDALUS_TX_DIR", root)
@@ -47,14 +50,15 @@ func TestWriteDnfHistorySidecar_Happy(t *testing.T) {
 		t.Fatalf("stat sidecar: %v", err)
 	}
 	if perm := info.Mode().Perm(); perm != 0o600 {
-		// 断言字面量而非 sidecarMode 常量: 防注入(改常量)时两侧同漂、测试恒绿。
+		// Assert a literal rather than the sidecarMode constant: if the constant were injected around, both sides would drift together and the test would stay green.
 		t.Errorf("sidecar 权限位 = %o, 期望 0o600", perm)
 	}
 }
 
-// TestWriteDnfHistorySidecar_TxRootErrorPropagates: 守门——
-// dirs.TxRoot 报错(env 给了相对路径, fail-closed 拒用且不回落)时,
-// 错误必须传播给调用方, 绝不静默兜底写别处。
+// TestWriteDnfHistorySidecar_TxRootErrorPropagates: gate --
+// when dirs.TxRoot errors (env gave a relative path, fail-closed refuse without
+// fallback), the error must propagate to the caller and never silently fall back to
+// writing elsewhere.
 func TestWriteDnfHistorySidecar_TxRootErrorPropagates(t *testing.T) {
 	t.Setenv("DAEDALUS_TX_DIR", "relative/not/allowed")
 
@@ -65,10 +69,11 @@ func TestWriteDnfHistorySidecar_TxRootErrorPropagates(t *testing.T) {
 	}
 }
 
-// TestDnfExec_StartFailure_Normalized: dnfExec 的规范化内核在二进制无法启动时
-// 归一化为 rc=126 + Error 说明(与 systemctlUser 同款), 不 panic。
-// 本机装有真实 dnf 且 dnfBinary 是不可覆写的包级常量, 故经 runNormalized 的
-// binary 形参注入一个不存在的路径来钉这条失败路径。
+// TestDnfExec_StartFailure_Normalized: the normalization kernel of dnfExec normalizes a
+// binary that cannot start to rc=126 + an Error explanation (same as systemctlUser),
+// without panicking. The host has a real dnf installed and dnfBinary is a package
+// constant that cannot be overridden, so the binary parameter of runNormalized is
+// injected with a nonexistent path to pin this failure path.
 func TestDnfExec_StartFailure_Normalized(t *testing.T) {
 	res := runNormalized(context.Background(), dnfExecTimeout, "/nonexistent/daedalus-missing-binary", "history")
 	if res.Returncode != 126 {
@@ -79,8 +84,8 @@ func TestDnfExec_StartFailure_Normalized(t *testing.T) {
 	}
 }
 
-// TestRunNormalized_ExitCodePassthrough: 内核透传子进程退出码(0 与非 0),
-// 正常执行不置 Error。
+// TestRunNormalized_ExitCodePassthrough: the kernel passes through the subprocess
+// exit code (0 and non-zero), and normal execution sets no Error.
 func TestRunNormalized_ExitCodePassthrough(t *testing.T) {
 	if res := runNormalized(context.Background(), dnfExecTimeout, "/usr/bin/true"); res.Returncode != 0 || res.Error != "" {
 		t.Errorf("true 应 rc=0 无 Error, 实际 %+v", res)
@@ -90,8 +95,9 @@ func TestRunNormalized_ExitCodePassthrough(t *testing.T) {
 	}
 }
 
-// TestRpmQuery_RejectsBadName: 名称门在 exec 之前拒非法名(含注入分隔符),
-// 返回零值 + error——非法名永远轮不到 rpm 进程被启动。
+// TestRpmQuery_RejectsBadName: the name gate rejects an invalid name (including
+// injection separators) before exec, returning a zero result + error -- an invalid
+// name never reaches the point of spawning the rpm process.
 func TestRpmQuery_RejectsBadName(t *testing.T) {
 	installed, version, err := rpmQuery(context.Background(), "htop; rm -rf /")
 	if err == nil {
@@ -106,13 +112,16 @@ func TestRpmQuery_RejectsBadName(t *testing.T) {
 }
 
 //
-// 真 readDnfHistoryID 的无-dnf 单测: dnfExecFn 本就是注入缝, stub 它回造
-// `dnf history` 表格输出, 钉末行 Command line 相关性校验的三种落点
-// (匹配捕获 / 不符 fail-closed / upgrade 动词)。真 dnf 输出形态的端到端
-// 校验留 v3 构建机闭环, 此处只钉解析与判定的形状契约。
+// Unit tests for the real readDnfHistoryID without dnf: dnfExecFn is itself an
+// injection seam, so stubbing it to fabricate
+// `dnf history` table output pins the three branches of the last-row Command line
+// relevance check (matched capture / mismatch fail-closed / upgrade verb).
+// End-to-end verification of real dnf output shapes is left to the build machine;
+// here only the shape contract of parsing and decision is pinned.
 
-// stubDnfHistoryTable 覆写 dnfExecFn 缝, 固定回造给定 `dnf history` 表格输出;
-// 顺带钉 readDnfHistoryID 只应实发 history 子命令 argv(既有契约零改动)。
+// stubDnfHistoryTable overrides the dnfExecFn seam, fabricating the given
+// `dnf history` table output; it also pins that readDnfHistoryID only ever issues
+// the history subcommand argv (existing contract unchanged).
 func stubDnfHistoryTable(t *testing.T, table string) {
 	t.Helper()
 	orig := dnfExecFn
@@ -125,8 +134,9 @@ func stubDnfHistoryTable(t *testing.T, table string) {
 	}
 }
 
-// dnfHistoryTableWith 回造"表头 + 分隔线 + 一条 wget 历史事务 + 指定末行"的
-// 两行表格(末行即最新事务, 是各测试的相关性判定对象)。
+// dnfHistoryTableWith fabricates a two-row table of "header + separator + one wget
+// history transaction + the given last row" (the last row is the newest transaction
+// and the relevance-decision target of each test).
 func dnfHistoryTableWith(lastCmdline string, lastID int) string {
 	return fmt.Sprintf(
 		"    ID  | Command line             | Date and time    | Action(s)      | Altered\n"+
@@ -136,9 +146,10 @@ func dnfHistoryTableWith(lastCmdline string, lastID int) string {
 		lastID, lastCmdline)
 }
 
-// TestReadDnfHistoryID_CaptureOnMatchedInstall: Given 末行 Command line 为
-// Apply 实发形态 "install -y htop", When readDnfHistoryID(install, htop),
-// Then 返回末行 id 42(-y 中间 token 不得破坏 verb/name 相关性判定)。
+// TestReadDnfHistoryID_CaptureOnMatchedInstall: Given the last row's Command line is
+// the Apply-issued shape "install -y htop", When readDnfHistoryID(install, htop),
+// Then the last row's id 42 is returned (the intermediate -y token must not break
+// the verb/name relevance check).
 func TestReadDnfHistoryID_CaptureOnMatchedInstall(t *testing.T) {
 	stubDnfHistoryTable(t, dnfHistoryTableWith("install -y htop", 42))
 
@@ -151,10 +162,11 @@ func TestReadDnfHistoryID_CaptureOnMatchedInstall(t *testing.T) {
 	}
 }
 
-// TestReadDnfHistoryID_FailClosedOnMismatch: Given 并发窗口——倒数第二行才是
-// 本次 install htop, 末行是他人事务提交的 "remove -y vim";
-// When readDnfHistoryID(install, htop), Then error 含"与本次事务命令不符"语义、
-// id 为 0——绝不返回倒数第二行或末行的 id(fail-closed, 交由 Apply 判失败)。
+// TestReadDnfHistoryID_FailClosedOnMismatch: Given a concurrency window -- the
+// second-to-last row is this install htop, while the last row is "remove -y vim"
+// committed by someone else's transaction; When readDnfHistoryID(install, htop), Then
+// the error conveys "mismatch with this transaction command" and the id is 0 -- never
+// return the id of the second-to-last or last row (fail-closed; Apply judges failure).
 func TestReadDnfHistoryID_FailClosedOnMismatch(t *testing.T) {
 	const table = "    ID  | Command line             | Date and time    | Action(s)      | Altered\n" +
 		"-------------------------------------------------------------------------------\n" +
@@ -174,9 +186,10 @@ func TestReadDnfHistoryID_FailClosedOnMismatch(t *testing.T) {
 	}
 }
 
-// TestReadDnfHistoryID_CaptureOnMatchedUpgrade: Given 末行 "upgrade -y kernel-core",
-// When readDnfHistoryID(upgrade, kernel-core), Then 捕获末行 id——
-// 钉相关性判定对三个动词同样成立(名称含连字符不影响 token 相等比较)。
+// TestReadDnfHistoryID_CaptureOnMatchedUpgrade: Given the last row "upgrade -y kernel-core",
+// When readDnfHistoryID(upgrade, kernel-core), Then the last row's id is captured --
+// pinning that the relevance check holds for all three verbs (a name containing a
+// hyphen does not affect token equality).
 func TestReadDnfHistoryID_CaptureOnMatchedUpgrade(t *testing.T) {
 	stubDnfHistoryTable(t, dnfHistoryTableWith("upgrade -y kernel-core", 7))
 
@@ -189,9 +202,10 @@ func TestReadDnfHistoryID_CaptureOnMatchedUpgrade(t *testing.T) {
 	}
 }
 
-// TestCmdlineMatches_TokenBoundaries: 纯函数表驱动——首 token 必须逐字等于
-// verb(前缀/子串不算), name 必须是独立 token(top 不得匹配 htop), 容忍
-// -y 等中间 token, 空 Command line 恒 false。
+// TestCmdlineMatches_TokenBoundaries: pure-function table-driven -- the first token
+// must equal verb verbatim (prefix/substring do not count), name must be a standalone
+// token (top must not match htop), intermediate tokens like -y are tolerated, and an
+// empty Command line is always false.
 func TestCmdlineMatches_TokenBoundaries(t *testing.T) {
 	cases := []struct {
 		name    string

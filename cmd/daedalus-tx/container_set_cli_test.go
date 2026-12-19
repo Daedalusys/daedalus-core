@@ -1,9 +1,10 @@
 package main
 
-// container_set_cli_test.go —— container.set 的 CLI 全链路测试。
+// container_set_cli_test.go -- full CLI loop tests for container.set.
 //
-// 经由 run(argv...) 走 begin→propose→apply→rollback→status 完整回路:
-// 盖章计数(3 条同 tx_id 事务记录)、audit.Verify 绿、absent 单向 stdoute note.
+// Through run(argv...) the full begin->propose->apply->rollback->status loop is
+// exercised: stamp counts (3 records sharing one tx_id), a green audit.Verify, and the
+// one-way stdout note for absent.
 
 import (
 	"strings"
@@ -36,15 +37,15 @@ func TestContainerSet_CLI_RoundTrip_Started(t *testing.T) {
 		t.Fatalf("终态异常: %+v", st)
 	}
 
-	// 盖章: begin + apply + rollback = 3 条同 tx_id;propose/status 空 TxID.
+	// Stamping: begin + apply + rollback = 3 records with the same tx_id; propose/status carry an empty TxID.
 	recs := readAudit(t, logPath)
 	if got := inTxCount(recs, id); got != 3 {
 		t.Fatalf("in-tx 记录数 = %d, want 3", got)
 	}
 	mustVerify(t, logPath)
 
-	// argv 全序: inspect(propose) → start(apply;before running=false) → stop
-	// (rollback;before running=false → 还原到非运行).
+	// Full argv order: inspect(propose) -> start(apply;before running=false) -> stop
+	// (rollback;before running=false -> restored to not running).
 	want := []string{
 		"inspect --type container --format json web",
 		"start web",
@@ -80,12 +81,12 @@ func TestContainerSet_CLI_RoundTrip_AbsentUnidirectional(t *testing.T) {
 	if st.Status != "rolled_back" {
 		t.Fatalf("终态异常: %+v", st)
 	}
-	// absent 单向: rollback 应 return rc=0(OpResult.Stdout 不可见,单测已锁).
+	// absent is one-way: rollback should return rc=0 (OpResult.Stdout is not visible here; the unit test pins it).
 	if st.Steps[0].OpResult.Returncode != 0 {
 		t.Errorf("absent rollback 应返 rc=0(单向), got %+v", st.Steps[0].OpResult)
 	}
-	// argv: inspect(propose) + inspect(apply 期存在性判定) + rm(apply);
-	// rollback 无 podman.
+	// argv: inspect(propose) + inspect(existence check during apply) + rm(apply);
+	// rollback issues no podman.
 	want := []string{
 		"inspect --type container --format json web",
 		"inspect --type container --format json web",
@@ -97,8 +98,8 @@ func TestContainerSet_CLI_RoundTrip_AbsentUnidirectional(t *testing.T) {
 	mustVerify(t, logPath)
 }
 
-// TestContainerSet_CLI_RejectsEuidZero 走完整 CLI 回路: euid==0 守门必须在
-// propose 阶段 exit 1 + stderr 点名 rootless.
+// TestContainerSet_CLI_RejectsEuidZero runs the full CLI loop: the euid==0 gate must
+// reject at propose with exit 1 and stderr naming rootless.
 func TestContainerSet_CLI_RejectsEuidZero(t *testing.T) {
 	orig := geteuid
 	geteuid = func() int { return 0 }

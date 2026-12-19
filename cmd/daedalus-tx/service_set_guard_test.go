@@ -1,8 +1,9 @@
 package main
 
-// service_set_guard_test.go —— service.set 的论证防线测试:
-// 名称/参数门、UNCONDITIONAL 路径守卫、reload 拒绝。全部要求
-// "拒绝发生在读取文件与执行 systemctl 之前" —— 以 capture 文件根本不存在为证据。
+// service_set_guard_test.go -- defense line tests for service.set:
+// name/argument gates, the UNCONDITIONAL path guard, and reload rejection. All of them
+// require "rejection happens before reading files and executing systemctl" -- evidenced
+// by the capture file not existing at all.
 
 import (
 	"encoding/json"
@@ -12,7 +13,7 @@ import (
 	"testing"
 )
 
-// rejectPropose 断言 propose 出错且假 systemctl 从未被调用(capture 无文件)。
+// rejectPropose asserts propose errors and the fake systemctl was never called (capture file absent).
 func rejectPropose(t *testing.T, unitDir, args, wantErr string) {
 	t.Helper()
 	capture := fakeSystemctlUser(t, "ActiveState=inactive", 0)
@@ -41,8 +42,8 @@ func TestServiceSet_Propose_RejectsBadNames(t *testing.T) {
 		{"*glob", "glob 星号"},
 		{"a/b", "路径分隔符"},
 		{`a\b`, "反斜杠"},
-		// 前导 `-`:systemctl 会把 `-xxx` 解析成选项旗标(argv 注入)。
-		// 首字符类已排除 `-`,拒绝发生在拼 argv 之前。
+		// Leading `-`: systemctl parses `-xxx` as an option flag (argv injection).
+		// The first-character class already excludes `-`, so rejection happens before argv assembly.
 		{"-foo", "前导中划线"},
 		{"--user", "前导双中划线(伪装旗标)"},
 	}
@@ -60,10 +61,10 @@ func TestServiceSet_Propose_RejectsBadNames(t *testing.T) {
 func TestServiceSet_Propose_RejectsBadArgs(t *testing.T) {
 	dir := t.TempDir()
 	cases := []struct{ args, wantErr string }{
-		{`not json`, "service.set"},                                 // 非法 JSON
-		{`{"name":1,"desired_state":"started"}`, "service.set"},     // name 类型错
-		{`{"name":"a","desired_state":"started","x":1}`, "unknown"}, // 未知键
-		{`{"name":"ok"}`, "desired_state"},                          // 缺 desired_state
+		{`not json`, "service.set"},                                 // invalid JSON
+		{`{"name":1,"desired_state":"started"}`, "service.set"},     // wrong type for name
+		{`{"name":"a","desired_state":"started","x":1}`, "unknown"}, // unknown key
+		{`{"name":"ok"}`, "desired_state"},                          // missing desired_state
 	}
 	for _, tc := range cases {
 		t.Run(tc.args, func(t *testing.T) {
@@ -77,8 +78,9 @@ func TestServiceSet_Propose_RejectsReload(t *testing.T) {
 		"desired_state reload not supported in v1")
 }
 
-// 核心防线: --unit-dir(或解析结果)落入系统级单元目录 → 直接拒绝且不 exec。
-// 断言形态: 逐字错误 "v1 supports user-scope units only: <path>"。
+// Core defense line: --unit-dir (or its resolved result) falls in a system-scope unit
+// directory -> rejected outright with no exec.
+// Assertion shape: verbatim error "v1 supports user-scope units only: <path>".
 func TestServiceSet_Guard_RefusesSystemScopeDirsWithoutExec(t *testing.T) {
 	cases := []struct{ dir, why string }{
 		{"/etc/systemd/system", "系统级单元目录"},
@@ -93,7 +95,7 @@ func TestServiceSet_Guard_RefusesSystemScopeDirsWithoutExec(t *testing.T) {
 	}
 }
 
-// 符号链接单元文件指向允许根之外 → 解析后拒绝, 不 exec。
+// A symlink unit file pointing outside the permitted roots -> rejected after resolution, no exec.
 func TestServiceSet_Guard_SymlinkEscapeRefused(t *testing.T) {
 	dir := t.TempDir()
 	out := t.TempDir()
@@ -108,7 +110,7 @@ func TestServiceSet_Guard_SymlinkEscapeRefused(t *testing.T) {
 		"v1 supports user-scope units only")
 }
 
-// 允许根正向面: 不带 --unit-dir 时默认解析 $HOME/.config/systemd/user → 放行。
+// Positive side of the permitted roots: without --unit-dir the default resolution is $HOME/.config/systemd/user -> allowed.
 func TestServiceSet_Guard_AllowedUserRoots(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

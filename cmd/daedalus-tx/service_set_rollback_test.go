@@ -1,8 +1,9 @@
 package main
 
-// service_set_rollback_test.go —— service.set 回滚面测试:
-// 恢复性动词推导、漂移恢复 + daemon-reload-before-verb 顺序、无漂移零写入、
-// restoreUnitFile 恢复内核直测。夹具机制见 service_set_test.go 头注释。
+// service_set_rollback_test.go -- tests for the service.set rollback surface:
+// derivation of restore verbs, drift restore + daemon-reload-before-verb ordering,
+// zero writes when there is no drift, and a direct test of the restoreUnitFile kernel.
+// Fixture mechanics are described in the service_set_test.go header comment.
 
 import (
 	"encoding/json"
@@ -14,9 +15,11 @@ import (
 	"github.com/Daedalusys/daedalus-core/internal/tx"
 )
 
-// TestServiceSet_Rollback_InverseVerbFromPriorState 钉"恢复到事务前的 ActiveState":
-// before=active → start; before=inactive → stop; 其余状态 → 不发动词(尽力恢复, 记录说明)。
-// (语义选择与计划括注 active→stop 的矛盾在服务实现注释与 DoneClaim 中说明。)
+// TestServiceSet_Rollback_InverseVerbFromPriorState pins "restore to the pre-transaction
+// ActiveState":
+// before=active -> start; before=inactive -> stop; other states -> no verb (best-effort
+// restore, recording the reason).
+// Restore semantics (rather than inverting the verb) are explained in the service_set.go header.
 func TestServiceSet_Rollback_InverseVerbFromPriorState(t *testing.T) {
 	cases := []struct {
 		prior  string
@@ -39,7 +42,7 @@ func TestServiceSet_Rollback_InverseVerbFromPriorState(t *testing.T) {
 				t.Fatalf("rollback 结果异常: %+v", res)
 			}
 			got := captureCalls(t, capture)
-			// 前两行是 propose 期的观测(show + is-enabled); 其后是回滚期的动词(若有)。
+			// The first two rows are the Propose-time observations (show + is-enabled); what follows are the rollback verbs (if any).
 			rest := got
 			if len(rest) >= 2 {
 				rest = rest[2:]
@@ -54,9 +57,11 @@ func TestServiceSet_Rollback_InverseVerbFromPriorState(t *testing.T) {
 	}
 }
 
-// TestServiceSet_Rollback_DriftRestoreReloadBeforeVerb 是 (e)+(f) 的联合钉桩:
-// 事务期外单元文件被人改动(内容漂移)→ 回滚必须恢复快照内容, 且
-// `systemctl --user daemon-reload` 恰在恢复写入之后、逆动词之前执行, 并记入 OpResult。
+// TestServiceSet_Rollback_DriftRestoreReloadBeforeVerb pins drift restore and reload
+// ordering together:
+// the unit file is modified outside the transaction (content drift) -> rollback must
+// restore the snapshot content, and `systemctl --user daemon-reload` runs exactly after
+// the restore write and before the inverse verb, recorded in OpResult.
 func TestServiceSet_Rollback_DriftRestoreReloadBeforeVerb(t *testing.T) {
 	dir := t.TempDir()
 	unitPath := filepath.Join(dir, "demo.service")
@@ -69,7 +74,7 @@ func TestServiceSet_Rollback_DriftRestoreReloadBeforeVerb(t *testing.T) {
 	ctx := unitDirCtx(dir)
 	step := stepFor(t, ctx, `{"name":"demo","desired_state":"stopped"}`)
 
-	// 模拟"适配器之外的改动": apply 后单元内容漂移。
+	// Simulate a change "outside the adapter": the unit content drifts after apply.
 	if err := os.WriteFile(unitPath, []byte(drifted), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +88,7 @@ func TestServiceSet_Rollback_DriftRestoreReloadBeforeVerb(t *testing.T) {
 		"--user show demo.service --property=ActiveState",
 		"--user is-enabled demo.service",
 		"--user daemon-reload",
-		"--user start demo.service", // before=active → 恢复 start
+		"--user start demo.service", // before=active -> restore start
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("argv 序列(含 daemon-reload-before-verb) =\n%v\nwant\n%v", got, want)
@@ -97,8 +102,8 @@ func TestServiceSet_Rollback_DriftRestoreReloadBeforeVerb(t *testing.T) {
 	}
 }
 
-// TestServiceSet_Rollback_NoDriftNoWrite 钉"v1 生命周期操作从不改文件 →
-// 常态回滚无写入亦无 daemon-reload"。
+// TestServiceSet_Rollback_NoDriftNoWrite pins that "v1 lifecycle operations never modify
+// files -> a normal rollback performs neither a write nor a daemon-reload".
 func TestServiceSet_Rollback_NoDriftNoWrite(t *testing.T) {
 	dir := t.TempDir()
 	content := "[Service]\nExecStart=/bin/true\n"
@@ -128,22 +133,23 @@ func TestServiceSet_Rollback_NoDriftNoWrite(t *testing.T) {
 	}
 }
 
-// TestRestoreUnitFile_Internal 直接钉恢复内核: 差异→写并报 true;
-// 相同→不动 false; 文件缺席→重建 true(机制存在的证明; v1 生命周期路径不会触发)。
+// TestRestoreUnitFile_Internal tests the restore kernel directly: differs -> write and
+// report true; same -> untouched false; file missing -> recreate true (proof the
+// mechanism exists; the v1 lifecycle path never triggers it).
 func TestRestoreUnitFile_Internal(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "u.service")
 
-	// 缺 → 建
+	// Missing -> create
 	wrote, err := restoreUnitFile(path, "AAA\n")
 	if err != nil || !wrote {
 		t.Fatalf("缺失应重建: wrote=%v err=%v", wrote, err)
 	}
-	// 同 → 不动
+	// Same -> untouched
 	if wrote, err := restoreUnitFile(path, "AAA\n"); err != nil || wrote {
 		t.Fatalf("同内容不应写: wrote=%v err=%v", wrote, err)
 	}
-	// 异 → 覆写
+	// Different -> overwrite
 	if wrote, err := restoreUnitFile(path, "BBB\n"); err != nil || !wrote {
 		t.Fatalf("异内容应覆写: wrote=%v err=%v", wrote, err)
 	}
@@ -152,17 +158,18 @@ func TestRestoreUnitFile_Internal(t *testing.T) {
 	}
 }
 
-// TestServiceSet_Rollback_EnabledDimensionRestored 钉 #195 的修复点:
-// desired_state=enabled/disabled 只动 enabled 维度(enable/disable 的符号链接),
-// 回滚必须按 before.enabled_state 发恢复动词。旧实现只看 active_state ——
-// 单元原本 inactive 时回滚发的是 stop(空转), enable 符号链接留在原地,
-// 而事务照样报 rolled_back: 自称回滚、实际没回滚。
+// TestServiceSet_Rollback_EnabledDimensionRestored pins the #195 fix:
+// desired_state=enabled/disabled only touches the enabled dimension (enable/disable
+// symlinks), so rollback must emit a restore verb based on before.enabled_state. The old
+// implementation looked only at active_state -- when the unit was originally inactive,
+// rollback emitted stop (a no-op) and the enable symlink stayed in place, yet the
+// transaction still reported rolled_back: claiming rollback without actually rolling back.
 func TestServiceSet_Rollback_EnabledDimensionRestored(t *testing.T) {
 	cases := []struct {
 		name       string
-		snapshot   string // Propose 期 is-enabled 的观测值
+		snapshot   string // the Propose-time is-enabled observation value
 		desired    string
-		wantVerbs  []string // 紧跟在 [show, is-enabled] 之后的 argv
+		wantVerbs  []string // the argv right after [show, is-enabled]
 		wantStdout []string
 	}{
 		{
@@ -215,16 +222,17 @@ func TestServiceSet_Rollback_EnabledDimensionRestored(t *testing.T) {
 	}
 }
 
-// TestServiceSet_Rollback_LegacyJournalWithoutEnabledState 钉向后兼容:
-// 本次修复之前写下的事务日志没有 enabled_state 键 —— 回滚不得凭空猜一个动词,
-// 但必须把「跳过该维度」写进 OpResult(静默跳过就是假成功的翻版)。
+// TestServiceSet_Rollback_LegacyJournalWithoutEnabledState pins backward compatibility:
+// transaction logs written before this fix carry no enabled_state key -- rollback must
+// not guess a verb out of thin air, but it must record "dimension skipped" in OpResult
+// (silently skipping is just another form of false success).
 func TestServiceSet_Rollback_LegacyJournalWithoutEnabledState(t *testing.T) {
 	dir := t.TempDir()
 	unitPath := filepath.Join(dir, "demo.service")
 	if err := os.WriteFile(unitPath, []byte("[Unit]\nDescription=demo\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	capture := fakeSystemctlUser(t, "", 0) // 回滚不观测: 只读快照
+	capture := fakeSystemctlUser(t, "", 0) // rollback does not observe: read-only snapshot
 	ctx := unitDirCtx(dir)
 	raw, err := json.Marshal(map[string]any{
 		"unit_file":    unitPath,
@@ -244,7 +252,7 @@ func TestServiceSet_Rollback_LegacyJournalWithoutEnabledState(t *testing.T) {
 		t.Fatalf("旧日志回滚应尽力完成: %+v", res)
 	}
 	got := captureCalls(t, capture)
-	want := []string{"--user stop demo.service"} // 只有运行态维度, 无 enabled 动词
+	want := []string{"--user stop demo.service"} // running dimension only, no enabled verb
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("旧日志回滚 argv = %v, want %v(不得凭空发 enable/disable)", got, want)
 	}

@@ -1,15 +1,16 @@
 package main
 
-// package_set_test.go —— package.set 适配器的纯函数边界测试。
+// package_set_test.go -- pure-function boundary tests for the package.set adapter.
 //
-// 覆盖三层: 边界解析(parsePackageSetArgs 的未知键/尾随数据/缺字段门)、
-// 名称与 desired_state 守卫(经 parseAndGuard 管线 helper 测, 逐字镜像 Propose
-// 的守卫次序: 解析 → 名称门 → 三元组门 —— 生产里 parsePackageSetArgs 本身不
-// 调后两道门, 该形态差已记入 learnings)、适配器注册表(package.set 注册 +
-// service.set 零回归)。
+// Three layers covered: boundary parsing (the unknown-key/trailing-data/missing-field
+// gates of parsePackageSetArgs), the name and desired_state guards (tested via the
+// parseAndGuard pipeline helper, mirroring Propose's guard order verbatim: parse ->
+// name gate -> triple gate -- in production parsePackageSetArgs itself does not call
+// the latter two gates, and that shape difference is recorded in learnings), and the
+// adapter registry (package.set registered + service.set zero regression).
 //
-// 全程零进程调用: 不碰 dnf/rpm, 不覆写任何 mock var(那是本文件后段的
-// Propose/Apply/Rollback 行为测试区)。
+// Zero process calls throughout: no dnf/rpm touched and no mock var overridden (that
+// belongs to the Propose/Apply/Rollback behavior test section later in this file).
 
 import (
 	"encoding/json"
@@ -18,9 +19,10 @@ import (
 	"testing"
 )
 
-// parseAndGuard 组合管线: parsePackageSetArgs → sanitizePackageName → desiredStateOK。
-// 守卫次序与 packageSetAdapter.Propose 逐字一致(package_set.go), 让名称门/三元组门
-// 的拒绝形态在纯函数层即可断言, 无需触达 rpm 查询。
+// parseAndGuard composes the pipeline: parsePackageSetArgs -> sanitizePackageName ->
+// desiredStateOK. The guard order matches packageSetAdapter.Propose verbatim
+// (package_set.go), so the name-gate/triple-gate rejection shapes can be asserted at
+// the pure-function layer without ever reaching the rpm query.
 func parseAndGuard(raw string) error {
 	in, err := parsePackageSetArgs(json.RawMessage(raw))
 	if err != nil {
@@ -35,8 +37,9 @@ func parseAndGuard(raw string) error {
 	return nil
 }
 
-// TestParsePackageSetArgs_Happy 钉三元组合法值 + 合法名称的解析结果逐字
-// (含白名单字符类允许的 `.` 中段形态, 证明 post-checks 不误伤合法包名)。
+// TestParsePackageSetArgs_Happy pins the parse result for a legal triple value and a
+// legal name verbatim (including the mid-string `.` form allowed by the allowlist
+// character class, proving post-checks do not harm legal package names).
 func TestParsePackageSetArgs_Happy(t *testing.T) {
 	cases := []struct {
 		name string
@@ -46,7 +49,7 @@ func TestParsePackageSetArgs_Happy(t *testing.T) {
 		{"present", `{"name":"htop","desired_state":"present"}`, packageSetArgs{Name: "htop", DesiredState: "present"}},
 		{"absent", `{"name":"htop","desired_state":"absent"}`, packageSetArgs{Name: "htop", DesiredState: "absent"}},
 		{"latest", `{"name":"htop","desired_state":"latest"}`, packageSetArgs{Name: "htop", DesiredState: "latest"}},
-		// 点号在字符类内: 中段单点是合法包名形态(如带版本流的后缀)。
+		// A period is inside the character class: a single mid-string dot is a legal package name form (e.g. version-stream suffixes).
 		{"dotted_name", `{"name":"python3.11","desired_state":"present"}`, packageSetArgs{Name: "python3.11", DesiredState: "present"}},
 	}
 	for _, tc := range cases {
@@ -62,14 +65,15 @@ func TestParsePackageSetArgs_Happy(t *testing.T) {
 	}
 }
 
-// TestParsePackageSetArgs_RejectsUnknownFields 钉 DisallowUnknownFields 守门:
-// schema 之外的多余键即拒(防手改日志注入附加字段)。
+// TestParsePackageSetArgs_RejectsUnknownFields pins the DisallowUnknownFields gate:
+// any extra key outside the schema is rejected (blocking hand-edited log injection of
+// extra fields).
 func TestParsePackageSetArgs_RejectsUnknownFields(t *testing.T) {
 	_, err := parsePackageSetArgs(json.RawMessage(`{"name":"htop","desired_state":"present","extra":"x"}`))
 	if err == nil {
 		t.Fatal("含未知键 extra 的 args 必须被拒")
 	}
-	// 前缀逐字钉; stdlib 的 unknown field 消息属实现细节, 只用 Contains 钉语义。
+	// The prefix is pinned verbatim; the stdlib unknown-field message is an implementation detail, so Contains pins semantics only.
 	if !strings.HasPrefix(err.Error(), "invalid package.set args: ") {
 		t.Errorf("错误串前缀 = %q, want 以 %q 开头", err.Error(), "invalid package.set args: ")
 	}
@@ -78,22 +82,24 @@ func TestParsePackageSetArgs_RejectsUnknownFields(t *testing.T) {
 	}
 }
 
-// TestParsePackageSetArgs_RejectsTrailingData 钉 dec.More() 守门: 两个 JSON
-// 文档拼接必须整体拒绝, 绝不静默取第一个。
+// TestParsePackageSetArgs_RejectsTrailingData pins the dec.More() gate: two
+// concatenated JSON documents must be rejected as a whole, never silently taking the
+// first one.
 func TestParsePackageSetArgs_RejectsTrailingData(t *testing.T) {
 	raw := `{"name":"htop","desired_state":"present"}{"name":"nginx","desired_state":"absent"}`
 	_, err := parsePackageSetArgs(json.RawMessage(raw))
 	if err == nil {
 		t.Fatal("尾随第二个 JSON 文档必须被拒")
 	}
-	// 该错误串由本项目字面构造(无 %w 包装), 逐字全等断言。
+	// This error string is constructed literally by this project (no %w wrapping), so the assertion is full equality.
 	if want := "invalid package.set args: JSON 文档后有尾随数据"; err.Error() != want {
 		t.Errorf("错误串 = %q, want %q", err.Error(), want)
 	}
 }
 
-// TestParsePackageSetArgs_RejectsMissingDesiredState 钉缺键与空串两形态都在
-// 解析层拒绝(空串与缺席在线上等价为同一形态)。
+// TestParsePackageSetArgs_RejectsMissingDesiredState pins that both the missing-key
+// and empty-string shapes are rejected at the parse layer (empty string and absence are
+// equivalent on the wire).
 func TestParsePackageSetArgs_RejectsMissingDesiredState(t *testing.T) {
 	cases := []struct {
 		name string
@@ -108,7 +114,7 @@ func TestParsePackageSetArgs_RejectsMissingDesiredState(t *testing.T) {
 			if err == nil {
 				t.Fatalf("缺 desired_state(%s) 必须被拒: raw=%s", tc.name, tc.raw)
 			}
-			// 该错误串由本项目字面构造, 逐字全等断言。
+			// This error string is constructed literally by this project, so the assertion is full equality.
 			if want := `invalid package.set args: 缺 "desired_state" 字段`; err.Error() != want {
 				t.Errorf("错误串 = %q, want %q", err.Error(), want)
 			}
@@ -116,14 +122,18 @@ func TestParsePackageSetArgs_RejectsMissingDesiredState(t *testing.T) {
 	}
 }
 
-// TestParsePackageSetArgs_RejectsBadName 钉名称门的全部拒绝出口(经 parseAndGuard
-// 管线, 守卫次序同 Propose)。每个 sub-test 隔离一道防线:
-//   - 字符集门: `;`/空格/`@`/空字节/空名/路径分隔符落在白名单字符类之外;
-//   - 前缀门: 单独 `.` 或 `.hidden` 只被 HasPrefix(".") 拒;
-//   - 双点门: `foo..bar` 是唯一只被 Contains("..") 拒的形态(task-6 实测教训:
-//     裸 `..` 被前缀门双覆盖, 摘掉双点检查后仍挂前缀门就测不出回归);
-//   - glob 门: 通配星号落在白名单字符类内, 只被 set 域专属的
-//     Contains 星号检查拒——`*` 与 `bash*` 锁定批量变更放大面。
+// TestParsePackageSetArgs_RejectsBadName pins every rejection exit of the name gate
+// (through the parseAndGuard pipeline, guard order same as Propose). Each sub-test
+// isolates one defense line:
+//   - charset gate: `;`/space/`@`/NUL/empty name/path separators fall outside the allowlist character class;
+//   - prefix gate: a lone `.` or `.hidden` is rejected only by HasPrefix(".");
+//   - double-dot gate: `foo..bar` is the only shape rejected solely by Contains("..") (a
+//     measured lesson: a bare `..` is doubly covered by the prefix gate, so removing the
+//     double-dot check would still pass through the prefix gate and the regression would
+//     go undetected);
+//   - glob gate: the wildcard asterisk falls inside the allowlist character class, so it
+//     is rejected only by the set-domain-specific asterisk Contains check -- `*` and
+//     `bash*` pin the bulk-change amplification surface.
 func TestParsePackageSetArgs_RejectsBadName(t *testing.T) {
 	cases := []struct {
 		name string
@@ -151,7 +161,7 @@ func TestParsePackageSetArgs_RejectsBadName(t *testing.T) {
 			if err == nil {
 				t.Fatalf("非法包名 %q 必须被拒", tc.bad)
 			}
-			// 名称门错误串由本项目字面构造, 逐字全等断言。
+			// The name-gate error string is constructed literally by this project, so the assertion is full equality.
 			if want := fmt.Sprintf("Invalid package name or pattern: %s", tc.bad); err.Error() != want {
 				t.Errorf("错误串 = %q, want %q", err.Error(), want)
 			}
@@ -159,21 +169,23 @@ func TestParsePackageSetArgs_RejectsBadName(t *testing.T) {
 	}
 }
 
-// TestParsePackageSetArgs_RejectsBadDesiredState 钉三元组门: `"weird"` 能通过
-// 解析(非空)但在 desiredStateOK 处被拒, 错误串逐字含 v1 支持集合说明。
+// TestParsePackageSetArgs_RejectsBadDesiredState pins the triple gate: `"weird"` passes
+// parsing (non-empty) but is rejected at desiredStateOK, with the error string
+// containing the v1 supported set verbatim.
 func TestParsePackageSetArgs_RejectsBadDesiredState(t *testing.T) {
 	err := parseAndGuard(`{"name":"htop","desired_state":"weird"}`)
 	if err == nil {
 		t.Fatal(`表外 desired_state "weird" 必须被拒`)
 	}
-	// 该错误串由本项目字面构造(fmt 模板逐字对照 Propose 守卫), 全等断言。
+	// This error string is constructed literally by this project (the fmt template mirrors the Propose guard verbatim), so full equality is asserted.
 	if want := `unknown desired_state "weird" (v1 支持 present|absent|latest)`; err.Error() != want {
 		t.Errorf("错误串 = %q, want %q", err.Error(), want)
 	}
 }
 
-// TestPackageSet_DesiredStateVerbMap 钉 packageSetVerbs 冻结映射: 恰 3 键、
-// present→install/absent→remove/latest→upgrade 逐字, 防多塞键或改值。
+// TestPackageSet_DesiredStateVerbMap pins the frozen packageSetVerbs mapping: exactly
+// 3 keys, present->install/absent->remove/latest->upgrade verbatim, guarding against
+// extra keys or changed values.
 func TestPackageSet_DesiredStateVerbMap(t *testing.T) {
 	want := map[string]string{
 		"present": "install",
@@ -194,7 +206,7 @@ func TestPackageSet_DesiredStateVerbMap(t *testing.T) {
 			}
 		})
 	}
-	// 反向扫: 任何多余键(不在冻结表内)都属漂移。
+	// Reverse scan: any extra key (not in the frozen table) counts as drift.
 	for state := range packageSetVerbs {
 		if _, ok := want[state]; !ok {
 			t.Errorf("packageSetVerbs 多出表外键 %q", state)
@@ -202,8 +214,8 @@ func TestPackageSet_DesiredStateVerbMap(t *testing.T) {
 	}
 }
 
-// TestAdapterRegistry_PackageSet 钉注册契约: package.set 在 registry 且
-// 类型正确; 顺带钉 service.set 注册零回归。
+// TestAdapterRegistry_PackageSet pins the registration contract: package.set is in the
+// registry with the right type; it also pins zero regression for service.set registration.
 func TestAdapterRegistry_PackageSet(t *testing.T) {
 	a, ok := lookupAdapter("package.set")
 	if !ok {

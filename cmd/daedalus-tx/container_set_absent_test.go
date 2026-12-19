@@ -1,12 +1,14 @@
 package main
 
-// container_set_absent_test.go —— container.set absent 的幂等行为测试(#259)。
+// container_set_absent_test.go -- idempotence behaviour tests for container.set absent (#259).
 //
-// 夹具复刻真机:inspect 回显空数组(= 容器不存在, observeContainerState 的
-// exists=false 语义);rm --force 对不存在的容器回 "no such container" 并退 125
-// —— #259 的现场正是这条(Apply 失败 rc≠0,人工批准已被消费)。
-// 既有 installFakePodman 把所有子命令绑同一个退出码,表达不了这个组合,
-// 故本文件自带夹具。
+// The fixture reproduces the real machine: inspect echoes an empty array (the
+// container does not exist, i.e. observeContainerState's exists=false semantics),
+// while rm --force on a missing container answers "no such container" and exits
+// 125 -- exactly the #259 field case (Apply failed with rc!=0 and the human
+// approval had already been consumed). The existing installFakePodman binds every
+// subcommand to one exit code and cannot express that combination, so this file
+// ships its own fixture.
 
 import (
 	"context"
@@ -21,7 +23,7 @@ import (
 	"github.com/Daedalusys/daedalus-core/internal/tx"
 )
 
-// installFakePodmanAbsentGone 装「容器已不存在」的 podman 夹具,返回 argv capture 路径。
+// installFakePodmanAbsentGone installs a podman fixture where the container is already gone, and returns the argv capture path.
 func installFakePodmanAbsentGone(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -42,8 +44,8 @@ func installFakePodmanAbsentGone(t *testing.T) string {
 	return capture
 }
 
-// installFakePodmanInspectBroken 装「podman 本身坏了」的夹具:inspect 非零退出且
-// stderr 不含 no such / not found(真机:podman socket 连不上)。
+// installFakePodmanInspectBroken installs a fixture where podman itself is broken: inspect exits non-zero and
+// stderr contains no "no such"/"not found" (real machine: podman socket unreachable).
 func installFakePodmanInspectBroken(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -62,8 +64,9 @@ func installFakePodmanInspectBroken(t *testing.T) string {
 	return capture
 }
 
-// installFakePodmanRmFails 装「容器存在但 rm 失败」的夹具:inspect 回存在容器,
-// rm 退 125 且 stderr 指向运行中容器(真机:非 --force 才该失败,这里模拟 rm 自身故障)。
+// installFakePodmanRmFails installs a fixture where the container exists but rm fails: inspect echoes an existing
+// container, rm exits 125 and stderr points at a running container (real machine: only
+// a missing --force should fail; here rm itself is broken).
 func installFakePodmanRmFails(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -104,9 +107,10 @@ func TestContainerSet_Apply_Absent_NoOpWhenContainerGone(t *testing.T) {
 	}
 }
 
-// TestContainerSet_Apply_Absent_RemovesWhenContainerExists 锁 absent 的正向面:
-// 容器存在 ⇒ 必须真删。Propose 期判过幂等不代表 Apply 期可 no-op —— 容器可能
-// 在两阶段之间被别人建起来。
+// TestContainerSet_Apply_Absent_RemovesWhenContainerExists pins the positive side of
+// absent: the container exists => it must really be removed. Passing the idempotence
+// check at Propose time does not mean Apply may no-op -- someone else may have
+// created the container between the two phases.
 func TestContainerSet_Apply_Absent_RemovesWhenContainerExists(t *testing.T) {
 	withNonRootEuid(t)
 	capture := installFakePodman(t,
@@ -126,8 +130,9 @@ func TestContainerSet_Apply_Absent_RemovesWhenContainerExists(t *testing.T) {
 	}
 }
 
-// TestContainerSet_Apply_Absent_FailsClosedWhenPodmanBroken 锁 fail-closed:
-// podman 本身起不来 ≠ 容器不存在,不得当成「已在目标态」放行,更不得发出 rm。
+// TestContainerSet_Apply_Absent_FailsClosedWhenPodmanBroken pins fail-closed:
+// podman itself failing to start != the container being absent, so it must not pass
+// as "already in the target state", and no rm may be issued.
 func TestContainerSet_Apply_Absent_FailsClosedWhenPodmanBroken(t *testing.T) {
 	withNonRootEuid(t)
 	capture := installFakePodmanInspectBroken(t)
@@ -147,8 +152,8 @@ func TestContainerSet_Apply_Absent_FailsClosedWhenPodmanBroken(t *testing.T) {
 	}
 }
 
-// TestContainerSet_Apply_Absent_RmFailurePassesThrough 锁 rm 自身失败不被幂等
-// 分支吞掉:rc 原值透传 + 错误串点名 rm 失败。
+// TestContainerSet_Apply_Absent_RmFailurePassesThrough pins that an rm failure is not swallowed by the
+// idempotence branch: the rc passes through unchanged and the error names the rm failure.
 func TestContainerSet_Apply_Absent_RmFailurePassesThrough(t *testing.T) {
 	withNonRootEuid(t)
 	installFakePodmanRmFails(t)
@@ -166,8 +171,8 @@ func TestContainerSet_Apply_Absent_RmFailurePassesThrough(t *testing.T) {
 	}
 }
 
-// TestContainerSet_Apply_Absent_GatesRunBeforeObservation 锁门的次序:euid 门在
-// 观测之前 —— 门拒时 podman 一次都不能被调用。
+// TestContainerSet_Apply_Absent_GatesRunBeforeObservation pins the gate order: the euid gate runs
+// before observation -- when the gate rejects, podman must not be called at all.
 func TestContainerSet_Apply_Absent_GatesRunBeforeObservation(t *testing.T) {
 	orig := geteuid
 	geteuid = func() int { return 0 }
