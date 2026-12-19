@@ -1,8 +1,10 @@
 package fleet
 
-// 本文件钉住 last_seen 观测侧车(seen.log)的六条行为:追加不动身份表、
-// 折叠取最后一条、未注册节点仍报错、已删节点不复活、末尾半截行可容忍而中间
-// 行坏必须 fail-closed、压实后仍是原子的且保持最新值。
+// This file pins six behaviors of the last_seen observation sidecar (seen.log):
+// append does not touch the identity table, folding takes the last line,
+// unregistered nodes still error, deleted nodes do not resurrect, a trailing
+// partial line is tolerated while a corrupt middle line fails closed, and
+// compaction stays atomic and keeps the latest value.
 
 import (
 	"crypto/sha256"
@@ -14,14 +16,14 @@ import (
 	"time"
 )
 
-// fileSnapshot 是身份表的"内容 + 元数据"快照:任一被改写都会让快照不等。
+// fileSnapshot is the identity table's "content + metadata" snapshot: any rewrite makes it unequal.
 type fileSnapshot struct {
 	size int64
 	mod  time.Time
 	sum  [32]byte
 }
 
-// snapshotFile 取一份文件快照。
+// snapshotFile takes a file snapshot.
 func snapshotFile(t *testing.T, path string) fileSnapshot {
 	t.Helper()
 	info, err := os.Stat(path)
@@ -35,7 +37,7 @@ func snapshotFile(t *testing.T, path string) fileSnapshot {
 	return fileSnapshot{size: info.Size(), mod: info.ModTime(), sum: sha256.Sum256(raw)}
 }
 
-// lineCount 数文件里的非空行;文件不存在视为 0 行(观测侧车是可有可无的)。
+// lineCount counts non-empty lines; a missing file counts as 0 (the observation sidecar is optional).
 func lineCount(t *testing.T, path string) int {
 	t.Helper()
 	raw, err := os.ReadFile(path)
@@ -48,7 +50,7 @@ func lineCount(t *testing.T, path string) int {
 	return nonEmptyLines(string(raw))
 }
 
-// appendRaw 以追加方式写入任意字节(造半截行用)。
+// appendRaw appends arbitrary bytes (used to fabricate a partial line).
 func appendRaw(t *testing.T, path, s string) {
 	t.Helper()
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
@@ -61,8 +63,9 @@ func appendRaw(t *testing.T, path, s string) {
 	}
 }
 
-// TestSeen_AppendDoesNotTouchIdentityTable 是本次改动的核心判据:MarkSeen 只
-// 追加观测侧车,身份表(nodes.jsonl)的内容与 mtime 一个字节都不动。
+// TestSeen_AppendDoesNotTouchIdentityTable is the core criterion: MarkSeen only
+// appends the observation sidecar, leaving nodes.jsonl content and mtime untouched
+// byte for byte.
 func TestSeen_AppendDoesNotTouchIdentityTable(t *testing.T) {
 	t.Setenv(FleetDirEnv, t.TempDir())
 	r, err := OpenRegistry()
@@ -93,8 +96,8 @@ func TestSeen_AppendDoesNotTouchIdentityTable(t *testing.T) {
 	}
 }
 
-// TestSeen_FoldLastWins 钉住折叠语义:同一节点多次观测取**最后一条**,不是
-// max —— 时钟回拨时"最后一次观测"才是真相。
+// TestSeen_FoldLastWins pins fold semantics: multiple observations of one node
+// take the LAST line, not max — under clock rollback the "last observation" is the truth.
 func TestSeen_FoldLastWins(t *testing.T) {
 	t.Setenv(FleetDirEnv, t.TempDir())
 	r, err := OpenRegistry()
@@ -119,8 +122,8 @@ func TestSeen_FoldLastWins(t *testing.T) {
 	}
 }
 
-// TestSeen_UnknownNodeStillErrors 钉住 fail-fast:未注册节点调 MarkSeen 必须
-// 报错,且不得在侧车里凭空造出一行。
+// TestSeen_UnknownNodeStillErrors pins fail-fast: MarkSeen on an unregistered node
+// must error and must not invent a sidecar line.
 func TestSeen_UnknownNodeStillErrors(t *testing.T) {
 	t.Setenv(FleetDirEnv, t.TempDir())
 	r, err := OpenRegistry()
@@ -139,8 +142,8 @@ func TestSeen_UnknownNodeStillErrors(t *testing.T) {
 	}
 }
 
-// TestSeen_DeletedNodeDoesNotResurrect 钉住摘除语义:侧车里残留的旧 node_id
-// 不得让已删节点复活。
+// TestSeen_DeletedNodeDoesNotResurrect pins removal semantics: a stale node_id
+// left in the sidecar must not resurrect a deleted node.
 func TestSeen_DeletedNodeDoesNotResurrect(t *testing.T) {
 	t.Setenv(FleetDirEnv, t.TempDir())
 	r, err := OpenRegistry()
@@ -172,8 +175,9 @@ func TestSeen_DeletedNodeDoesNotResurrect(t *testing.T) {
 	}
 }
 
-// TestSeen_TornTailToleratedMidFileFatal 钉住读侧的两条边界:追加写没有 fsync,
-// 崩溃只可能留下**末尾**半截行(容忍并跳过);中间行坏是真损坏,必须 fail-closed。
+// TestSeen_TornTailToleratedMidFileFatal pins the read side's two boundaries:
+// appends do not fsync, so a crash can only leave a TRAILING partial line
+// (tolerated and skipped); a corrupt middle line is real corruption and fails closed.
 func TestSeen_TornTailToleratedMidFileFatal(t *testing.T) {
 	t.Run("末尾半截行跳过", func(t *testing.T) {
 		t.Setenv(FleetDirEnv, t.TempDir())
@@ -227,8 +231,9 @@ func TestSeen_TornTailToleratedMidFileFatal(t *testing.T) {
 	})
 }
 
-// fillSeenToCompaction 交替观测 nodes 直到行数刚越过压实阈值(最后一次观测
-// 即触发压实):返回每个节点最后一次写入的值。
+// fillSeenToCompaction alternates observations across nodes until line count
+// just crosses the compaction threshold (the last observation triggers
+// compaction); returns each node's last written value.
 func fillSeenToCompaction(t *testing.T, r *Registry, nodeIDs []string) map[string]int64 {
 	t.Helper()
 	threshold := r.seenCompactThreshold(len(nodeIDs))
@@ -244,8 +249,9 @@ func fillSeenToCompaction(t *testing.T, r *Registry, nodeIDs []string) map[strin
 	return last
 }
 
-// TestSeen_CompactionKeepsLastSeen 钉住压实:行数越过阈值后侧车收缩到"每被观测
-// 过的节点一行",且各节点仍拿到自己最后一次观测值。
+// TestSeen_CompactionKeepsLastSeen pins compaction: after line count crosses the
+// threshold the sidecar shrinks to one line per observed node and each node still
+// gets its own last observed value.
 func TestSeen_CompactionKeepsLastSeen(t *testing.T) {
 	t.Setenv(FleetDirEnv, t.TempDir())
 	r, err := OpenRegistry()
@@ -276,8 +282,8 @@ func TestSeen_CompactionKeepsLastSeen(t *testing.T) {
 	}
 }
 
-// TestSeen_CompactionLeavesNoPartialFile 钉住压实自身也是原子替换:替换完成后
-// 侧车每行都能解析,根目录不留临时文件。
+// TestSeen_CompactionLeavesNoPartialFile pins that compaction also replaces
+// atomically: afterwards every sidecar line parses and no temp files remain in the root.
 func TestSeen_CompactionLeavesNoPartialFile(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv(FleetDirEnv, root)

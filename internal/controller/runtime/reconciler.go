@@ -8,19 +8,22 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// Reconciler 把 Event 喂给注册的 ReconcileFunc,并施加 generation 门控:
-// 仅当 metadata.generation > status.observed_generation 才触发。
+// Reconciler feeds an Event to the registered ReconcileFunc and enforces
+// generation gating: it fires only when
+// metadata.generation > status.observed_generation.
 type Reconciler struct {
 	reg       *Registry
 	objectFor func(objectmodel.Kind, string) (controller.Object, error)
 }
 
-// NewReconciler 构造 Reconciler;objectFor 提供资源当前 Object。
+// NewReconciler constructs a Reconciler; objectFor provides the resource's
+// current Object.
 func NewReconciler(reg *Registry, objectFor func(objectmodel.Kind, string) (controller.Object, error)) *Reconciler {
 	return &Reconciler{reg: reg, objectFor: objectFor}
 }
 
-// Reconcile 处理一个 event:未注册 kind 报错;generation 已持平则 skip;否则调 handler。
+// Reconcile handles one event: an unregistered kind errors; an up-to-date
+// generation skips; otherwise it calls the handler.
 func (r *Reconciler) Reconcile(ctx context.Context, ev Event) (controller.Result, error) {
 	fn, ok := r.reg.Get(ev.Kind)
 	if !ok {

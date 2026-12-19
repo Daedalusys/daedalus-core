@@ -1,8 +1,9 @@
 package fleet_test
 
-// 本文件钉住控制面只读工具调用面的两个契约:结局分类(ClassifyToolCall)与
-// 取节点 → 建连 → 调 RPC → 关连接 的同一条路径(ToolCaller)。建连走注入缝指向
-// bufconn 假 server,与 client_test.go 同一手法,不占真实端口。
+// This file pins two contracts of the control plane's read-only tool-call
+// surface: outcome classification (ClassifyToolCall) and the single path get node
+// → connect → call RPC → close (ToolCaller). Connect goes through the injection
+// seam to a bufconn fake server, same technique as client_test.go, using no real port.
 
 import (
 	"context"
@@ -22,9 +23,10 @@ import (
 	"github.com/Daedalusys/daedalus-core/internal/fleet"
 )
 
-// TestClassifyToolCall 钉住四种结局的判定口径:节点拒(codes.PermissionDenied /
-// codes.FailedPrecondition)、节点不可达(codes.Unavailable / codes.DeadlineExceeded)、
-// 工具自身失败(插件自报 IsError 或其它错误码)。既无响应也无错误不是成功。
+// TestClassifyToolCall pins the decision rules for the four outcomes: node
+// rejection (codes.PermissionDenied / codes.FailedPrecondition), node unreachable
+// (codes.Unavailable / codes.DeadlineExceeded), tool failure (plugin-reported
+// IsError or other codes). Neither response nor error is not success.
 func TestClassifyToolCall(t *testing.T) {
 	cases := []struct {
 		name string
@@ -48,8 +50,9 @@ func TestClassifyToolCall(t *testing.T) {
 	}
 }
 
-// TestToolCaller_ListTools 钉住「节点报什么就返回什么」:工具清单的过滤
-// (白名单 ∩ 插件自报只读)是节点侧的职责,控制面不二次判定。
+// TestToolCaller_ListTools pins "return whatever the node reports": filtering the
+// tool list (allowlist ∩ plugin-reported read-only) is the node side's job and the
+// control plane does not re-decide.
 func TestToolCaller_ListTools(t *testing.T) {
 	want := []agentv1.ToolDescriptor{
 		{PluginId: "daedalus.shell", ToolName: "shell_exec", Description: "受控命令执行", InputSchemaJson: `{"type":"object"}`, ReadOnly: true},
@@ -67,8 +70,9 @@ func TestToolCaller_ListTools(t *testing.T) {
 		t.Fatalf("工具数 = %d, want %d", len(got), len(want))
 	}
 	for i := range want {
-		// 整结构相等(proto.Equal):实现是手写字段拷贝,少拷一个字段就得被这条
-		// 断言逮住 —— 逐字段挑着比就漏掉了 Description / InputSchemaJson。
+		// Whole-structure equality (proto.Equal): the implementation copies fields by
+		// hand, so a missed field must be caught here — comparing selected fields
+		// would miss Description / InputSchemaJson.
 		if !proto.Equal(&got[i], &want[i]) {
 			t.Errorf("第 %d 个工具 = %s/%s/%s/%s(只读=%v), want %s/%s/%s/%s(只读=%v)", i,
 				got[i].GetPluginId(), got[i].GetToolName(), got[i].GetDescription(), got[i].GetInputSchemaJson(), got[i].GetReadOnly(),
@@ -77,8 +81,8 @@ func TestToolCaller_ListTools(t *testing.T) {
 	}
 }
 
-// TestToolCaller_CallTool_PassesArgumentsVerbatim 钉住参数透传:网关/巡检不解析、
-// 不改写入参,节点侧才拿得到原始 JSON。
+// TestToolCaller_CallTool_PassesArgumentsVerbatim pins argument passthrough: the
+// gateway/patrol does not parse or rewrite arguments, so the node gets the raw JSON.
 func TestToolCaller_CallTool_PassesArgumentsVerbatim(t *testing.T) {
 	stub := &toolStub{}
 	reg := newToolTestRegistry(t, "lab-a", "passthrough:///bufnet")
@@ -100,8 +104,9 @@ func TestToolCaller_CallTool_PassesArgumentsVerbatim(t *testing.T) {
 	}
 }
 
-// TestToolCaller_CallTool_PluginSelfReportedError 钉住「插件报错不等于节点拒」:
-// RPC 成功但 IsError=true 时必须归到工具失败,不能算 denied / unreachable。
+// TestToolCaller_CallTool_PluginSelfReportedError pins "plugin error is not node
+// rejection": RPC success with IsError=true must classify as tool failure, not
+// denied / unreachable.
 func TestToolCaller_CallTool_PluginSelfReportedError(t *testing.T) {
 	stub := &toolStub{callResp: &agentv1.CallToolResponse{IsError: true, ErrorMessage: "路径越界"}}
 	reg := newToolTestRegistry(t, "lab-a", "passthrough:///bufnet")
@@ -116,8 +121,9 @@ func TestToolCaller_CallTool_PluginSelfReportedError(t *testing.T) {
 	}
 }
 
-// TestToolCaller_CallTool_DeniedByNode 钉住节点拒的归类:错误码原样透出,
-// 由 ClassifyToolCall 判成 denied(不是不可达,也不是工具失败)。
+// TestToolCaller_CallTool_DeniedByNode pins denial classification: the error code
+// passes through verbatim and ClassifyToolCall maps it to denied (not unreachable,
+// not tool failure).
 func TestToolCaller_CallTool_DeniedByNode(t *testing.T) {
 	stub := &toolStub{callErr: status.Error(codes.PermissionDenied, "工具不在远程调用白名单")}
 	reg := newToolTestRegistry(t, "lab-a", "passthrough:///bufnet")
@@ -129,8 +135,9 @@ func TestToolCaller_CallTool_DeniedByNode(t *testing.T) {
 	}
 }
 
-// TestToolCaller_UnregisteredNodeIsUnreachable 钉住注册表未命中:节点不存在时
-// 不建连、不调 RPC,错误必须带上 Unavailable 语义,让调用方归到「节点不可达」。
+// TestToolCaller_UnregisteredNodeIsUnreachable pins a registry miss: a missing
+// node dials nothing and sends no RPC, and the error carries Unavailable
+// semantics so callers classify it as "node unreachable".
 func TestToolCaller_UnregisteredNodeIsUnreachable(t *testing.T) {
 	reg := newToolTestRegistry(t, "lab-a", "passthrough:///bufnet")
 	dialed := false
@@ -151,8 +158,9 @@ func TestToolCaller_UnregisteredNodeIsUnreachable(t *testing.T) {
 	}
 }
 
-// TestToolCaller_DialFailureIsUnreachable 钉住建连失败的口径:底层错误原文保留
-// (运维要看得到是证书还是端口),分类上是「节点不可达」。
+// TestToolCaller_DialFailureIsUnreachable pins dial-failure semantics: the
+// underlying error text is preserved (operators need to see whether it is cert or
+// port) while classification is "node unreachable".
 func TestToolCaller_DialFailureIsUnreachable(t *testing.T) {
 	reg := newToolTestRegistry(t, "lab-a", "10.0.0.5:9443")
 	caller := &fleet.ToolCaller{
@@ -171,8 +179,9 @@ func TestToolCaller_DialFailureIsUnreachable(t *testing.T) {
 	}
 }
 
-// TestToolCaller_CallTimeoutBounded 钉住单次调用的时限:节点卡住时不能把整轮巡检
-// 拖到调用方自己的超时,CallTimeout 必须真的套到 RPC 上。
+// TestToolCaller_CallTimeoutBounded pins the per-call timeout: a hung node must
+// not drag the whole patrol round to the caller's own timeout; CallTimeout must
+// actually apply to the RPC.
 func TestToolCaller_CallTimeoutBounded(t *testing.T) {
 	stub := &blockingToolStub{release: make(chan struct{})}
 	defer close(stub.release)
@@ -192,8 +201,9 @@ func TestToolCaller_CallTimeoutBounded(t *testing.T) {
 	}
 }
 
-// TestToolCaller_NodeWithoutAddressIsUnreachable 钉住「节点行没有地址」这一支:
-// 不建连,错误带 Unavailable 语义(节点侧的问题),不是误用。
+// TestToolCaller_NodeWithoutAddressIsUnreachable pins the "node row has no
+// address" branch: no dial, and the error carries Unavailable semantics (a
+// node-side problem), not misuse.
 func TestToolCaller_NodeWithoutAddressIsUnreachable(t *testing.T) {
 	reg := newToolTestRegistry(t, "lab-a", "")
 	dialed := false
@@ -217,8 +227,9 @@ func TestToolCaller_NodeWithoutAddressIsUnreachable(t *testing.T) {
 	}
 }
 
-// TestToolCaller_NilRegistryIsInternal 钉住装配缺失这一支:Registry 没装是误用,
-// 报 Internal(不是节点不可达——那样会把配置错误说成机器掉线)。
+// TestToolCaller_NilRegistryIsInternal pins the missing-wiring branch: an unset
+// Registry is misuse and reports Internal (not node unreachable — that would
+// report a config error as a machine outage).
 func TestToolCaller_NilRegistryIsInternal(t *testing.T) {
 	caller := &fleet.ToolCaller{}
 
@@ -231,7 +242,7 @@ func TestToolCaller_NilRegistryIsInternal(t *testing.T) {
 	}
 }
 
-// TestToolCaller_NilDialIsInternal 钉住建连缝没装这一支:同样报 Internal。
+// TestToolCaller_NilDialIsInternal pins the missing-dial-seam branch: also reports Internal.
 func TestToolCaller_NilDialIsInternal(t *testing.T) {
 	reg := newToolTestRegistry(t, "lab-a", "passthrough:///bufnet")
 	caller := &fleet.ToolCaller{Registry: reg}
@@ -245,9 +256,9 @@ func TestToolCaller_NilDialIsInternal(t *testing.T) {
 	}
 }
 
-// ---------------- 测试夹具 ----------------
+// ---------------- test fixtures ----------------
 
-// toolStub 是只实现工具调用面的假 agent;其余 RPC 走 Unimplemented。
+// toolStub is a fake agent implementing only the tool-call surface; other RPCs are Unimplemented.
 type toolStub struct {
 	agentv1.UnimplementedAgentServiceServer
 	tools    []*agentv1.ToolDescriptor
@@ -271,8 +282,8 @@ func (s *toolStub) CallTool(_ context.Context, req *agentv1.CallToolRequest) (*a
 	return &agentv1.CallToolResponse{ContentJson: `{"ok":true}`, AuditSeq: 8}, nil
 }
 
-// blockingToolStub 的 CallTool 一直挂到 release 关闭(或请求 ctx 结束),
-// 用来证明调用方设的时限真的在 RPC 上生效。
+// blockingToolStub's CallTool blocks until release is closed (or the request ctx
+// ends), proving the caller's timeout really applies to the RPC.
 type blockingToolStub struct {
 	agentv1.UnimplementedAgentServiceServer
 	release chan struct{}
@@ -291,7 +302,7 @@ func (s *blockingToolStub) CallTool(ctx context.Context, _ *agentv1.CallToolRequ
 	}
 }
 
-// bufconnDial 起一个 bufconn 假 server 并返回 ToolCaller 的建连注入缝。
+// bufconnDial starts a bufconn fake server and returns ToolCaller's dial injection seam.
 func bufconnDial(t *testing.T, agent agentv1.AgentServiceServer) func(context.Context, string) (agentv1.AgentServiceClient, func() error, error) {
 	t.Helper()
 	lis := bufconn.Listen(1024 * 1024)
@@ -315,7 +326,7 @@ func bufconnDial(t *testing.T, agent agentv1.AgentServiceServer) func(context.Co
 	}
 }
 
-// newToolTestRegistry 造一个只含单个节点的注册表(nodeID 的地址由调用方给)。
+// newToolTestRegistry builds a registry containing a single node (caller supplies nodeID's address).
 func newToolTestRegistry(t *testing.T, nodeID, addr string) *fleet.Registry {
 	t.Helper()
 	t.Setenv(fleet.FleetDirEnv, t.TempDir())

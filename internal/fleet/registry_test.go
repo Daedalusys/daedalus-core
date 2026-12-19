@@ -1,9 +1,9 @@
 package fleet
 
-// 本文件钉住节点注册表(registry)的读写语义:一行一 Node 的
-// <fleet root>/nodes.jsonl、同 node_id 覆盖、list 按 node_id 升序稳定、
-// 未知节点不报错、相对根目录 fail-closed。
-// 根目录一律经 DAEDALUS_FLEET_DIR 隔离到 t.TempDir()。
+// This file pins the node registry's read/write semantics: one Node per line in
+// <fleet root>/nodes.jsonl, same-node_id overwrite, list sorted stably by
+// node_id, unknown node is not an error, and a relative root fails closed.
+// The root is always isolated via DAEDALUS_FLEET_DIR to t.TempDir().
 
 import (
 	"errors"
@@ -16,7 +16,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// testNode 造一个字段齐全的节点(仅 node_id 变化)。
+// testNode builds a fully populated node (varying only node_id).
 func testNode(nodeID string) Node {
 	return Node{
 		NodeID:           nodeID,
@@ -37,7 +37,7 @@ func testNode(nodeID string) Node {
 	}
 }
 
-// TestRegistry_PutGetRoundTrip 证明写入后能原样读回全部字段。
+// TestRegistry_PutGetRoundTrip proves all fields read back unchanged after writing.
 func TestRegistry_PutGetRoundTrip(t *testing.T) {
 	t.Setenv(FleetDirEnv, t.TempDir())
 	r, err := OpenRegistry()
@@ -60,8 +60,8 @@ func TestRegistry_PutGetRoundTrip(t *testing.T) {
 	}
 }
 
-// TestRegistry_PutReplacesSameNodeID 证明同 node_id 二次 Put 后者胜,
-// 且文件里只留一行(覆盖而非追加)。
+// TestRegistry_PutReplacesSameNodeID proves a second Put with the same node_id
+// wins and only one line remains in the file (overwrite, not append).
 func TestRegistry_PutReplacesSameNodeID(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv(FleetDirEnv, root)
@@ -100,7 +100,7 @@ func TestRegistry_PutReplacesSameNodeID(t *testing.T) {
 	}
 }
 
-// TestRegistry_ListStableOrder 证明 List 按 node_id 升序,与写入次序无关。
+// TestRegistry_ListStableOrder proves List sorts by node_id ascending regardless of write order.
 func TestRegistry_ListStableOrder(t *testing.T) {
 	t.Setenv(FleetDirEnv, t.TempDir())
 	r, err := OpenRegistry()
@@ -126,8 +126,8 @@ func TestRegistry_ListStableOrder(t *testing.T) {
 	}
 }
 
-// TestRegistry_GetUnknownNode 证明未知 node_id 是"查不到"而非"出错"
-// (调用方靠 ok 区分,不靠 err)。
+// TestRegistry_GetUnknownNode proves an unknown node_id is "not found" rather
+// than an error (callers distinguish via ok, not err).
 func TestRegistry_GetUnknownNode(t *testing.T) {
 	t.Setenv(FleetDirEnv, t.TempDir())
 	r, err := OpenRegistry()
@@ -143,8 +143,8 @@ func TestRegistry_GetUnknownNode(t *testing.T) {
 	}
 }
 
-// TestRegistry_RejectsRelativeFleetDir 证明相对路径的 fleet 根目录 fail-closed,
-// 且错误可经 errors.Is 识别(与 dirs 的哨兵约定一致)。
+// TestRegistry_RejectsRelativeFleetDir proves a relative fleet root fails closed
+// and the error is identifiable via errors.Is (matching dirs' sentinel convention).
 func TestRegistry_RejectsRelativeFleetDir(t *testing.T) {
 	t.Setenv(FleetDirEnv, "relative/fleet")
 	_, err := OpenRegistry()
@@ -153,7 +153,7 @@ func TestRegistry_RejectsRelativeFleetDir(t *testing.T) {
 	}
 }
 
-// nonEmptyLines 数非空行(注册表写入不产生空行,此处仅为稳健)。
+// nonEmptyLines counts non-empty lines (registry writes produce none; this is only for robustness).
 func nonEmptyLines(s string) int {
 	n := 0
 	for _, line := range strings.Split(s, "\n") {

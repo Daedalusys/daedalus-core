@@ -1,8 +1,10 @@
 package fleet
 
-// 本文件是 internal/fleet 的 mTLS 客户端测试(内部测试包:要断言未导出的
-// tlsConfigFor,并把 grpc 建连注入缝换成 bufconn,故不能用外部测试包)。
-// 硬线:缺 CA / 缺客户端证书 / 缺私钥一律拒;InsecureSkipVerify 恒为 false。
+// This file tests internal/fleet's mTLS client (internal test package: it asserts
+// the unexported tlsConfigFor and swaps the gRPC dial injection seam for bufconn,
+// so it cannot be an external test package).
+// Hard line: missing CA / client certificate / private key always rejects;
+// InsecureSkipVerify is always false.
 
 import (
 	"context"
@@ -27,8 +29,8 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 )
 
-// TestDial_RejectsMissingCA 钉住 fail-closed 硬线:没有 CA 就绝不建连
-// (不得回落成明文或 InsecureSkipVerify)。
+// TestDial_RejectsMissingCA pins the fail-closed hard line: no CA means no
+// connection (never fall back to plaintext or InsecureSkipVerify).
 func TestDial_RejectsMissingCA(t *testing.T) {
 	cfg := DialConfig{
 		Addr:     "10.0.0.5:9443",
@@ -50,8 +52,8 @@ func TestDial_RejectsMissingCA(t *testing.T) {
 	}
 }
 
-// TestDial_RejectsMissingCertOrKey 表驱动覆盖客户端证书与私钥的缺失组合:
-// 缺 CertPath / 缺 KeyPath / 两者都缺,一律拒。
+// TestDial_RejectsMissingCertOrKey table-covers missing client certificate and
+// key combinations: missing CertPath / missing KeyPath / both, all rejected.
 func TestDial_RejectsMissingCertOrKey(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -84,9 +86,9 @@ func TestDial_RejectsMissingCertOrKey(t *testing.T) {
 	}
 }
 
-// TestDial_TLSConfigNeverInsecureSkipVerify 钉住 TLS 配置的硬线字段:
-// InsecureSkipVerify 恒 false、RootCAs 非空、客户端证书恰好一份、
-// 最低版本 TLS 1.2。
+// TestDial_TLSConfigNeverInsecureSkipVerify pins the TLS config hard-line fields:
+// InsecureSkipVerify always false, RootCAs non-nil, exactly one client
+// certificate, minimum version TLS 1.2.
 func TestDial_TLSConfigNeverInsecureSkipVerify(t *testing.T) {
 	pki := newTestPKI(t)
 	cfg := DialConfig{
@@ -113,8 +115,8 @@ func TestDial_TLSConfigNeverInsecureSkipVerify(t *testing.T) {
 	}
 }
 
-// TestDial_ServerNameFallsBackToAddrHost 钉住 ServerName 的缺省来源:
-// 未显式给出时取 Addr 的 host 段。
+// TestDial_ServerNameFallsBackToAddrHost pins ServerName's default source:
+// when not explicit, take the host segment of Addr.
 func TestDial_ServerNameFallsBackToAddrHost(t *testing.T) {
 	pki := newTestPKI(t)
 	cfg := DialConfig{
@@ -132,8 +134,8 @@ func TestDial_ServerNameFallsBackToAddrHost(t *testing.T) {
 	}
 }
 
-// TestDial_SucceedsOverBufconnWithMutualTLS 端到端证明双向 TLS 真的通:
-// 自签 CA + 服务端/客户端证书,bufconn 上跑一次 Heartbeat 往返。
+// TestDial_SucceedsOverBufconnWithMutualTLS proves end-to-end that mutual TLS
+// works: self-signed CA + server/client certs, one Heartbeat round trip over bufconn.
 func TestDial_SucceedsOverBufconnWithMutualTLS(t *testing.T) {
 	pki := newTestPKI(t)
 	lis := bufconn.Listen(1024 * 1024)
@@ -168,7 +170,7 @@ func TestDial_SucceedsOverBufconnWithMutualTLS(t *testing.T) {
 	}
 }
 
-// certPoolForTest 把 CA 文件读成证书池。
+// certPoolForTest reads a CA file into a cert pool.
 func certPoolForTest(t *testing.T, caPath string) *x509.CertPool {
 	t.Helper()
 	pemBytes, err := os.ReadFile(caPath)
@@ -182,7 +184,7 @@ func certPoolForTest(t *testing.T, caPath string) *x509.CertPool {
 	return pool
 }
 
-// tlsServerConfig 是测试用服务端 TLS 配置:要求并校验客户端证书。
+// tlsServerConfig is the test server TLS config: requires and verifies client certificates.
 func tlsServerConfig(pki testPKI, pool *x509.CertPool) *tls.Config {
 	return &tls.Config{
 		Certificates: []tls.Certificate{pki.serverCert},
@@ -192,7 +194,7 @@ func tlsServerConfig(pki testPKI, pool *x509.CertPool) *tls.Config {
 	}
 }
 
-// overrideDialForBufconn 把建连注入缝指向内存拨号器,返回复原函数。
+// overrideDialForBufconn points the dial injection seam at an in-memory dialer and returns a restore function.
 func overrideDialForBufconn(t *testing.T, lis *bufconn.Listener) func() {
 	t.Helper()
 	orig := dialContext
@@ -205,7 +207,7 @@ func overrideDialForBufconn(t *testing.T, lis *bufconn.Listener) func() {
 	return func() { dialContext = orig }
 }
 
-// heartbeatStub 是只实现 Heartbeat 的 agent 桩(其余 RPC 走 Unimplemented)。
+// heartbeatStub is an agent stub implementing only Heartbeat (other RPCs are Unimplemented).
 type heartbeatStub struct {
 	agentv1.UnimplementedAgentServiceServer
 }
@@ -214,7 +216,7 @@ func (heartbeatStub) Heartbeat(_ context.Context, _ *agentv1.HeartbeatRequest) (
 	return &agentv1.HeartbeatResponse{Ack: true, NextHeartbeatSeconds: 30}, nil
 }
 
-// testPKI 是一次性测试证书材料:自签 CA + 由它签发的服务端/客户端证书。
+// testPKI is one-shot test certificate material: a self-signed CA plus server/client certs it issued.
 type testPKI struct {
 	caPath         string
 	serverName     string
@@ -223,7 +225,7 @@ type testPKI struct {
 	clientKeyPath  string
 }
 
-// newTestPKI 在临时目录里生成自签 CA 与两端证书。
+// newTestPKI generates a self-signed CA and both end certificates in a temp directory.
 func newTestPKI(t *testing.T) testPKI {
 	t.Helper()
 	dir := t.TempDir()
@@ -271,7 +273,7 @@ func newTestPKI(t *testing.T) testPKI {
 	}
 }
 
-// issueTestCert 由 CA 签发一张证书,返回证书与私钥的路径。
+// issueTestCert has the CA issue a certificate and returns the cert and key paths.
 func issueTestCert(t *testing.T, dir, name string, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, cn string, dnsNames []string, eku x509.ExtKeyUsage) (certPath, keyPath string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

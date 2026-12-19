@@ -1,13 +1,17 @@
-// internal/fleet/seen.go:节点 last_seen 的观测侧车(seen.log)。
+// seen.go is the observation sidecar for node last_seen (seen.log).
 //
-// last_seen 是纯观测值(全仓没有判定读它),所以从身份表挪出来:markSeen 只往
-// 这个 append-only 文件追加一行,身份表(nodes.jsonl)的整表原子替换与它无关。
-// 读侧把侧车折叠到身份表之上(同节点最后一条胜),Put/Delete 时顺带折叠进身份表
-// 并清空侧车;行数越过阈值就原子压实。
+// last_seen is a pure observation (no decision anywhere reads it), so it moved
+// out of the identity table: markSeen appends one line to this append-only file,
+// independent of the atomic whole-table replacement of nodes.jsonl. The read
+// side folds the sidecar onto the identity table (last line per node wins);
+// Put/Delete fold it into the identity table and clear the sidecar; when the
+// line count crosses the threshold it compacts atomically.
 //
-// durability 刻意降级:追加**不 fsync**。崩溃只丢最近的 last_seen 增量,节点身份
-// 不受影响 —— 不要在这里补 Sync,那等于把每次下发都拖回等盘的老路。读侧只容忍
-// **末尾**半截行(不 fsync 的唯一产物);中间行坏按真损坏 fail-closed。
+// Durability is deliberately downgraded: appends do NOT fsync. A crash loses only
+// recent last_seen increments and never node identity — do not add Sync here, as
+// that would drag every dispatch back to waiting on disk. The read side tolerates
+// only a trailing partial line (the sole product of not fsyncing); a corrupt
+// middle line fails closed as real corruption.
 package fleet
 
 import (
@@ -21,28 +25,31 @@ import (
 )
 
 const (
-	// seenFileName 是 last_seen 观测侧车的文件名。
+	// seenFileName is the filename of the last_seen observation sidecar.
 	seenFileName = "seen.log"
-	// seenCompactFactor / seenCompactFloor 定义压实阈值:行数超过
-	// max(factor×节点数, floor) 才压实。floor 兜住小集群的抖动成本 ——
-	// 否则几台机来回下发就会把压实(`读 + 重写`)变成新的热路径。
+	// seenCompactFactor / seenCompactFloor define the compaction threshold:
+	// compact only when line count exceeds max(factor×nodes, floor). The floor
+	// absorbs flapping cost in small clusters — otherwise a few machines
+	// dispatching back and forth would turn compaction (read + rewrite) into a
+	// new hot path.
 	seenCompactFactor = 4
 	seenCompactFloor  = 1024
 )
 
-// seenEntry 是侧车的一行:只记身份键与观测值,不重复身份表的任何字段。
+// seenEntry is one sidecar line: identity key and observed value only, never duplicating identity-table fields.
 type seenEntry struct {
 	NodeID       string `json:"node_id"`
 	LastSeenUnix int64  `json:"last_seen_unix"`
 }
 
-// seenPath 返回观测侧车文件路径。
+// seenPath returns the observation sidecar file path.
 func (r *Registry) seenPath() string {
 	return filepath.Join(r.root, seenFileName)
 }
 
-// appendSeen 追加一条观测。一次 Write 写完整行(含换行),不 Sync:
-// 半截行的唯一来源是崩溃,由读侧容忍末尾半截行兜住。
+// appendSeen appends one observation. One Write writes the whole line
+// (including newline) without Sync: a partial line can only come from a crash
+// and is tolerated by the read side at EOF.
 func (r *Registry) appendSeen(nodeID string, unix int64) error {
 	b, err := json.Marshal(seenEntry{NodeID: nodeID, LastSeenUnix: unix})
 	if err != nil {
@@ -62,8 +69,9 @@ func (r *Registry) appendSeen(nodeID string, unix int64) error {
 	return nil
 }
 
-// loadSeen 扫描侧车,返回 node_id → 最后一次观测值。同一节点后写的覆盖先写的
-// (取最后一条而不是最大值:时钟回拨时"最后一次观测"才是真相)。
+// loadSeen scans the sidecar and returns node_id → last observed value. Later
+// writes override earlier ones for the same node (take the last, not the max:
+// under clock rollback the "last observation" is the truth).
 func (r *Registry) loadSeen() (map[string]int64, error) {
 	raw, err := os.ReadFile(r.seenPath())
 	if err != nil {
@@ -82,8 +90,9 @@ func (r *Registry) loadSeen() (map[string]int64, error) {
 		}
 		var e seenEntry
 		if err := json.Unmarshal([]byte(raw), &e); err != nil {
-			// 末尾半截行只可能是崩溃时没写完的那一条,跳过即可;它后面还有内容
-			// 就说明是中间行损坏 —— 真损坏必须报出来,不能当成"又有一次崩溃"。
+			// A trailing partial line can only be an incomplete write from a crash
+			// and is skipped; content after it means middle-line corruption, which
+			// must be reported rather than excused as "another crash".
 			if onlyBlank(lines[i+1:]) {
 				break
 			}
@@ -94,7 +103,7 @@ func (r *Registry) loadSeen() (map[string]int64, error) {
 	return seen, nil
 }
 
-// onlyBlank 报告剩余行是否全空(判定"末尾半截行"用)。
+// onlyBlank reports whether all remaining lines are blank (used to detect a trailing partial line).
 func onlyBlank(lines []string) bool {
 	for _, line := range lines {
 		if strings.TrimSpace(line) != "" {
@@ -104,8 +113,9 @@ func onlyBlank(lines []string) bool {
 	return true
 }
 
-// foldSeen 把侧车折叠到身份表之上(原地改 LastSeenUnix)。只更新身份表里**已
-// 存在**的节点:侧车残留的已删 node_id 不得让节点复活。
+// foldSeen folds the sidecar onto the identity table (mutating LastSeenUnix in
+// place). Only nodes already in the identity table are updated: stale deleted
+// node_ids left in the sidecar must never resurrect a node.
 func (r *Registry) foldSeen(nodes []Node) ([]Node, error) {
 	seen, err := r.loadSeen()
 	if err != nil {
@@ -122,7 +132,7 @@ func (r *Registry) foldSeen(nodes []Node) ([]Node, error) {
 	return nodes, nil
 }
 
-// seenCompactThreshold 返回当前节点数对应的压实阈值。
+// seenCompactThreshold returns the compaction threshold for the current node count.
 func (r *Registry) seenCompactThreshold(nodes int) int {
 	threshold := nodes * seenCompactFactor
 	if threshold < seenCompactFloor {
@@ -131,8 +141,10 @@ func (r *Registry) seenCompactThreshold(nodes int) int {
 	return threshold
 }
 
-// countSeenLines 只数行数(不解析):压实判定在 markSeen 热路径上,没必要为它
-// 把整个侧车反序列化一遍。末尾没有换行的半截行也算一行(偏保守,早压无害)。
+// countSeenLines counts lines only (no parsing): the compaction decision sits on
+// markSeen's hot path and need not deserialize the whole sidecar. A trailing
+// partial line without newline counts as one line (conservative; early
+// compaction is harmless).
 func (r *Registry) countSeenLines() (int, error) {
 	raw, err := os.ReadFile(r.seenPath())
 	if err != nil {
@@ -148,8 +160,10 @@ func (r *Registry) countSeenLines() (int, error) {
 	return n, nil
 }
 
-// compactSeen 在行数越过阈值时把侧车收缩成"每个被观测过的节点一行"。压实自身
-// 也必须原子替换(临时文件 → fsync → rename):半截侧车会被读侧当成损坏。
+// compactSeen shrinks the sidecar to one line per observed node when the line
+// count crosses the threshold. Compaction itself must also replace atomically
+// (temp file → fsync → rename): a partial sidecar is treated as corruption by
+// the read side.
 func (r *Registry) compactSeen(nodes []Node) error {
 	lines, err := r.countSeenLines()
 	if err != nil {
@@ -168,7 +182,7 @@ func (r *Registry) compactSeen(nodes []Node) error {
 		return fmt.Errorf("fleet: 建侧车临时文件失败: %w", err)
 	}
 	tmpName := tmp.Name()
-	defer os.Remove(tmpName) // rename 成功后此处是 no-op
+	defer os.Remove(tmpName) // no-op after a successful rename
 
 	w := bufio.NewWriter(tmp)
 	for i := range nodes {
@@ -206,7 +220,8 @@ func (r *Registry) compactSeen(nodes []Node) error {
 	return nil
 }
 
-// resetSeen 清空侧车:调用方(Put/Delete)已经把观测折叠进身份表,删文件即可。
+// resetSeen clears the sidecar: the caller (Put/Delete) already folded
+// observations into the identity table, so removing the file suffices.
 func (r *Registry) resetSeen() error {
 	if err := os.Remove(r.seenPath()); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("fleet: 清空观测侧车失败: %w", err)

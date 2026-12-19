@@ -13,15 +13,17 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/state"
 )
 
-// viewLoader / stateReader 是包级可注入函数(测试替身用);生产代码保持默认指向
-// desiredview.Load 与 state.Read(t0)。
+// viewLoader / stateReader are package-level injectable functions (test doubles
+// use them); production code keeps the defaults pointing at desiredview.Load
+// and state.Read.
 var (
 	viewLoader  = func() (*desiredview.View, error) { return desiredview.Load() }
 	stateReader = func() ([]state.StateEntry, error) { return state.Read(time.Time{}) }
 )
 
-// SetViewLoaderForTest / SetStateReaderForTest / ResetInjections 是三个测试 hook。
-// 生产代码不许调;测试文件 t.Cleanup(ResetInjections) 复原默认实现。
+// SetViewLoaderForTest / SetStateReaderForTest / ResetInjections are test hooks.
+// Production code must not call them; tests restore the defaults with
+// t.Cleanup(ResetInjections).
 func SetViewLoaderForTest(fn func() (*desiredview.View, error))   { viewLoader = fn }
 func SetStateReaderForTest(fn func() ([]state.StateEntry, error)) { stateReader = fn }
 func ResetInjections() {
@@ -29,9 +31,9 @@ func ResetInjections() {
 	stateReader = func() ([]state.StateEntry, error) { return state.Read(time.Time{}) }
 }
 
-// ObjectFromViewAndState 从 viewLoader + stateReader 读取数据,构造一个 controller.Object。
-// Generation = view size(占位;首次 reconcile 后由 provider apply 后回填);
-// ObservedGeneration = 0。
+// ObjectFromViewAndState reads viewLoader + stateReader and builds a
+// controller.Object. Generation = view size (placeholder; backfilled by the
+// provider apply after the first reconcile); ObservedGeneration = 0.
 func ObjectFromViewAndState(kind objectmodel.Kind, name string) (controller.Object, error) {
 	v, err := viewLoader()
 	if err != nil {
@@ -50,8 +52,9 @@ func ObjectFromViewAndState(kind objectmodel.Kind, name string) (controller.Obje
 	return controller.Object{}, fmt.Errorf("runtime: view 中无 kind=%s name=%s 条目", kind, name)
 }
 
-// RunLoop 是 controller 主循环:起 view + observed → informer → 过滤
-// (mode != managed/reconcile drop) → 同步调 reconciler 调 driver。
+// RunLoop is the controller main loop: view + observed → informer → filter
+// (drop when mode != managed/reconcile) → synchronously call reconciler and
+// driver.
 func RunLoop(
 	ctx context.Context,
 	interval time.Duration,
@@ -82,7 +85,8 @@ func RunLoop(
 				continue
 			}
 			if _, err := rec.Reconcile(ctx, ev); err != nil {
-				// 留接口为 P4.x backoff;本骨架仅静默(不阻断 pipeline)
+				// swallow here so one reconcile failure does not block the
+				// pipeline; backoff is left as a future seam
 				_ = err
 			}
 		}

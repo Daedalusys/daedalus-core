@@ -1,6 +1,7 @@
-// Package runtime 提供 controller 调和循环的最小骨架:
-// registry / informer / workqueue / reconciler / driver / drift 检测。
-// 零副作用:仅消费 desiredview / state / audit / tx,不写文件系统。
+// Package runtime provides the minimal skeleton of the controller reconcile
+// loop: registry / informer / workqueue / reconciler / driver / drift detection.
+// Zero side effects: it only consumes desiredview / state / audit / tx and writes
+// nothing to the filesystem.
 package runtime
 
 import (
@@ -11,7 +12,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/policy"
 )
 
-// DriftEntry 是期望视图的一行 drift 报告。
+// DriftEntry is one row of the desired-view drift report.
 type DriftEntry struct {
 	Kind     objectmodel.Kind `json:"kind"`
 	Name     string           `json:"name"`
@@ -21,14 +22,15 @@ type DriftEntry struct {
 	Drifts   bool             `json:"drift"`
 }
 
-// DriftReport 是 Compute 的返回:一次扫描的 drift 表。
+// DriftReport is Compute's return value: the drift table for one scan.
 type DriftReport struct {
 	Mode    policy.OwnershipMode `json:"mode"`
 	Entries []DriftEntry         `json:"entries"`
 }
 
-// Compute 比较 desired 与 observed 产出 DriftReport;mode == unmanaged 时 Entries 为空
-// (零期望 = 零报告,与 desired-state-projection.md §4.2 一致)。
+// Compute compares desired with observed to produce a DriftReport; when
+// mode == unmanaged, Entries is empty (zero expectations = zero report, matching
+// desired-state-projection.md §4.2).
 func Compute(
 	view *desiredview.View,
 	observed map[objectmodel.Kind]map[string]objectmodel.ServiceState,
@@ -61,9 +63,9 @@ func Compute(
 	return rep
 }
 
-// MapDesiredObserved 把 desired_state 与 observed state 映射为可比较字符串;
-// kind 词汇超出 service/package 范围返回错误(表外 reject,与 desiredview
-// adapterKinds 表对齐)。
+// MapDesiredObserved maps desired_state and observed state to comparable
+// strings; kinds outside the service/package vocabulary return an error (reject
+// values outside the table, aligned with desiredview's adapterKinds table).
 func MapDesiredObserved(kind objectmodel.Kind, desired string, props map[string]string) (string, error) {
 	switch kind {
 	case objectmodel.KindService:

@@ -1,8 +1,9 @@
 package fleet
 
-// 本文件钉住控制面的 intent 风险分类:判定表来自 policy.Fleet(单一事实源),
-// 无法判定一律折向 high(fail-closed)——"未知 kind 判低风险"会让高危操作被当成
-// 低危自动重试,是越界。
+// This file pins control-plane intent risk classification: the decision table
+// comes from policy.Fleet (single source of truth) and anything undecidable falls
+// toward high (fail-closed) — classifying an unknown kind as low would auto-retry
+// high-risk operations as low-risk, which is out of bounds.
 
 import (
 	"testing"
@@ -11,37 +12,37 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/policy"
 )
 
-// TestClassifyIntent_KernelPackageIsHigh 证明内核包按 HighRiskPackages 前缀命中。
+// TestClassifyIntent_KernelPackageIsHigh proves kernel packages hit the HighRiskPackages prefixes.
 func TestClassifyIntent_KernelPackageIsHigh(t *testing.T) {
 	if got := ClassifyIntent(policy.Default(), "package.set", "kernel-core"); got != objectmodel.RiskClassHigh {
 		t.Errorf("package.set kernel-core = %q, want %q", got, objectmodel.RiskClassHigh)
 	}
 }
 
-// TestClassifyIntent_NginxPackageIsLow 证明普通包不在判定表内即低危。
+// TestClassifyIntent_NginxPackageIsLow proves an ordinary package absent from the table is low-risk.
 func TestClassifyIntent_NginxPackageIsLow(t *testing.T) {
 	if got := ClassifyIntent(policy.Default(), "package.set", "nginx"); got != objectmodel.RiskClassLow {
 		t.Errorf("package.set nginx = %q, want %q", got, objectmodel.RiskClassLow)
 	}
 }
 
-// TestClassifyIntent_FileUnderEtcIsHigh 证明 /etc 下的一切文件变更都是高危。
+// TestClassifyIntent_FileUnderEtcIsHigh proves every file change under /etc is high-risk.
 func TestClassifyIntent_FileUnderEtcIsHigh(t *testing.T) {
 	if got := ClassifyIntent(policy.Default(), "file.set", "/etc/nginx/nginx.conf"); got != objectmodel.RiskClassHigh {
 		t.Errorf("file.set /etc/nginx/nginx.conf = %q, want %q", got, objectmodel.RiskClassHigh)
 	}
 }
 
-// TestClassifyIntent_FileUnderHomeIsLow 证明高危路径之外的文件变更是低危。
+// TestClassifyIntent_FileUnderHomeIsLow proves file changes outside high-risk paths are low-risk.
 func TestClassifyIntent_FileUnderHomeIsLow(t *testing.T) {
 	if got := ClassifyIntent(policy.Default(), "file.set", "/home/a/b.conf"); got != objectmodel.RiskClassLow {
 		t.Errorf("file.set /home/a/b.conf = %q, want %q", got, objectmodel.RiskClassLow)
 	}
 }
 
-// TestClassifyIntent_DebianUbuntuKernelPackagesAreHigh 证明 Debian / Ubuntu 的
-// 内核与 polkit 包名同样命中高危表(只看 RHEL 系包名会让这两类发行上的内核
-// 升级被判低危而被自动重试)。
+// TestClassifyIntent_DebianUbuntuKernelPackagesAreHigh proves Debian / Ubuntu
+// kernel and polkit package names also hit the high-risk table (watching only RHEL
+// names would sink kernel upgrades on these distros to low-risk and auto-retry them).
 func TestClassifyIntent_DebianUbuntuKernelPackagesAreHigh(t *testing.T) {
 	for _, name := range []string{"linux-image-amd64", "linux-image-generic", "linux-headers-amd64", "policykit-1"} {
 		if got := ClassifyIntent(policy.Default(), "package.set", name); got != objectmodel.RiskClassHigh {
@@ -50,8 +51,9 @@ func TestClassifyIntent_DebianUbuntuKernelPackagesAreHigh(t *testing.T) {
 	}
 }
 
-// TestClassifyIntent_OrdinaryLinuxPackagesStayLow 是上一条的反面控制组:
-// `linux-` 不能整体进表,否则 linux-base / linux-tools 这类无害包会被判高危。
+// TestClassifyIntent_OrdinaryLinuxPackagesStayLow is the counter-control for the
+// previous test: `linux-` must not enter the table wholesale, or harmless packages
+// like linux-base / linux-tools would be high-risk.
 func TestClassifyIntent_OrdinaryLinuxPackagesStayLow(t *testing.T) {
 	for _, name := range []string{"linux-base", "linux-tools"} {
 		if got := ClassifyIntent(policy.Default(), "package.set", name); got != objectmodel.RiskClassLow {
@@ -60,10 +62,11 @@ func TestClassifyIntent_OrdinaryLinuxPackagesStayLow(t *testing.T) {
 	}
 }
 
-// TestClassifyIntent_FileKindUsesPathTable 证明 file kind 经 adapterKind 桥接后
-// 落到路径判定表,而不是表外 fail-closed 恒判 high:/etc 下高危,其余低危。
-// (直接传 "file.set" 测不到桥接——判定表认的是适配器名,Kind→适配器名的映射
-// 由 adapterKind 负责。)
+// TestClassifyIntent_FileKindUsesPathTable proves the file kind bridges through
+// adapterKind into the path decision table instead of failing closed to high as an
+// off-table kind: under /etc is high, elsewhere is low.
+// (Passing "file.set" directly does not test the bridge — the table recognizes
+// adapter names, and adapterKind owns the Kind→adapter-name mapping.)
 func TestClassifyIntent_FileKindUsesPathTable(t *testing.T) {
 	adapter := adapterKind(objectmodel.KindFile)
 	if adapter != intentKindFileSet {
@@ -77,22 +80,22 @@ func TestClassifyIntent_FileKindUsesPathTable(t *testing.T) {
 	}
 }
 
-// TestClassifyIntent_SystemdServiceIsHigh 证明关键单元按 HighRiskServices 前缀命中。
+// TestClassifyIntent_SystemdServiceIsHigh proves critical units hit the HighRiskServices prefixes.
 func TestClassifyIntent_SystemdServiceIsHigh(t *testing.T) {
 	if got := ClassifyIntent(policy.Default(), "service.set", "systemd-logind"); got != objectmodel.RiskClassHigh {
 		t.Errorf("service.set systemd-logind = %q, want %q", got, objectmodel.RiskClassHigh)
 	}
 }
 
-// TestClassifyIntent_SSHServiceIsHigh 证明 sshd 是精确命中的高危单元。
+// TestClassifyIntent_SSHServiceIsHigh proves sshd is an exact-match high-risk unit.
 func TestClassifyIntent_SSHServiceIsHigh(t *testing.T) {
 	if got := ClassifyIntent(policy.Default(), "service.set", "sshd"); got != objectmodel.RiskClassHigh {
 		t.Errorf("service.set sshd = %q, want %q", got, objectmodel.RiskClassHigh)
 	}
 }
 
-// TestClassifyIntent_UnknownKindFailsClosedToHigh 证明表外 kind 不被当成低危
-// (fail-closed:无法判定 = 高危)。
+// TestClassifyIntent_UnknownKindFailsClosedToHigh proves off-table kinds are never
+// treated as low (fail-closed: undecidable = high).
 func TestClassifyIntent_UnknownKindFailsClosedToHigh(t *testing.T) {
 	for _, kind := range []string{"container.set", "task.set", "", "PACKAGE.SET"} {
 		if got := ClassifyIntent(policy.Default(), kind, "whatever"); got != objectmodel.RiskClassHigh {
@@ -101,16 +104,16 @@ func TestClassifyIntent_UnknownKindFailsClosedToHigh(t *testing.T) {
 	}
 }
 
-// TestClassifyIntent_NilPolicyFailsClosedToHigh 证明策略缺失时同样折向 high
-// (绝不因为"读不到判定表"就把意图当低危)。
+// TestClassifyIntent_NilPolicyFailsClosedToHigh proves a missing policy also falls
+// to high (never treat an intent as low just because the table is unreadable).
 func TestClassifyIntent_NilPolicyFailsClosedToHigh(t *testing.T) {
 	if got := ClassifyIntent(nil, "package.set", "nginx"); got != objectmodel.RiskClassHigh {
 		t.Errorf("nil policy = %q, want %q", got, objectmodel.RiskClassHigh)
 	}
 }
 
-// TestClassifyIntent_HighRiskAdapterIsHigh 证明 policy 显式声明的高危适配器
-// 无条件判 high。
+// TestClassifyIntent_HighRiskAdapterIsHigh proves adapters explicitly declared
+// high-risk in policy are unconditionally high.
 func TestClassifyIntent_HighRiskAdapterIsHigh(t *testing.T) {
 	for _, kind := range policy.Default().Fleet.HighRiskAdapters {
 		if got := ClassifyIntent(policy.Default(), kind, "latest"); got != objectmodel.RiskClassHigh {
@@ -119,8 +122,8 @@ func TestClassifyIntent_HighRiskAdapterIsHigh(t *testing.T) {
 	}
 }
 
-// TestClassifyIntent_PathPrefixBoundary 证明路径前缀必须带 '/' 边界:
-// "/etcfoo/x" 不算落在 "/etc" 之下。
+// TestClassifyIntent_PathPrefixBoundary proves path prefixes require a '/'
+// boundary: "/etcfoo/x" is not under "/etc".
 func TestClassifyIntent_PathPrefixBoundary(t *testing.T) {
 	cases := []struct {
 		target string
@@ -142,7 +145,7 @@ func TestClassifyIntent_PathPrefixBoundary(t *testing.T) {
 	}
 }
 
-// TestRetryMax_ReadsPolicy 证明重试上限来自 policy 而非硬编码。
+// TestRetryMax_ReadsPolicy proves the retry limit comes from policy, not hardcoded.
 func TestRetryMax_ReadsPolicy(t *testing.T) {
 	if got := RetryMax(policy.Default()); got != 3 {
 		t.Errorf("RetryMax(Default()) = %d, want 3", got)

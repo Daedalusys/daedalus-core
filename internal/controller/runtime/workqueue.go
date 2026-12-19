@@ -5,25 +5,27 @@ import (
 	"sync/atomic"
 )
 
-// Workqueue 接口:Enqueue 入队;Run 消费并调 handler;Len 报告当前长度。
+// Workqueue interface: Enqueue adds an event; Run consumes events and calls the
+// handler; Len reports the current length.
 type Workqueue interface {
 	Enqueue(ev Event)
 	Run(ctx context.Context, handler func(Event)) error
 	Len() int
 }
 
-// channelWorkqueue 是 channel-based workqueue,backoff 留接口不实现。
+// channelWorkqueue is a channel-based workqueue; backoff is left as an
+// unimplemented seam.
 type channelWorkqueue struct {
 	ch chan Event
 	n  atomic.Int64
 }
 
-// NewChannelWorkqueue 构造 channel-based workqueue(缓冲 256)。
+// NewChannelWorkqueue constructs a channel-based workqueue (buffer 256).
 func NewChannelWorkqueue() Workqueue {
 	return &channelWorkqueue{ch: make(chan Event, 256)}
 }
 
-// Enqueue 非阻塞入队;满则丢弃(留 backoff 接口)。
+// Enqueue enqueues without blocking; it drops when full (leaving a backoff seam).
 func (w *channelWorkqueue) Enqueue(ev Event) {
 	select {
 	case w.ch <- ev:
@@ -32,7 +34,7 @@ func (w *channelWorkqueue) Enqueue(ev Event) {
 	}
 }
 
-// Run 阻塞消费 channel,直到 ctx cancel。
+// Run blocks consuming the channel until ctx is canceled.
 func (w *channelWorkqueue) Run(ctx context.Context, handler func(Event)) error {
 	for {
 		select {
@@ -45,5 +47,5 @@ func (w *channelWorkqueue) Run(ctx context.Context, handler func(Event)) error {
 	}
 }
 
-// Len 返回当前未处理 event 数。
+// Len returns the current number of unprocessed events.
 func (w *channelWorkqueue) Len() int { return int(w.n.Load()) }

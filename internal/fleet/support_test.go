@@ -1,10 +1,11 @@
 package fleet
 
-// 本文件钉住 support_level 的分级诚实度矩阵:矩阵内 = supported,其余
-// (含矩阵内 distro 的矩阵外版本) = experimental;distro 或 version 为空
-// 是误用,显式报错。
-// 矩阵本体(supportMatrix)是唯一事实源,扩矩阵必须先开 issue;本文件用
-// 集合相等钉死它,多一行少一行都红。
+// This file pins the support_level grading honesty matrix: in-matrix = supported,
+// everything else (including an off-matrix version of an in-matrix distro) =
+// experimental; empty distro or version is misuse and errors explicitly.
+// The matrix itself (supportMatrix) is the single source of truth and extending
+// it requires an issue first; this file pins it by set equality, so one extra or
+// missing row fails.
 
 import (
 	"reflect"
@@ -13,7 +14,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// TestSupportLevelFor_Matrix 表驱动覆盖已拍矩阵的全部命中/落空分支。
+// TestSupportLevelFor_Matrix table-covers all hit/miss branches of the decided matrix.
 func TestSupportLevelFor_Matrix(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -48,7 +49,7 @@ func TestSupportLevelFor_Matrix(t *testing.T) {
 	}
 }
 
-// TestSupportLevelFor_EmptyVersionErrors 证明 distro/version 任一为空即误用。
+// TestSupportLevelFor_EmptyVersionErrors proves an empty distro or version is misuse.
 func TestSupportLevelFor_EmptyVersionErrors(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -68,8 +69,8 @@ func TestSupportLevelFor_EmptyVersionErrors(t *testing.T) {
 	}
 }
 
-// TestSupportLevelFor_UnknownDistroIsExperimental 证明矩阵外发行版不给 supported
-// (分级诚实度:不打肿脸充胖子)。
+// TestSupportLevelFor_UnknownDistroIsExperimental proves an off-matrix distro
+// never gets supported (grading honesty: do not overclaim).
 func TestSupportLevelFor_UnknownDistroIsExperimental(t *testing.T) {
 	got, err := SupportLevelFor("alpine", "3.20")
 	if err != nil {
@@ -80,9 +81,9 @@ func TestSupportLevelFor_UnknownDistroIsExperimental(t *testing.T) {
 	}
 }
 
-// TestSupportLevelFor_SupportedSetMatchesSpec 钉死 supported 集合恰好是
-// {ubuntu 22.04, ubuntu 24.04, rhel 9, rhel 10, debian 12}(spec §7.1 已拍 #1);
-// 任何增删都会在这里红——扩矩阵必须先开 issue。
+// TestSupportLevelFor_SupportedSetMatchesSpec pins the supported set to exactly
+// {ubuntu 22.04, ubuntu 24.04, rhel 9, rhel 10, debian 12} (spec §7.1 decision #1);
+// any add/remove fails here — extending the matrix requires an issue first.
 func TestSupportLevelFor_SupportedSetMatchesSpec(t *testing.T) {
 	got := map[string]bool{}
 	for distro, prefixes := range supportMatrix {

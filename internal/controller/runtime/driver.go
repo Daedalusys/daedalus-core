@@ -12,14 +12,15 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/objectmodel"
 )
 
-// Driver 把 ReconcileFunc 的写动作翻译为一次 daedalus-tx 子进程调用。
-// 命令:daedalus-tx begin --steps '<json>' --auto-apply。
+// Driver translates a ReconcileFunc write into one daedalus-tx subprocess
+// invocation. Command: daedalus-tx begin --steps '<json>' --auto-apply.
 type Driver struct {
-	TxBinary  string        // 默认 "daedalus-tx"
-	TxTimeout time.Duration // 默认 30s
+	TxBinary  string        // defaults to "daedalus-tx"
+	TxTimeout time.Duration // defaults to 30s
 }
 
-// ApplyDesired 调起 daedalus-tx 子进程;非零 rc 写 error 审计。
+// ApplyDesired invokes the daedalus-tx subprocess; a non-zero rc records an
+// error audit entry.
 func (d *Driver) ApplyDesired(ctx context.Context, obj controller.Object) error {
 	bin := d.TxBinary
 	if bin == "" {
@@ -75,7 +76,7 @@ func (d *Driver) ApplyDesired(ctx context.Context, obj controller.Object) error 
 	return nil
 }
 
-// adapterForKind 把 kind 翻译为 daedalus-tx 适配器名。
+// adapterForKind maps a kind to its daedalus-tx adapter name.
 func adapterForKind(k objectmodel.Kind) string {
 	switch k {
 	case objectmodel.KindService:
