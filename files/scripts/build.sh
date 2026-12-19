@@ -1,25 +1,24 @@
 #!/bin/bash
 
-# Daedalus 扩展:在原 vendor build.sh 基础上,支持**只跑部分脚本** + 第一次拷贝 +
-# 最后 cleanup。Containerfile 把 build 拆成多个 RUN stage,每个 stage 调本脚本
-# 时只传对应脚本前缀(65/77/...),用 find 匹配文件名,只跑那些。
+# Daedalus extension on the vendor build.sh: supports **running a subset of
+# scripts** plus first-stage copy and final cleanup. Containerfile splits the
+# build into multiple RUN stages; each stage passes the matching script
+# prefixes (65/77/...) so find runs only those.
 #
-# 用法:
-#   build.sh                    # 跑所有(向后兼容,等价于旧行为)
-#   build.sh 65                 # 只跑 65-ai-safety.sh
-#   build.sh 70 70a 75          # 跑这三个
-#   build.sh --init             # 只做 system_files 拷贝(第一个 stage 调用)
-#   build.sh --finalize         # 只跑 cleanup(最后一个 stage 调用)
+# Usage:
+#   build.sh                    # run all (backward compatible, old behaviour)
+#   build.sh 65                 # run only 65-ai-safety.sh
+#   build.sh 70 70a 75          # run these three
+#   build.sh --init             # only copy system_files (first stage)
+#   build.sh --finalize         # only run cleanup (last stage)
 #
-# 注:79-sddm-autostart.sh 已删除(2026-10-17 fleet 改造,VARIANT=headless 默认无图
-# 形登录链);build.sh 无 79 引用,prefix 匹配自动跳过该文件,不需修改本脚本。
-#
-# 行为细节:
-# - system_files 拷贝用 sentinel /var/lib/daedalus/.build_init_done 防重,
-#   只在第一个 stage 真正执行(后续 stage 看到这个文件就跳过);
-# - cleanup 只在 $# -eq 0 时跑(即"全跑"模式,或 --finalize 显式触发),
-#   防止中间 stage 也跑 cleanup 删了后续 stage 需要的东西;
-# - set -ouex pipefail 保持 vendor 行为(管道错误立即失败)。
+# Behaviour details:
+# - system_files copy is guarded by the sentinel
+#   /var/lib/daedalus/.build_init_done so it runs only in the first stage
+#   (later stages see the file and skip it);
+# - cleanup runs only when $# -eq 0 (full run, or explicit --finalize), so an
+#   intermediate stage cannot delete files later stages still need;
+# - set -ouex pipefail keeps vendor behaviour (pipeline errors fail immediately).
 
 set -euo pipefail
 set -x
@@ -27,7 +26,7 @@ set -x
 CONTEXT_PATH="$(realpath "$(dirname "$0")/..")"   # /ctx
 BUILD_SCRIPTS_PATH="$(realpath "$(dirname "$0")")" # /ctx/build_files
 
-# === 第一次 stage:拷贝 system files(sentinel 防重) ===
+# === First stage: copy system files (sentinel prevents repeat) ===
 if [ ! -f /var/lib/daedalus/.build_init_done ]; then
     printf "::group:: === Copying files ===\n"
     cp -avf "${CONTEXT_PATH}/system_files/." /
@@ -36,10 +35,11 @@ if [ ! -f /var/lib/daedalus/.build_init_done ]; then
     printf "::endgroup::\n"
 fi
 
-# === 决定跑哪些脚本 ===
-# --init:只做拷贝(已 sentinel 守住,这里也跳)
-# --finalize:只跑 cleanup
-# 否则:按 pattern 找匹配脚本(prefix 匹配,如 "65" → 65-ai-safety.sh)
+# === Decide which scripts to run ===
+# --init: copy only (already guarded by the sentinel, skip here too)
+# --finalize: cleanup only
+# otherwise: find matching scripts by pattern (prefix match, e.g. "65" -->
+# 65-ai-safety.sh)
 if [ "${1:-}" = "--init" ]; then
     exit 0
 fi
@@ -52,32 +52,35 @@ if [ "${1:-}" = "--finalize" ]; then
 fi
 
 if [ $# -eq 0 ]; then
-    # 向后兼容:跑所有
+    # Backward compatible: run all
     mapfile -t scripts < <(find "${BUILD_SCRIPTS_PATH}" -maxdepth 1 -iname "*-*.sh" -type f | sort --sort=human-numeric)
 else
-    # 按 prefix 匹配(支持多个)
+    # Match by prefix (multiple allowed)
     scripts=()
     for pattern in "$@"; do
         while IFS= read -r f; do
             scripts+=("$f")
         done < <(find "${BUILD_SCRIPTS_PATH}" -maxdepth 1 -iname "${pattern}*.sh" -type f 2>/dev/null | sort --sort=human-numeric)
     done
-    # 去重并保持人序:先按整行 sort -u 去重,再 --sort=human-numeric 排执行顺序。
-    # 切勿写成 `sort --sort=human-numeric -u`:human-numeric 对以 "base_image/…" 这类
-    # 非数字开头的全路径排序键全算相同 → -u 把多个脚本压成 1 个,导致 20-desktop /
-    # 70a / 75 等被静默跳过(镜像缺 KDE 的元凶)。
+    # Dedupe and keep human order: sort -u dedupes whole lines first, then
+    # --sort=human-numeric orders execution.
+    # Never write `sort --sort=human-numeric -u`: human-numeric treats full
+    # paths starting with non-digits (like "base_image/...") as equal keys, so
+    # -u collapses multiple scripts into one and 20-desktop / 70a / 75 etc. are
+    # silently skipped (the image lost KDE because of this).
     mapfile -t scripts < <(printf '%s\n' "${scripts[@]}" | sort -u | sort --sort=human-numeric)
 fi
 
-# === 跑选中的脚本 ===
+# === Run the selected scripts ===
 for script in "${scripts[@]}"; do
     printf "::group:: === $(basename "$script") ===\n"
     "$(realpath "$script")"
     printf "::endgroup::\n"
 done
 
-# === 全跑模式(无参)才执行 cleanup ===
-# 中间 stage 跑单个或几个脚本时,cleanup 不能跑(会误删后续 stage 依赖)。
+# === Run cleanup only in full mode (no args) ===
+# An intermediate stage running one or a few scripts must not clean up (it
+# would delete files later stages depend on).
 if [ $# -eq 0 ]; then
     printf "::group:: === Image Cleanup ===\n"
     "${BUILD_SCRIPTS_PATH}/cleanup.sh"

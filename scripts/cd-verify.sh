@@ -1,36 +1,36 @@
 #!/usr/bin/env bash
 # =============================================================================
-# cd-verify.sh —— Daedalus CD 验证一键驱动(在开发机上跑)
+# cd-verify.sh -- one-command driver for Daedalus CD verification (run on a dev machine)
 # =============================================================================
-# 干什么
-#   把「改好的 CD 验证管线」推上去、开 PR、盯 CI、装自托管 runner、触发真 KVM
-#   引导验证、回收证据 —— 一条命令串起来,每一步也可单跑。
+# What it does
+#   Chain pushing the fixed CD verification pipeline, opening a PR, watching CI, installing the
+#   self-hosted runner, triggering KVM verification and collecting evidence -- one command per step.
 #
-# 背景
-#   P0(容器行为探针)跑在托管 runner 上:推 feat/* 分支即触发 build-image job,
-#   其中新增的 "Headless deployment probes" 步会真起容器验 A–F。
-#   P1(KVM 真引导)跑在自托管 runner 上:需要靶机先装好 runner(见 runner 子命令),
-#   然后出一版镜像 + qcow2,再在真 KVM 上等串口 login。
+# Background
+#   P0 (container behaviour probes) runs on hosted runners: pushing a feat/* branch triggers build-image,
+#   where the new "Headless deployment probes" step really starts containers to check A-F.
+#   P1 (real KVM boot) runs on the self-hosted runner: the target host needs the runner first (see runner),
+#   then a built image + qcow2, and finally wait for the serial login prompt on real KVM.
 #
-# 用法
-#   scripts/cd-verify.sh preflight      # 只体检(gh 登录/git 状态/分支)
-#   scripts/cd-verify.sh push           # 推分支 + 开 PR
-#   scripts/cd-verify.sh watch [run-id] # 盯 CI run,汇总各 job 结论(有 job 红则退出 1)
-#   scripts/cd-verify.sh runner [--dry] # 在靶机上装自托管 runner(需交互输 sudo 密码;--dry 只体检)
-#   scripts/cd-verify.sh p1             # 触发出货档 workflow_dispatch(真 KVM 引导)
-#   scripts/cd-verify.sh evidence       # 下载最近一次 P1 证据 artifact
-#   scripts/cd-verify.sh all            # preflight → push → watch → (视情况)runner/p1
+# Usage
+#   scripts/cd-verify.sh preflight      # checks only (gh login/git status/branch)
+#   scripts/cd-verify.sh push           # push branch + open PR
+#   scripts/cd-verify.sh watch [run-id] # watch CI run, summarise job results (exit 1 if any job failed)
+#   scripts/cd-verify.sh runner [--dry] # install the self-hosted runner on the target (interactive sudo; --dry checks only)
+#   scripts/cd-verify.sh p1             # dispatch the shipping-tier workflow_dispatch (real KVM boot)
+#   scripts/cd-verify.sh evidence       # download the most recent P1 evidence artifact
+#   scripts/cd-verify.sh all            # preflight -> push -> watch -> (as needed) runner/p1
 #
-# 环境变量
-#   CD_REPO        目标仓(默认 Daedalusys/daedalus-core)
-#   CD_BRANCH      分支(默认:当前检出的分支)
-#   CD_TARGET      靶机 ssh 别名(默认 Masterwet_Server)
-#   CD_REF         p1 的 ref 覆盖(默认:分支已并入 main 则 main,否则按需)
-#   CD_ALLOW_FEATURE_PROMOTE  设为 1 允许用未合并分支跑 P1(会把该分支镜像晋升
-#                             :latest/:upstream,慎用)
+# Environment variables
+#   CD_REPO        target repo (default Daedalusys/daedalus-core)
+#   CD_BRANCH      branch (default: currently checked-out branch)
+#   CD_TARGET      target host ssh alias (default Masterwet_Server)
+#   CD_REF         ref override for p1 (default: main if the branch is merged, else as needed)
+#   CD_ALLOW_FEATURE_PROMOTE  set to 1 to allow an unmerged branch to run P1 (promotes that branch's image to
+#                             :latest/:upstream -- use with care)
 #
-# 退出码
-#   0 成功 / 1 失败(CI 有 job 红、步骤出错) / 2 前置不满足
+# Exit codes
+#   0 success / 1 failure (a CI job failed, a step errored) / 2 prerequisite missing
 # =============================================================================
 set -euo pipefail
 
@@ -39,7 +39,8 @@ TARGET="${CD_TARGET:-Masterwet_Server}"
 WORKFLOW="build.yml"
 RUNNER_LABEL="daedalus-kvm"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # daedalus-core 仓根
-# 分支默认跟随当前检出的分支 —— 写死分支名会在合并后凭空再开 PR(踩过)。
+# The branch defaults to the currently checked-out branch -- a hardcoded branch
+# name opens a spurious PR after the merge (hit before).
 BRANCH="${CD_BRANCH:-$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)}"
 
 say()  { printf '\n\033[1;36m== %s ==\033[0m\n' "$*"; }
@@ -62,7 +63,8 @@ job_table() {  # job_table <run-id> —— 打印各 job 名字/结论
 }
 
 wait_run() {  # wait_run <run-id> —— 轮询到 completed,把最终 conclusion 打到 stdout
-    # 进度一律走 stderr:本函数的 stdout 会被调用方 $( ) 捕获成结论,不能混入噪声。
+    # Progress always goes to stderr: the caller captures this function's stdout
+    # with $( ) as the conclusion, so no noise may leak into it.
     local id="$1" line status conclusion
     while :; do
         line="$(gh run view "$id" --repo "$REPO" --json status,conclusion \
@@ -200,7 +202,7 @@ cmd_runner() {
         || die "scp 失败(靶机可达?ssh 免密?)"
 
     if [ "$dry" = 1 ]; then
-        # 干跑:不需要 token、不需要 sudo,先把宿主能力验一遍
+        # Dry run: no token and no sudo needed, just verify host capabilities
         ssh "$TARGET" 'bash /tmp/cd-runner-setup.sh --preflight-only' \
             || die "靶机体检未通过(见上方输出)"
         ok "靶机体检通过;去掉 --dry 重跑即可正式安装"
@@ -212,7 +214,8 @@ cmd_runner() {
     token="$(gh api -X POST "repos/$REPO/actions/runners/registration-token" --jq .token)"
     [ -n "$token" ] || die "取 token 失败"
 
-    # token 走文件而非命令行参数,避免出现在远端 ps 里
+    # The token travels through a file instead of a command-line argument so it
+    # does not show up in the remote ps output
     printf '%s' "$token" | ssh "$TARGET" 'umask 077; cat > /tmp/.daedalus-runner-token' \
         || die "写 token 文件失败"
 
@@ -234,8 +237,10 @@ cmd_p1() {
 
     local ref="${CD_REF:-}"
     if [ -z "$ref" ]; then
-        # 判据不是「当前分支是否并入 main」,而是「origin/main 的 workflow 里有没有
-        # deploy-verify-kvm job」——后者才是能不能跑 P1 的真正条件,且与当前检出分支无关。
+        # The criterion is not "is the current branch merged into main" but
+        # "does origin/main's workflow contain a deploy-verify-kvm job" -- only
+        # the latter decides whether P1 can run, and it is independent of the
+        # currently checked-out branch.
         if git -C "$ROOT" show origin/main:.github/workflows/build.yml 2>/dev/null | grep -q 'deploy-verify-kvm:'; then
             ref="main"; ok "origin/main 已含 deploy-verify-kvm job,用 ref=main"
         elif [ "${CD_ALLOW_FEATURE_PROMOTE:-0}" = "1" ]; then
@@ -253,7 +258,7 @@ EOF
         fi
     fi
 
-    # runner 是否在线?
+    # Is the runner online?
     local online
     online="$(gh api "repos/$REPO/actions/runners" \
         --jq "[.runners[] | select(.labels[].name==\"$RUNNER_LABEL\")] | length" 2>/dev/null || echo 0)"

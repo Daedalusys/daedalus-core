@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# Release 保留策略:只留最新 N 个(sha 形态的 tag),其余连 git tag 一起删。
+# Release retention policy: keep only the newest N (sha-shaped tags); delete the rest with their git tags.
 #
-# 为什么需要:core 每推一次 main 产出一个 release(qcow2 1.27GB + ISO 1.46GB)。
-# 保留策略靠人记得清 —— 2026-11-16 早上手工从 31 清到 2,当天又长回 6(11.7 GB)。
-# 手工保留策略等于没有。
+# Why: core produces one release per push to main (qcow2 1.27GB + ISO 1.46GB).
+# Manual pruning depends on someone remembering -- on 2026-11-16 manual cleanup went from 31 to 2, then grew back to 6 (11.7 GB) the same day.
+# A manual retention policy is no policy at all.
 #
-# 安全边界(宁可不删,也不删错):
-#   1. gh 读不出列表 → 失败退出;绝不把「读失败」当成「没有可删的」;
-#   2. 只删 sha 形态的 tag(^[0-9a-f]{7,40}$)—— 人手建的语义版本号永不碰;
-#   3. draft / prerelease 永不删;
-#   4. 按创建时间倒序,最新 N 个永不删;
-#   5. 待删数量超过上限(默认 50)视为配置或解析出错,拒绝执行。
+# Safety boundary (rather delete nothing than delete wrong):
+#   1. if gh cannot read the list -> fail exit; never treat "read failed" as "nothing to delete";
+#   2. delete only sha-shaped tags (^[0-9a-f]{7,40}$) -- hand-made semver tags are never touched;
+#   3. draft / prerelease are never deleted;
+#   4. sorted newest-first by creation time, the newest N are never deleted;
+#   5. candidate count above the limit (default 50) means config or parse error; refuse to run.
 #
-# 用法:
+# Usage:
 #   prune-releases.sh --keep N --repo OWNER/NAME [--dry-run] [--max-delete M]
-# 退出码:
-#   0  全部按计划(dry-run 也算)
-#   1  gh 列表失败 / 待删超上限 / 有删除失败
-#   2  参数错
+# Exit codes:
+#   0  everything as planned (dry-run included)
+#   1  gh list failed / candidates over limit / any delete failed
+#   2  bad arguments
 set -uo pipefail
 
 KEEP=0
@@ -42,8 +42,9 @@ case "$MAX_DELETE" in ''|*[!0-9]*) echo "--max-delete 必须是整数" >&2; exit
 [ "$KEEP" -ge 1 ] || { echo "--keep 必须 ≥ 1(0 会把当前出货的 Release 也删掉)" >&2; exit 2; }
 [ -n "$REPO" ] || { echo "--repo 必填(形如 OWNER/NAME)" >&2; exit 2; }
 
-# 读不出列表 ≠ 没有可删的:读取失败必须失败退出,否则一次 API 抖动就会让
-# 「保留 N」这个承诺静默失效 —— 而它失效的代价是 GB 级资产长期堆积。
+# Read failure != nothing to delete: failure must exit non-zero, otherwise one
+# API blip silently breaks the "keep N" promise -- and the cost of that failure
+# is GB-scale assets piling up long term.
 if ! raw="$(gh release list --repo "$REPO" --limit 200 \
         --json tagName,createdAt,isDraft,isPrerelease \
         --jq '.[] | [.createdAt, .tagName, (.isDraft|tostring), (.isPrerelease|tostring)] | @tsv')"; then

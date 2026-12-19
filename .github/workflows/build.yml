@@ -1,34 +1,33 @@
 ---
-# daedalus-core 仓 CI(拆仓后本文件即 core 仓的 .github/workflows/build.yml)。
+# daedalus-core repo CI (after the repo split, this file is the core repo's .github/workflows/build.yml).
 #
-# 布局约定:主仓检出到 workspace 的 daedalus-core/ 子目录(GH Actions 禁止
-# checkout 逃出 GITHUB_WORKSPACE),所有 run 步骤以它为 cwd;SDK 检出到平级的
-# daedalus-sdk/ 子目录,使 go.mod 的 replace => ../daedalus-sdk 可解析,版本从
-# go.mod 的 require 行提取(pinned-tag),占位/缺失时回退 SDK 默认分支。
-# daedalus-plugins 的 release zip 在镜像构建 job 内联下载;policy.toml drift
-# 守门放本 workflow(只有这里同时具备 SDK 兄弟仓与生产 policy.toml)。
+# Layout convention: the main repo checks out into the workspace's daedalus-core/ subdir (GH Actions forbids
+# escaping GITHUB_WORKSPACE), and all run steps use it as cwd; the SDK checks out into the sibling
+# daedalus-sdk/ subdir so go.mod's replace => ../daedalus-sdk resolves, with its version pinned
+# in files/scripts/cross-repo-pins.env. daedalus-plugins release zips are downloaded inline in the image
+# build job; the policy.toml drift gate lives in this workflow (only here do the SDK sibling repo and the
+# production policy.toml coexist).
 name: Build Daedalus Core
 
-# apt 的硬超时预算。一次 hung 的镜像站连接曾让一条 30 秒的 apt 步骤挂满 51 分钟
-# (2026-11-17 实测 run 43908965143 attempt 1),而 job 只显示 in_progress ——
-# 没人知道它停了。宁可几分钟内失败重跑,也不要无声挂在网络重试里。
+# Hard timeout budget for apt. A hung mirror connection once stretched a 30-second apt step to 51 minutes
+# (measured 2026-11-17, run 43908965143 attempt 1) while the job only showed in_progress --
+# nobody knew it had stopped. Better to fail and rerun in minutes than hang silently in network retries.
 env:
   APT_OPTS: "-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2"
   APT_TIMEOUT: "300"
 
 on:
   pull_request:
-    # 不加 paths-ignore:required status check 一旦被路径过滤掉,纯文档 PR 就没有
-    # check 来源,合并门永挂 "Expected"(daedalus-plugins #64 实测栽在这,#65 拆掉同款过滤)。
-    # core main 当前没有分支保护也没有 ruleset,这条纯属防御:哪天钉上 required check
-    # 时不必再踩一遍。
+    # No paths-ignore: once a required status check is filtered out by paths, a docs-only PR has no
+    # check source and the merge gate hangs forever on "Expected" (measured on daedalus-plugins #64; #65 removed
+    # the same filter). core main currently has neither branch protection nor a ruleset, so this is purely
+    # defensive: pinning a required check later should not hit the same trap again.
   push:
-    # 触发器:任何 push(除了纯文档/模板)都至少跑 test job;镜像构建与发布
-    # (build-image job)由其自身 if: 限定到 main 分支推送、feat/* 分支推送、
-    # 任何 tag 推送、workflow_dispatch。发版:合并到 feat/<name> 后 push,或
-    # git tag v0.2.0 && git push --tags。
-    # 发布分档见 build-image job 末段:main / tag / dispatch(PUSH=true) 才写
-    # :latest 与 :upstream,feat/* 只写 :<sha>。
+    # Trigger: any push (except docs/templates) runs at least the test job; image build and publish
+    # (build-image job) restrict themselves via if: to main pushes, feat/* pushes, any tag push, and
+    # workflow_dispatch. Release: merge into feat/<name> then push, or git tag v0.2.0 && git push --tags.
+    # Release tiers are at the end of the build-image job: only main / tag / dispatch(PUSH=true) writes
+    # :latest and :upstream; feat/* writes only :<sha>.
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
@@ -46,17 +45,17 @@ on:
         default: false
         type: boolean
 
-# 并发:同一 ref 同一 workflow 同时只跑一个;新 push 自动取消旧 run。
+# Concurrency: at most one run per ref per workflow at a time; a new push cancels the old run automatically.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
   cancel-in-progress: true
 
-# 最小权限默认 contents:read;packages:write 仅在 build-image job 内升级。
+# Minimal default permissions contents:read; packages:write is elevated only inside the build-image job.
 permissions:
   contents: read
 
 jobs:
-  # 日常 CI:任何 push / PR / dispatch 都跑(无镜像构建,反馈快)。
+  # Daily CI: runs on any push / PR / dispatch (no image build, fast feedback).
   test:
     name: Test (go / deno / i18n / drift)
     runs-on: ubuntu-24.04
@@ -64,21 +63,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # 不把 GITHUB_TOKEN 持久化进工作区的 .git/config:本 workflow 没有任何
-          # 一步靠 .git/config 的 http.extraheader 取凭据(gh / podman-login /
-          # goreleaser 都从 env 显式取 token),默认的 persist-credentials=true
-          # 只是徒留一份在整个 job 生命周期内存活的凭据。本文件其余 checkout 同此。
+          # Do not persist GITHUB_TOKEN into the workspace's .git/config: no step in this workflow
+          # relies on .git/config's http.extraheader for credentials (gh / podman-login /
+          # goreleaser all take tokens explicitly from env), and the default persist-credentials=true
+          # only leaves a credential alive for the whole job lifetime. Other checkouts in this file follow.
           persist-credentials: false
-          # 主仓检出到 daedalus-core 子目录:go.mod 的 replace => ../daedalus-sdk
-          # 与 tests/deno 的相对引用经父目录解析到 workspace 下的兄弟仓;把主仓
-          # 检出到子目录是唯一不逃出 GITHUB_WORKSPACE 的合法布局。
+          # Check the main repo out into the daedalus-core subdir: go.mod's replace => ../daedalus-sdk
+          # and tests/deno's relative references resolve through the parent dir to the sibling repos in
+          # the workspace; checking it out into a subdir is the only legal layout that stays inside GITHUB_WORKSPACE.
           path: daedalus-core
 
       - name: Resolve cross-repo pins
-        # 版本唯一事实源 = files/scripts/cross-repo-pins.env,由 tests/ci/cross-repo-pin.sh
-        # 守门(go.mod / go.work.example / 本文件 / fetch-plugins.sh 四处理须与它一致)。
-        # 此前这里从 go.mod 提取版本并允许「占位版本 → 空 ref → SDK 默认分支」,
-        # 那条回退路径长期生效:构建实际吃的是 SDK main,同一个 commit 隔天重跑不同结果。
+        # Single source of truth for versions = files/scripts/cross-repo-pins.env, gated by
+        # tests/ci/cross-repo-pin.sh (go.mod / go.work.example / this file / fetch-plugins.sh must all match).
+        # This used to extract versions from go.mod and allow "placeholder version -> empty ref -> SDK default branch";
+        # that fallback stayed active: builds really consumed SDK main, so the same commit rebuilt differently the next day.
         id: cross-repo-pins
         shell: bash
         working-directory: daedalus-core
@@ -93,20 +92,21 @@ jobs:
           echo "SDK=v$SDK_VERSION plugins=v$PLUGINS_VERSION"
 
       - name: Secret scan gate (no gateway keys in tree)
-        # 树里不允许出现模型网关的 sk-gw- key,靶场证据里的 AI 客户端配置只允许留
-        # 脱敏值。2026-11-24 那批证据曾把 10 份 opencode.json 的 apiKey 与每轮
-        # Bearer 令牌连同提交进公开仓库;当前树已脱敏,但「脱敏靠人记得」不可靠。
-        # 放在 pins 解析之后、兄弟仓检出之前:这类泄漏是该秒级失败的,不该排到
-        # 十几分钟的 go / 实机腿后面才红。只扫已跟踪文件(历史与本地备忘不归它管)。
+        # No model-gateway sk-gw- keys may appear in the tree; AI client configs in serviced evidence may only
+        # keep redacted values. The 2026-11-24 evidence batch committed 10 opencode.json apiKeys plus per-round
+        # Bearer tokens into the public repo; the tree is redacted now, but "redaction depends on someone remembering"
+        # is unreliable. Placed after pins resolution and before sibling checkouts: leaks like this should
+        # fail within seconds, not turn red after 10+ minutes of go / real-machine legs. Scans tracked files only
+        # (history and local notes are out of scope).
         shell: bash
         working-directory: daedalus-core
         run: bash tests/ci/secret-scan.sh
 
       - name: Checkout daedalus-sdk (sibling, pinned tag)
-        # SDK 必须检出到 workspace 下的 daedalus-sdk 子目录,
-        # 与主仓 daedalus-core 子目录平级,使 go.mod 的 `replace => ../daedalus-sdk`
-        # 与 tests/deno 的 `../daedalus-sdk/...` 相对引用在 CI 中可解析。
-        # ref 来自 cross-repo-pins.env(无「空 ref 回退默认分支」这条路径)。
+        # The SDK must check out into the workspace's daedalus-sdk subdir,
+        # sibling to the main repo's daedalus-core subdir, so go.mod's `replace => ../daedalus-sdk`
+        # and tests/deno's `../daedalus-sdk/...` relative references resolve in CI.
+        # ref comes from cross-repo-pins.env (no "empty ref -> default branch" path).
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -115,11 +115,11 @@ jobs:
           ref: v${{ steps.cross-repo-pins.outputs.sdk_version }}
 
       - name: Checkout daedalus-plugins (sibling)
-        # SDK 的官方 manifest 跨仓校验读 `../../daedalus-plugins/<cap>/` 与
-        # `../../daedalus-core/plugin/copilot/`:从 SDK 包目录上溯两级正是本
-        # workspace 根,三仓平级检出即吃满。SDK 仓自己的 CI 里 Actions 不许
-        # checkout 逃出 GITHUB_WORKSPACE,那条测试在那边显式 skip,执行点在此。
-        # 走默认分支:manifest 唯一事实源就是插件仓源码,镜像里的 zip 是另一回事。
+        # The SDK's official-manifest cross-repo check reads `../../daedalus-plugins/<cap>/` and
+        # `../../daedalus-core/plugin/copilot/`: two levels up from the SDK package dir is this
+        # workspace root, which three sibling checkouts satisfy. In the SDK repo's own CI, Actions forbids
+        # checkout escaping GITHUB_WORKSPACE, so that test is explicitly skipped there; this is its execution point.
+        # Uses the default branch: the plugin repo source is the manifest source of truth; the in-image zip is separate.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -127,20 +127,20 @@ jobs:
           path: daedalus-plugins
 
       - name: Set Up Go Toolchain
-        # go.mod pins `go 1.25.0`;runner image 可能更老,显式 pin。
-        # setup-go 缓存 go.sum;vendor/ 不入库,首次构建走 module proxy。
-        # 主仓在 daedalus-core 子目录,缓存依赖文件路径须带前缀。
+        # go.mod pins `go 1.25.0`; the runner image may be older, so pin explicitly.
+        # setup-go caches go.sum; vendor/ is not committed, so the first build uses the module proxy.
+        # The main repo is in the daedalus-core subdir, so the cache dependency path needs the prefix.
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.26.x'
-          # 本 job 由 pull_request 触发 → 显式关掉 module cache。cache 按分支
-          # 作用域共享:基础分支能读到 PR 分支写入的条目(实测本仓已存在
-          # refs/pull/64/merge 写入的 setup-go 条目),那正是 cache 投毒的读侧。
+          # This job is triggered by pull_request -> explicitly disable the module cache. Cache is shared
+          # by branch scope: the base branch can read entries written by the PR branch (measured: this repo
+          # already has setup-go entries written by refs/pull/64/merge), which is the read side of cache poisoning.
           cache: false
           cache-dependency-path: daedalus-core/go.sum
 
       - name: Read pinned Deno version
-        # 版本来自与镜像同一份事实源(files/scripts/deno-version.env),CI 不再写浮动版本。
+        # The version comes from the same source of truth as the image (files/scripts/deno-version.env); CI no longer writes a floating version.
         id: deno-pin
         shell: bash
         working-directory: daedalus-core
@@ -152,14 +152,14 @@ jobs:
           echo "PINNED_DENO_VERSION=${DENO_VERSION}"
 
       - name: Set Up Deno Runtime
-        # copilot 测试套件 (tests/deno/) 由 deno 跑。
+        # The copilot test suite (tests/deno/) is run by deno.
         uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
         with:
           deno-version: ${{ steps.deno-pin.outputs.version }}
 
       - name: Set up just
-        # test job 的多个 gate(go-test / 后续 recipe)都用 just 编排;
-        # ubuntu-latest 默认不带 just,必须显式装。
+        # Several gates in the test job (go-test / later recipes) are orchestrated with just;
+        # ubuntu-latest does not ship just by default, so install it explicitly.
         shell: bash
         working-directory: daedalus-core
         run: |
@@ -170,9 +170,9 @@ jobs:
           timeout 60 just --version
 
       - name: Prepare justfile.local (gitignored stub for import)
-        # 主 justfile 加了 `import "justfile.local"`。本机私有 recipe 永不进库
-        # (.gitignore),但 CI clone 出来没有该文件 → just 解析期 fail,整条
-        # pipeline 挂掉。touch 一个空文件兜底:空 import 等价无操作。
+        # The main justfile has `import "justfile.local"`. Local private recipes never enter the repo
+        # (.gitignore), but a CI clone has no such file -> just parse fails and the whole
+        # pipeline breaks. touch an empty file as fallback: an empty import is a no-op.
         shell: bash
         working-directory: daedalus-core
         run: |
@@ -180,67 +180,67 @@ jobs:
           ls -la justfile.local
 
       - name: Go Test Gate
-        # Go 全量单元测试(含 controller/tx 契约缝测试)。
+        # Full Go unit tests (including controller/tx contract-seam tests).
         shell: bash
         working-directory: daedalus-core
         run: just go-test
 
       - name: systemd unit static gate
-        # 单元从未被真实 systemd 解析是所有接线漂移的共因。本门禁零成本:
-        # 不构建镜像,只跑 systemd-analyze 的解析级检查(见脚本头注释)。
+        # Units never parsed by real systemd are the common cause of wiring drift. This gate costs nothing:
+        # no image build, just systemd-analyze's parse-level check (see the script header).
         shell: bash
         working-directory: daedalus-core
         run: just verify-units
 
       - name: Deno runtime pin gate
-        # 运行时版本 / sha256 / 支持窗口三分量的一致性门禁。支持窗口过期时本步会红,
-        # 把「2027-01-31 之后没人记得重裁决」变成一次构建失败。
+        # Consistency gate for the three runtime pin components: version / sha256 / support window. It turns red
+        # when the support window expires, turning "nobody remembers to re-decide after 2027-01-31" into a build failure.
         shell: bash
         working-directory: daedalus-core
         run: just verify-deno-pin
 
       - name: cross-repo pin gate
-        # SDK / plugins 的版本只有一个事实源(files/scripts/cross-repo-pins.env),
-        # go.mod / go.work.example / build.yml / fetch-plugins.sh 四处都要与它一致,
-        # 且都不许回落到「默认分支 / latest」。此前这条边是浮动的,镜像不可复现。
+        # The SDK / plugins versions have one source of truth (files/scripts/cross-repo-pins.env);
+        # go.mod / go.work.example / build.yml / fetch-plugins.sh must all match it,
+        # and none may fall back to "default branch / latest". This edge used to float, making images non-reproducible.
         shell: bash
         working-directory: daedalus-core
         run: just verify-pins
 
       - name: plugin inventory gate
-        # 四份插件清单(76 CAPS / 插件单元 / 插件 manifest / plugins release 供料)必须相等。
-        # 缺一份就等于「有 manifest 没二进制」的插件会随镜像交付(core#53)。
+        # The four plugin inventories (76 CAPS / plugin units / plugin manifests / plugins release supply) must be equal.
+        # A missing one means plugins with "manifest but no binary" ship in the image (core#53).
         shell: bash
         working-directory: daedalus-core
         run: just verify-inventory
 
       - name: Official manifest cross-repo gate
-        # SDK 的 TestValidate_OfficialPluginManifests 在 SDK 仓 CI 里因缺兄弟仓
-        # 显式 skip,这里是它唯一的真实执行点:校验 9 个能力插件与 copilot 共
-        # 10 个官方 manifest 全部通过 C1 schema(api_version/license/maintainer
-        # 齐备;copilot 保留老字符串 runtime 形态)。
-        # 只跑这一条,避免把 SDK 全量测试在 core CI 重复一遍(SDK 自己的 CI 覆盖其余)。
+        # SDK's TestValidate_OfficialPluginManifests is explicitly skipped in the SDK repo's CI for lack of sibling repos;
+        # this is its only real execution point: validates 9 capability plugins + copilot = 10 official
+        # manifests all through the C1 schema (api_version/license/maintainer present;
+        # copilot keeps the legacy string runtime form).
+        # Runs only this test, avoiding duplicating the full SDK suite in core CI (the SDK's own CI covers the rest).
         shell: bash
         working-directory: daedalus-sdk
         run: go test ./plugin/ -run TestValidate_OfficialPluginManifests -count=1
 
       - name: Build Core Binaries (Go)
-        # Deno 套件的磁盘断言(audit.test.ts getAuditBinary / exec.test.ts tx 默认
-        # 解析)要求仓库构建产物 bin/daedalus-{audit,tx} 真实存在——测试注释即写明
-        # 前置 "CI 先 just go-build"。
-        # go-test 只编译不产出,故在 Deno 门前补这一步(bin/ 为 gitignored 构建产物,
-        # 与 build-image job 同款)。
+        # The Deno suite's disk assertions (audit.test.ts getAuditBinary / exec.test.ts tx default
+        # resolution) require the repo build products bin/daedalus-{audit,tx} to really exist -- the test comments state
+        # the prerequisite "CI first runs just go-build".
+        # go-test only compiles, it produces no binaries, so add this step before the Deno gate (bin/ is gitignored,
+        # same as the build-image job).
         shell: bash
         working-directory: daedalus-core
         run: just go-build
 
       - name: Materialize Install State (plugin-pack)
-        # exec.test.ts 的磁盘断言要求 files/system/usr/local/bin/daedalus-shell 真实
-        # 存在。core 拆仓后不自产 shell(主源在 ../daedalus-plugins/shell),且该落位是
-        # just plugin-pack 构建产物、不入库,故在此现构落位。
-        # 必须走 recipe 而非内联 go build:插件仓各 cap 的 `replace => ../daedalus-sdk`
-        # 只在插件仓自身 workspace 成立,三仓平级布局要靠 plugin-pack 内建的临时软链桥
-        # (trap EXIT 清理),该逻辑单一事实源在 justfile,不在 workflow 里复制。
+        # exec.test.ts's disk assertion requires files/system/usr/local/bin/daedalus-shell to really
+        # exist. After the repo split core does not build shell itself (main source in ../daedalus-plugins/shell), and that
+        # location is produced by just plugin-pack, not committed, so build and place it here.
+        # Must go through the recipe, not inline go build: each plugin repo cap's `replace => ../daedalus-sdk`
+        # only holds in the plugin repo's own workspace; the three-sibling layout relies on plugin-pack's built-in temp symlink bridge
+        # (cleaned up by trap EXIT); that logic's single source of truth is the justfile, not copied into the workflow.
         shell: bash
         working-directory: daedalus-core
         run: |
@@ -248,23 +248,23 @@ jobs:
           test -x files/system/usr/local/bin/daedalus-shell
 
       - name: Deno Test Suite
-        # copilot 测试套件(含 shellpolicy_contract 跨语言契约,读 ../daedalus-sdk)。
+        # Copilot test suite (incl. the shellpolicy_contract cross-language contract, reads ../daedalus-sdk).
         shell: bash
         working-directory: daedalus-core
         run: deno test --allow-all tests/deno/
 
       - name: i18n Keys Gate
-        # i18n 键集门禁:en↔zh 对称 + t() 字面量双 locale 存在性。
+        # i18n key-set gate: en<->zh symmetry + t() literals existing in both locales.
         shell: bash
         working-directory: daedalus-core
         run: bash tests/deno/i18n_keys.test.sh
 
       - name: copilot install-state reproducibility gate
-        # 安装态 files/system/opt/daedalus/plugins/daedalus.copilot/ 已
-        # 加进 .gitignore,本地开发者无需 commit。CI 这里验证 pack 脚本
-        # **幂等性** —— 跑两次产出的安装态 sha256 必须一致(说明产物可
-        # 重现 + 源码状态未漏 re-pack)。原「git status 漂移」门被设计成
-        # 强制 commit 构建产物(违背 12-factor),本 gate 取代之。
+        # The installed state files/system/opt/daedalus/plugins/daedalus.copilot/ is
+        # in .gitignore, so local devs need not commit it. CI verifies the pack script's
+        # **idempotency** here -- the installed-state sha256 from two runs must match (artifact
+        # reproducible + source state did not miss a re-pack). The old "git status drift" gate was designed to
+        # force committing build artifacts (against 12-factor); this gate replaces it.
         shell: bash
         working-directory: daedalus-core
         run: |
@@ -292,8 +292,8 @@ jobs:
           echo "OK: copilot install state is reproducible (sha256=$FIRST)"
 
       - name: testdata drift gate (production policy.toml ↔ SDK testdata)
-        # 生产 policy.toml 与 SDK 的 testdata 副本必须
-        # 一致,否则 SDK 的 3 点漂移测试校验的是过期副本。不一致即 fail。
+        # Production policy.toml and the SDK testdata copy must be
+        # identical, otherwise the SDK's 3-point drift test validates a stale copy. Any mismatch fails.
         shell: bash
         working-directory: daedalus-core
         run: |
@@ -301,15 +301,15 @@ jobs:
           echo "OK: 生产 policy.toml 与 SDK testdata 一致"
 
       - name: Real-machine verifier preflight
-        # 钉住 runner 仍满足 x86-64-v3(AlmaLinux 10 glibc 硬要求)。GitHub 标准 runner 无
-        # /dev/kvm,故只降级 KVM 一项;引导验证腿仍在真机跑(bootc-verify.sh 无参数模式)。
+        # Pin that the runner still satisfies x86-64-v3 (AlmaLinux 10 glibc hard requirement). GitHub standard runners have no
+        # /dev/kvm, so only KVM is downgraded; the boot verification leg still runs on real machines (bootc-verify.sh no-arg mode).
         shell: bash
         working-directory: daedalus-core
         run: bash tests/real-machine/bootc-verify.sh --only-preflight --no-kvm
 
       - name: Checkout daedalus-agent (sibling)
-        # 第四个兄弟仓:仅下方的 workflow 凭据不变式守门需要它(该守门要读四仓的
-        # workflow 文件,而只有本 job 同时检出四个仓 —— 同 policy.toml drift 守门的选址理由)。
+        # Fourth sibling repo: needed only by the workflow credential-invariant gate below (that gate reads all four
+        # repos' workflow files, and only this job checks out all four -- same siting reason as the policy.toml drift gate).
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -317,15 +317,15 @@ jobs:
           path: daedalus-agent
 
       - name: CI gate selftests (script self-checks)
-        # 门禁脚本自身的逻辑也要被验证:否则「改断言」这一步不可验证,脚本退化
-        # (少跑一条断言、判定函数变瞎)不会被任何东西发现。
-        # workflow-hygiene.sh 的 selftest 在它自己的步骤里跑(与真实扫描同处)。
-        # release-promote-test.sh 把两条发布腿的 run 块抽出来用假 gh 驱动 —— 那些腿
-        # 只在出货档触发,不在这里守的话就只能等下一次真出货才发现退化。
-        # plugin-install-mode.sh 是插件安装态目录位的门禁(装不进普通用户就读不到
-        # manifest → 宿主判 degraded):selftest 验判定逻辑,真跑验打包产物的 mode。
-        # 端口守卫的自检也在这里:端口冲突一旦退化成「静默放行」或「当成引导失败」,
-        # 共享宿主上的环境冲突又会被误判成产物缺陷,而那正是这条门禁要消灭的假红。
+        # The gate scripts' own logic must be verified too: otherwise "change an assertion" is unverifiable and script
+        # degradation (skipping an assertion, a blind decision function) goes unnoticed.
+        # workflow-hygiene.sh's selftest runs in its own step (alongside the real scan).
+        # release-promote-test.sh extracts the two release legs' run blocks and drives them with a fake gh -- those legs
+        # only trigger on the shipping tier, so without guarding here degradation is only found at the next real release.
+        # plugin-install-mode.sh gates the plugin installed-state dir mode (a dir ordinary users cannot read makes the
+        # manifest unreadable -> host marks degraded): selftest checks the decision logic, the real run checks the packed artifact's mode.
+        # The port guard's selftest is here too: once a port conflict degrades to "silently allow" or "treat as boot failure",
+        # environment conflicts on a shared host get misjudged as artifact defects, which is the false red this gate kills.
         shell: bash
         working-directory: daedalus-core
         run: |
@@ -395,34 +395,34 @@ jobs:
           bash tests/ci/structure-hygiene.sh
 
       - name: Workflow hygiene gate (cross-repo credential invariants)
-        # 四仓 workflow 的 persist-credentials / cache / SHA 钉版不变式集中在此守门:
-        # 只有本 job 同时检出四个兄弟仓(同 policy.toml drift 守门的选址理由)。
-        # 注意 SDK 的检出 ref:go.mod 是占位版本(v0.0.0)时为空 → 扫 SDK 默认分支;
-        # 一旦 go.mod 钉了真实 SDK 版本,本门禁扫的就是**那个 tag 的** workflow 内容,
-        # 即"绿"意味着"该 tag 合规"而非"SDK main 合规"。
+        # The four repos' workflow persist-credentials / cache / SHA pin invariants are gated here:
+        # only this job checks out all four sibling repos (same siting reason as the policy.toml drift gate).
+        # Note the SDK checkout ref: when go.mod has a placeholder version (v0.0.0) it is empty -> scans the SDK default branch;
+        # once go.mod pins a real SDK version, this gate scans **that tag's** workflow content,
+        # i.e. "green" means "that tag complies", not "SDK main complies".
         shell: bash
         working-directory: daedalus-core
         run: |
           bash tests/ci/workflow-hygiene.sh --selftest
           bash tests/ci/workflow-hygiene.sh
 
-  # 镜像构建与发布:main 分支 / feat/* 分支 / 任何 tag / workflow_dispatch 才跑。
-  # 依赖 test 通过;PR 与普通分支 push 不到此处,反馈快。
-  # main 纳入的意义:PR 上的绿是合并前分支头的绿,合并后的组合此前从未被真正构建成
-  # 镜像(2026-10-21 靠手动 dispatch 才验到 #48+#49 的合并态)。
-  # 跨仓集成:daedalus-plugins 的 release zip 在此 job 内联下载,解压到镜像树
-  # 安装态后 `just build` 构建镜像。
+  # Image build and publish: runs only on main / feat/* branches / any tag / workflow_dispatch.
+  # Depends on test passing; PRs and ordinary branch pushes do not reach here, so feedback is fast.
+  # Why main is included: a green on a PR is the branch head before merge; the merged combination was never actually
+  # built into an image (2026-10-21 only a manual dispatch verified the merged state of #48+#49).
+  # Cross-repo integration: daedalus-plugins release zips are downloaded inline in this job, unpacked into the image-tree
+  # installed state, then `just build` builds the image.
   build-image:
     name: Build & Publish Daedalus Image
     runs-on: ubuntu-24.04
     needs: test
     if: ${{ github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feat/') || startsWith(github.ref, 'refs/tags/') }}
-    # 升级 packages:write 权限(仅本 job 需要;ghcr.io 推送)。
+    # Elevate packages:write permission (only this job needs it; ghcr.io push).
     permissions:
       contents: read
       packages: write
-    # 本次推上去的 manifest digest:实机腿用它做零网络的强校验(不必问 registry,
-    # 也不会被「registry 还没生效」骗过)。
+    # The manifest digest pushed by this run: the real-machine legs use it for network-free strong verification (no registry
+    # query, and not fooled by "the registry has not caught up yet").
     outputs:
       image_digest: ${{ steps.push.outputs.digest }}
     strategy:
@@ -434,11 +434,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # 同 test job:主仓检出到 daedalus-core 子目录,不逃出 GITHUB_WORKSPACE。
+          # Same as the test job: check the main repo out into the daedalus-core subdir, not escaping GITHUB_WORKSPACE.
           path: daedalus-core
 
       - name: Resolve cross-repo pins
-        # 同 test job:版本唯一事实源 = files/scripts/cross-repo-pins.env。
+        # Same as the test job: single source of truth for versions = files/scripts/cross-repo-pins.env.
         id: cross-repo-pins
         shell: bash
         working-directory: daedalus-core
@@ -453,8 +453,8 @@ jobs:
           echo "SDK=v$SDK_VERSION plugins=v$PLUGINS_VERSION"
 
       - name: Checkout daedalus-sdk (sibling, pinned tag)
-        # 同 test job:SDK 检出到 workspace 下的 daedalus-sdk 子目录,ref 取自
-        # cross-repo-pins.env;不存在「空 ref 回退默认分支」。
+        # Same as the test job: the SDK checks out into the workspace's daedalus-sdk subdir, ref from
+        # cross-repo-pins.env; there is no "empty ref -> default branch" fallback.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -479,18 +479,18 @@ jobs:
               cross-arch build unsupported"
 
       - name: Set Up Go Toolchain
-        # 主仓在 daedalus-core 子目录,缓存依赖文件路径须带前缀。
+        # The main repo is in the daedalus-core subdir, so the cache dependency path needs the prefix.
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.26.x'
-          # 同 test job:本文件的 workflow 由 pull_request 触发,故文件内所有
-          # setup-go 一律 cache: false(见 test job 处的说明)。
+          # Same as the test job: this workflow file is triggered by pull_request, so every
+          # setup-go in it uses cache: false (see the note in the test job).
           cache: false
           cache-dependency-path: daedalus-core/go.sum
 
       - name: Prepare justfile.local (gitignored stub for import)
-        # 同 test job:CI clone 出来没有 justfile.local,just 解析会 fail。
-        # 必须先于第一个 `just` 调用(下方 Build Core Binaries)执行。
+        # Same as the test job: a CI clone has no justfile.local and just parse fails.
+        # Must run before the first `just` call (Build Core Binaries below).
         shell: bash
         working-directory: daedalus-core
         run: |
@@ -498,21 +498,21 @@ jobs:
           ls -la justfile.local
 
       - name: Build Core Binaries (Go)
-        # 构建 core 仓全部 Go 静态二进制到 bin/(拆仓后 ./cmd/... 仅 5 个:
+        # Build all of core's Go static binaries into bin/ (after the repo split ./cmd/... has only 5:
         # daedalus-host / daedalus-audit / daedalus-tx / daedalus-smoke /
-        # daedalus-plugin-pack;shell/service 主源在 daedalus-plugins 仓)。
+        # daedalus-plugin-pack; the shell/service main sources live in the daedalus-plugins repo).
         shell: bash
         working-directory: daedalus-core
         run: just go-build
 
       - name: Download plugin zips from daedalus-plugins release
-        # 镜像构建 job 内联 plugin zip 下载(跨仓集成)。
-        # daedalus-plugins 仓 release 出 11 个 *.plugin.zip(fs/shell/pkg/sysinfo/
-        # service/blueprint/dupe/diskclean/organize/trace/proc)。gh 在 runner 预装,
-        # 但 **必须显式给 GH_TOKEN**:GITHUB_TOKEN 不会自动进步骤环境,匿名调用会撞
-        # 共享出口 IP 的 60 次/小时限额(run 43474365258 的 403 就是这么来的)。
-        # fetch-plugins.sh 只做本地等价兜底,不重复描述本 workflow 步骤。
-        # 下载目录用绝对路径 /tmp,不受 cwd 影响。
+        # Inline plugin zip download in the image build job (cross-repo integration).
+        # The daedalus-plugins release ships 11 *.plugin.zip (fs/shell/pkg/sysinfo/
+        # service/blueprint/dupe/diskclean/organize/trace/proc). gh is preinstalled on the runner,
+        # but **GH_TOKEN must be passed explicitly**: GITHUB_TOKEN does not enter the step environment automatically, and
+        # anonymous calls hit the shared egress IP's 60/hour limit (run 43474365258's 403 came from this).
+        # fetch-plugins.sh is only the local-equivalent fallback; this workflow step is not described again there.
+        # The download dir uses the absolute path /tmp, independent of cwd.
         shell: bash
         working-directory: daedalus-core
         env:
@@ -526,9 +526,9 @@ jobs:
           ls -la /tmp/plugins-release/
 
       - name: Unpack plugin zips into image tree install state
-        # 解压即校验(daedalus-plugin-pack -verify --keep):任一 checksum 不符
-        # 拒绝安装(fail-closed)。安装态落 files/system/opt/daedalus/plugins/,
-        # 经 just build 的 sync 腿同步进镜像 /opt/daedalus/plugins。
+        # Verify on extract (daedalus-plugin-pack -verify --keep): any checksum mismatch
+        # refuses the install (fail-closed). The installed state lands in files/system/opt/daedalus/plugins/,
+        # synced into the image /opt/daedalus/plugins by just build's sync leg.
         shell: bash
         working-directory: daedalus-core
         run: |
@@ -542,15 +542,15 @@ jobs:
           done
 
       - name: Install core binaries to image tree
-        # files/system/usr/local/bin/ 下的 daedalus-{host,audit,tx,smoke,shell,service}
-        # 全是 just plugin-pack 构建产物、不入库,故 CI 在此自行落位:host/audit/tx/smoke
-        # 取 core 新鲜构建产物;shell/service 取上方 release zip 解包态(files/system/opt/
-        # daedalus/plugins/daedalus.{shell,service}/bin/),与插件安装态逐字节同源。
-        # 76-daedalus-plugin-gen.sh 与 copilot wrapper 的 deno --allow-run 放行路径、
-        # 以及镜像内以字面路径直启的 QA 链路都依赖这些位置,缺失即 fail-closed。
+        # Everything under files/system/usr/local/bin/ (daedalus-{host,audit,tx,smoke,shell,service})
+        # is a just plugin-pack build product and not committed, so CI places them here: host/audit/tx/smoke
+        # come from core's fresh build; shell/service come from the unpacked release zips (files/system/opt/
+        # daedalus/plugins/daedalus.{shell,service}/bin/), byte-identical to the plugin installed state.
+        # 76-daedalus-plugin-gen.sh, the copilot wrapper's deno --allow-run allowlist, and QA paths that
+        # start by literal in-image path all depend on these locations; missing = fail-closed.
         #
-        # smoke 是 QA 链路专用(镜像内端到端自检),**不参与** systemd 单元渲染 ——
-        # 76-daedalus-plugin-gen.sh 只认插件 manifest 里声明的 capability 二进制。
+        # smoke is QA-only (in-image end-to-end self-check) and **does not take part** in systemd unit rendering --
+        # 76-daedalus-plugin-gen.sh only recognises capability binaries declared in plugin manifests.
         shell: bash
         working-directory: daedalus-core
         run: |
@@ -568,67 +568,67 @@ jobs:
           done
 
       - name: Build Daedalus Container Image
-        # just build = sync(scripts/sync-daedalus.sh 把 files/ 同步进 base_image
-        # vendor 树,CI 上从 AlmaLinux/atomic-desktop 浅克隆 bootstrap)+ podman build。
-        # 镜像内 76-daedalus-plugin-gen.sh 从安装态渲染 systemd ExecStart 并自校验。
-        # DAEDALUS_FETCH_ZIP_DIR:上方步骤已把 release zip 下到 /tmp/plugins-release,
-        # fetch-plugins 腿经 --local-zip-dir 复用(gh download 拒覆盖同名文件),
-        # 解压即校验语义不变。
+        # just build = sync (scripts/sync-daedalus.sh syncs files/ into the base_image
+        # vendor tree, shallow-cloned from AlmaLinux/atomic-desktop on CI) + podman build.
+        # Inside the image 76-daedalus-plugin-gen.sh renders systemd ExecStart from the installed state and self-checks.
+        # DAEDALUS_FETCH_ZIP_DIR: the step above already downloaded the release zips to /tmp/plugins-release,
+        # and the fetch-plugins leg reuses them via --local-zip-dir (gh download refuses to overwrite same-name files);
+        # verify-on-extract semantics unchanged.
         shell: bash
         working-directory: daedalus-core
         env:
           DAEDALUS_FETCH_ZIP_DIR: /tmp/plugins-release
-          # ⚠ 公开 alpha 试用账号(故意写死,不是 secret):出货档(main / tag /
-          # dispatch+PUSH)注入 daedalus/daedalus,让拿到 qcow2/ISO 的人开箱能登录
-          # 看到产品,而不是停在 login: 提示符前什么也做不了。
+          # WARNING: public alpha trial account (deliberately hardcoded, not a secret): the shipping tier (main / tag /
+          # dispatch+PUSH) injects daedalus/daedalus so whoever gets the qcow2/ISO can log in out of the box
+          # and see the product instead of being stuck at the login: prompt.
           #
-          # 只适合本机 / 内网 / 用完即弃的玩具 VM。**绝不要把这份镜像暴露到公网**:
-          # 该账号有 NOPASSWD sudo,且 78-dev-user.sh 会把 root 口令设成同一个值。
-          # 这个账号是产品验收入口,不是远程登录方案。
+          # Suitable only for local / intranet / throwaway toy VMs. **Never expose this image to the public internet**:
+          # that account has NOPASSWD sudo, and 78-dev-user.sh sets the root password to the same value.
+          # The account is a product acceptance entry point, not a remote login solution.
           #
-          # 怎么改:改下面两个字面量并重跑出货构建(旧 Release 的产物不会变);
-          # 不想带账号:把两行都置空 —— feat/* 与纯构建(dispatch+PUSH=false)
-          # 本来就不注入,免得未合并分支的 :<sha> 镜像也带 sudo 账号。
+          # How to change: edit the two literals below and rerun the shipping build (old Release artifacts do not change);
+          # No account wanted: blank both lines -- feat/* and pure builds (dispatch+PUSH=false)
+          # never inject them anyway, so an unmerged branch's :<sha> image does not carry a sudo account.
           DAEDALUS_DEV_USER: ${{ ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && inputs.PUSH)) && 'daedalus' || '' }}
           DAEDALUS_DEV_PASS: ${{ ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && inputs.PUSH)) && 'daedalus' || '' }}
         run: just build
 
       - name: Verify plugin inventory in image
-        # 镜像里的插件清单必须**恰好**是「CAPS + copilot」且无 degraded —— 「有 manifest
-        # 没二进制」的插件在这一步暴露(core#53 的原始形态)。期望集合从 76 脚本的 CAPS
-        # 派生(不写死数量/名单);list 输出的解析与比对在脚本内,自带 --selftest。
+        # The plugin inventory in the image must be **exactly** "CAPS + copilot" with no degraded -- plugins with
+        # "manifest but no binary" surface here (the original core#53 shape). The expected set is derived from CAPS in
+        # the 76 script (no hardcoded count/list); list output parsing and comparison live in the script, with --selftest.
         shell: bash
         working-directory: daedalus-core
         run: ./tests/build/plugin-inventory-image.sh
 
       - name: Verify Image Zero-Residue
-        # 断言镜像 /opt 内无 Python 源码/字节码、__pycache__、Deno 测试文件、
-        # Go 模块/依赖残留。任一新布局构建产物泄漏进 rootfs 即 exit 1。
+        # Assert the image /opt holds no Python source/bytecode, __pycache__, Deno test files, or
+        # Go module/dependency residue. Any build product of the new layout leaking into rootfs exits 1.
         shell: bash
         working-directory: daedalus-core
         run: |
           podman run --rm localhost/daedalus-os:latest sh -c 'test -z "$(find /opt -name "*.py" -o -name "*.pyc" -o -name "__pycache__" -o -name "*.test.ts" -o -name "go.mod" -o -type d -name vendor 2>/dev/null)"' || { echo "ERROR: residue found in image /opt"; exit 1; }
 
       - name: Verify Image Bootc Lint And Variant
-        # 构建期 lint 在 Containerfile 末尾(`RUN bootc container lint`);本步是最终态
-        # 复验:从「以该镜像起一个容器」的视角再跑一次 lint,并补上构建期没验的两项 ——
-        # /etc/os-release 的 VARIANT=headless 标记(daedalus-host rescue 与
-        # headless-variant.sh 共同依赖的契约)与宿主 CLI 的可执行性。
-        # 二者不重复的原因:构建期 lint 判的是**构建过程**里的镜像(它一挂,`just build`
-        # 就挂,连本步都到不了);本步判的是**CI 即将推送的那一盘**,且独立于构建腿 ——
-        # 失败时「镜像在运行时起不来」这件事归本步名下,而不是埋进 build 日志里。
-        # 此前本步是两条 `podman run … || true` + 一句 echo,恒绿且什么也没判定
-        # (core#60 假绿清单之一)。
+        # The build-time lint lives at the end of the Containerfile (`RUN bootc container lint`); this step is the
+        # final-state recheck: it runs the lint again from the view of "start a container from this image" and adds the
+        # two things the build did not verify -- the VARIANT=headless marker in /etc/os-release (the contract
+        # daedalus-host rescue and headless-variant.sh both depend on) and the host CLI's executability.
+        # Why they do not overlap: the build-time lint judges the image **during the build** (if it fails, `just build`
+        # fails and this step is never reached); this step judges **the image CI is about to push**, independently of the build leg --
+        # so "the image does not start at runtime" is attributed to this step instead of being buried in the build log.
+        # This step used to be two `podman run … || true` plus an echo: always green and asserting nothing
+        # (one of the core#60 false-green items).
         shell: bash
         working-directory: daedalus-core
         run: ./tests/build/image-lint.sh localhost/daedalus-os:latest
 
       - name: Headless deployment probes (systemd-in-container)
-        # 在真容器里跑 A–F 行为探针:镜像能不能起 systemd、控制器能不能动、
-        # 审计链在不在、smoke 过不过。此前整条产线只验「镜像构建成功」,
-        # 从不验「镜像起不来」——本步把后者变成门禁。
-        # x86-64-v3 前置:镜像内 glibc 硬性要求;runner CPU 不满足时**响亮失败**,
-        # 绝不静默跳过(跳过 = 假绿,正是本仓要消灭的形态)。
+        # Run the A-F behaviour probes in a real container: does the image start systemd, does the controller act,
+        # is the audit chain there, does smoke pass. The whole pipeline used to verify only "the image builds",
+        # never "the image starts" -- this step turns the latter into a gate.
+        # x86-64-v3 prerequisite: a hard glibc requirement inside the image; when the runner CPU lacks it, **fail loudly**,
+        # never skip silently (skipping = false green, exactly the shape this repo wants to eliminate).
         shell: bash
         working-directory: daedalus-core
         env:
@@ -642,13 +642,13 @@ jobs:
           [ -z "$missing" ] || { echo "ERROR: runner CPU 不支持 x86-64-v3,缺:$missing"; exit 1; }
           bash tests/deploy/headless-test.sh localhost/daedalus-os:latest
 
-      # ---- 发布:OCI 镜像 → ghcr.io (bootc 原生分发形态),按 ref 分两档 ----
-      #   :<sha>          —— 每次成功构建都推(build-qcow2 按它取本 run 的镜像);
-      #   :latest/:upstream —— 只有 main / tag / dispatch(PUSH=true) 才写。
-      # job 级 if: 已限定到 main / feat/* / tag / workflow_dispatch;此处再过滤
-      # workflow_dispatch.PUSH=false 的纯构建(只构建+验证不推)场景。
+      # ---- Publish: OCI image -> ghcr.io (bootc's native distribution form), two tiers by ref ----
+      #   :<sha>          -- pushed on every successful build (build-qcow2 fetches this run's image by it);
+      #   :latest/:upstream -- written only for main / tag / dispatch(PUSH=true).
+      # The job-level if: already restricts to main / feat/* / tag / workflow_dispatch; here we filter out
+      # the pure-build case of workflow_dispatch.PUSH=false (build + verify, no push).
       - name: Log in to ghcr.io
-        # GITHUB_TOKEN 自动注入,无需手动 secret
+        # GITHUB_TOKEN is injected automatically, no manual secret needed
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.PUSH }}
         uses: redhat-actions/podman-login@50c2d9a331bb67c8fdab99b86455fad05e2e3252 # v2.0
         with:
@@ -682,9 +682,9 @@ jobs:
           echo "digest=$(cat "$RUNNER_TEMP/pushed.digest")" >> "$GITHUB_OUTPUT"
 
       - name: Promote image to :latest and :upstream
-        # 出货档:main 与 tag 是既成事实,dispatch 需显式 PUSH=true(input 默认 false)。
-        # feat/* 分支 push 在此判为 false → 只留 :<sha>,未合并的分支不再能改写
-        # "最新镜像"(:latest / :upstream 原先被 feat/* 每次 push 覆盖)。
+        # Shipping tier: main and tag are facts, dispatch needs explicit PUSH=true (input defaults to false).
+        # feat/* branch pushes evaluate false here -> only :<sha> remains, so an unmerged branch can no longer
+        # overwrite the "latest image" (:latest / :upstream used to be overwritten by every feat/* push).
         if: ${{ (github.event_name != 'workflow_dispatch' || inputs.PUSH) && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') }}
         shell: bash
         working-directory: daedalus-core
@@ -703,42 +703,42 @@ jobs:
           echo "Promoted: ${IMAGE}:latest + ${IMAGE}:upstream"
 
 
-  # 独立 job:qcow2 是交付产物,不是合并门。上游 bootc-image-builder 在 2026-10 中旬
-  # 重建(源码迁到 osbuild/image-builder,镜像改为 CS10 image-builder RPM 封装),
-  # 本 job 跟 :latest,当前挂在 builder 内部 osbuild 挂载 —— 见 issue #50。
-  # 它挂掉只红自己,不阻断上面的镜像构建 + lint + 发布腿。
+  # Standalone job: qcow2 is a deliverable, not a merge gate. Upstream bootc-image-builder was rebuilt in
+  # mid-October 2026 (source moved to osbuild/image-builder, the image became a CS10 image-builder RPM wrapper),
+  # this job tracks :latest and currently hits an osbuild mount failure inside the builder -- see issue #50.
+  # Its failure turns only itself red and does not block the image build + lint + publish legs above.
   build-qcow2:
     name: Build qcow2 disk image (bootc-image-builder)
-    # ★ 钉死 ubuntu-24.04,不用 ubuntu-latest(见 issue #50)。
+    # PIN ubuntu-24.04, do not use ubuntu-latest (see issue #50).
     #
-    # 起因:`ubuntu-latest` 在 2026-10 中下旬从 24.04 漂到了 26.04(runner image
-    # 20261012.163.1),同一窗口内 osbuild 在 builder 容器里的嵌套挂载开始被拒:
+    # Cause: `ubuntu-latest` drifted from 24.04 to 26.04 in mid/late October 2026 (runner image
+    # 20261012.163.1), and in the same window osbuild's nested mounts inside the builder container started being denied:
     #   RuntimeError: mount: /run/osbuild/containers/storage: permission denied (code 32)
-    # code 32 是 EPERM 而非 EACCES,配合前面那串
+    # code 32 is EPERM, not EACCES, and together with the earlier
     #   fchownat() of /var/log/{wtmp,btmp,lastlog} failed: Operation not permitted
-    # 全是宿主侧拦截,与 daedalus-os 镜像内容无关 —— `--privileged` 没能豁免。
+    # it is all host-side interception, unrelated to the daedalus-os image content -- `--privileged` did not exempt it.
     #
-    # 用 `ubuntu-latest` 意味着 CI 行为随 GitHub 的发布节奏漂移,踩坑时无从追溯。
-    # 24.04 是 LTS,生命周期长于本项目,故钉版本而非追latest。
-    # 升级 runner 时需回归 build-qcow2 这条腿。
+    # Using `ubuntu-latest` means CI behaviour drifts with GitHub's release cadence and is untraceable when it breaks.
+    # 24.04 is an LTS whose lifetime outlasts this project, so pin the version instead of chasing latest.
+    # Upgrading the runner requires regression-testing the build-qcow2 leg.
     runs-on: ubuntu-24.04
     needs: build-image
-    # 只在"确实要出货"的场景跑:main push、tag push,或手动 dispatch 且 PUSH=true。
-    # 排除 pull_request 与 feat/* 分支 push —— 出货腿红点不该被当成 PR 的合并门。
-    # 该腿曾有宿主侧拦截的历史失败(runner 漂移),已由钉 ubuntu-24.04 修掉。
+    # Runs only when actually shipping: main push, tag push, or manual dispatch with PUSH=true.
+    # Excludes pull_request and feat/* branch pushes -- a red shipping leg must not become a PR merge gate.
+    # This leg had historical host-side interception failures (runner drift), fixed by pinning ubuntu-24.04.
     if: ${{ !cancelled() && needs.build-image.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.PUSH) || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
-    # contents:write 只为末尾的「晋级到 Release」那一步(gh release create/upload
-    # 走 GITHUB_TOKEN)。本 job 跑在 GitHub 托管的 ubuntu-24.04 上、不执行仓库脚本
-    # 之外的任何自带代码,故提权面就是这条腿自己;绝不下放到 workflow 级 ——
-    # 其余 job 与 PR 触发路径都只需 read。
+    # contents:write is only for the final "promote to Release" step (gh release create/upload
+    # via GITHUB_TOKEN). This job runs on GitHub-hosted ubuntu-24.04 and executes no code of its own beyond the repo's
+    # scripts, so the elevation surface is this leg alone; never lower it to workflow level --
+    # the other jobs and PR trigger paths only need read.
     permissions:
       contents: write
       packages: read
     steps:
       - name: Checkout repository
-        # 晋级步骤要用 scripts/release-asset-name.sh(资产命名规则的单一事实源)
-        # 并用 git 解出本次 commit 的短 sha,故本 job 也必须检出仓库。
-        # 布局同其它 job:检出到 daedalus-core 子目录,不逃出 GITHUB_WORKSPACE。
+        # The promote step uses scripts/release-asset-name.sh (the single source of truth for asset naming)
+        # and resolves this commit's short sha with git, so this job must check out the repo too.
+        # Same layout as the other jobs: check out into the daedalus-core subdir, not escaping GITHUB_WORKSPACE.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -759,7 +759,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Pull image for this commit
-        # 按 <sha> tag 取本 run 刚推的镜像,省掉跨 job 的 OCI archive 大文件手递。
+        # Fetch this run's freshly pushed image by its <sha> tag, avoiding hand-carrying a large OCI archive across jobs.
         shell: bash
         env:
           OWNER_LOWER: ${{ github.repository_owner }}
@@ -769,9 +769,9 @@ jobs:
           podman tag "${IMAGE}:${{ github.sha }}" localhost/daedalus-os:latest
 
       - name: Export OCI archive (rootless → rootful handoff)
-        # bootc-image-builder 的 --local 模式硬性要求 rootful podman
-        # ("this command must be run in rootful"),而 Actions 的构建在
-        # rootless 存储里。用 save/load 把镜像从用户存储转交 root 存储。
+        # bootc-image-builder's --local mode hard-requires rootful podman
+        # ("this command must be run in rootful"), while Actions builds in
+        # rootless storage. Use save/load to hand the image from user storage to root storage.
         shell: bash
         run: podman save --format oci-archive -o /tmp/daedalus-os.oci.tar localhost/daedalus-os:latest
 
@@ -797,33 +797,34 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: daedalus-os-qcow2-headless
-          # 限额说明:qcow2 实测约 1.3GB,artifact 上限 10GB;挂 Release 时的硬限
-          # 是单文件 2GiB —— 那条闸在 scripts/release-asset-name.sh 里(超限退出码 2,
-          # 明确失败而非静默跳过)。Release 资产长期可引用。
+          # Limit note: qcow2 measured ~1.3GB, the artifact limit is 10GB; the hard limit when attaching to a Release
+          # is 2GiB per file -- that gate lives in scripts/release-asset-name.sh (exit code 2 when over the limit,
+          # failing loudly instead of silently skipping). Release assets stay referenceable for a long time.
           path: output/qcow2/
           if-no-files-found: error
-          # 只在本次 run 内被 deploy-verify-kvm 消费;3 天足够覆盖「重跑失败腿」
-          # (GitHub 重跑失败 job 复用原 run 的 artifact)。默认 90 天是隐形陷阱。
+          # Consumed only by deploy-verify-kvm within this run; 3 days is enough to cover "rerun a failed leg"
+          # (a GitHub rerun of a failed job reuses the original run's artifacts). The default 90 days is a hidden trap.
           retention-days: 3
           compression-level: 0
 
       - name: Promote qcow2 to GitHub Release
-        # 只对出货档上传:PR 与 feat/* 分支绝不写 Release(job 级 if 已过滤,这里
-        # 再挡一次,免得将来有人把 job 的 if 放宽)。本 job 在 GitHub 托管的
-        # ubuntu-24.04 上跑,contents:write 只在本 job 内授予。
+        # Upload only for the shipping tier: PRs and feat/* branches never write a Release (the job-level if already
+        # filters, and this blocks it a second time so nobody can widen the job's if later). This job runs on GitHub-hosted
+        # ubuntu-24.04, and contents:write is granted only inside this job.
         #
-        # 用 success() 而不是 !cancelled():后者的字面意思是"前一步挂了也继续"。
-        # 对发布腿而言那正是要避免的 —— 产物没通过前面的构建/上传链路就不该进
-        # Release,否则会出现"前面红、发布绿"的假绿,让人以为这一版发成功了。
-        # (GitHub Actions 里 if 一旦写了状态检查函数,隐式的 success() 就失效,
-        # 所以必须显式写出来;括号不能省,否则 || 会把 success() 短路掉。)
+        # Use success() rather than !cancelled(): the latter literally means "continue even if the previous step failed".
+        # For a release leg that is exactly what must be avoided -- an artifact that did not pass the earlier build/upload
+        # chain must not enter the Release, otherwise you get a false green ("earlier red, publish green") that makes
+        # people think this version shipped.
+        # (In GitHub Actions, once an if mentions a status-check function the implicit success() stops applying,
+        # so it must be written explicitly; the parentheses matter, otherwise || short-circuits success().)
         if: ${{ success() && ((github.event_name == 'workflow_dispatch' && inputs.PUSH) || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
         shell: bash
         working-directory: daedalus-core
         env:
           GH_TOKEN: ${{ github.token }}
-          # 无 tag 的出货档(dispatch / main push)用短 sha 当版本标识,与
-          # release-asset-name.sh 的规则同源;有 tag 时用 tag 名。
+          # Shipping tiers without a tag (dispatch / main push) use the short sha as the version identifier, the same
+          # rule as release-asset-name.sh; with a tag, the tag name is used.
           RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
         run: |
           set -euo pipefail
@@ -912,24 +913,24 @@ jobs:
           echo "已晋级 Release 资产: $name + SHA256SUMS"
           cat "$sums"
 
-  # 真机引导门禁:qcow2 在真 KVM 上起起来,串口必须出现 login 提示符。
-  # 此前 qcow2 只产出不引导——「镜像能不能起来」这件事从未被任何 CI 判过。
+  # Real-machine boot gate: the qcow2 starts on real KVM and the serial console must show a login prompt.
+  # qcow2 used to be produced but never booted -- "can the image start" was never judged by any CI.
   deploy-verify-kvm:
     name: Deploy Verify (real KVM boot)
-    # 跑在自托管 runner 上(标签 daedalus-kvm):必须是 x86-64-v3 且有 /dev/kvm,
-    # 否则 AlmaLinux 10 的 glibc 会在 guest 里 panic。
-    # 只对出货档开放(main / tag / dispatch(PUSH=true)):自托管 runner 会执行
-    # 构建产物,PR 与 feat/* 分支绝不触发——这是安全底线,不是省时间。
+    # Runs on a self-hosted runner (label daedalus-kvm): it must be x86-64-v3 with /dev/kvm,
+    # otherwise AlmaLinux 10's glibc panics inside the guest.
+    # Open only for the shipping tier (main / tag / dispatch(PUSH=true)): a self-hosted runner executes
+    # build artifacts, and PRs / feat/* branches never trigger it -- a security floor, not a time saver.
     runs-on: [self-hosted, linux, x64, daedalus-kvm]
     needs: build-qcow2
     if: ${{ !cancelled() && needs.build-qcow2.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.PUSH) || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
-    # 单 runner 约束:三条实机腿在 DAG 上并行,但只有一台自托管 runner,而排队时间
-    # **计入** 本 job 的 timeout-minutes。三条腿各跑 20–40 分钟,后两条最坏要等前面的
-    # 跑完才轮到 —— 原来的 45/60 分钟会把还没轮到的腿判成 cancelled(2026-11-06 实测:
-    # 一次 run 里 deploy-verify-kvm 与 deploy-verify-bootc-switch 双双被判 cancelled)。
-    # 故统一抬到 180 分钟,只当"卡死"的兜底:腿真失败会立刻红,不会等满。
-    # 刻意**不改** needs: —— 不串成依赖链,是为了让一条腿红时另外两条仍各跑各的,
-    # 诊断信息不丢(串起来会让后面的腿被 skip)。
+    # Single-runner constraint: the three real-machine legs are parallel in the DAG but only one self-hosted runner
+    # exists, and the queue time **counts** towards this job's timeout-minutes. Each leg runs 20-40 minutes, so the
+    # later two may wait for the first to finish -- the original 45/60 minutes marked not-yet-scheduled legs as
+    # cancelled (measured 2026-11-06: one run had both deploy-verify-kvm and deploy-verify-bootc-switch marked cancelled).
+    # Hence the uniform 180 minutes, used only as a "hung" backstop: a real failure turns red immediately.
+    # Deliberately **not** changing needs: -- not chaining them keeps the other two legs running when one turns red,
+    # so no diagnostics are lost (chaining makes later legs skipped).
     timeout-minutes: 180
     permissions:
       contents: read
@@ -938,9 +939,9 @@ jobs:
       - name: Checkout repository
         id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        # 自托管 runner 走的是跨境链路:一次 fetch 可能连续 60 秒零字节(2026-11-25
-        # 两次实测),actions/checkout 里那个 git 会被低速看门狗直接判死。这里把
-        # 失败让出来,交给下一步内联重试;成功时那一步自动跳过。
+        # The self-hosted runner uses a cross-border link: one fetch can stall at 60 zero bytes (measured twice on
+        # 2026-11-25) and the git inside actions/checkout is killed by the low-speed watchdog. Let the failure
+        # through here and hand it to the next step's inline retry; on success that step is skipped automatically.
         continue-on-error: true
         with:
           persist-credentials: false
@@ -975,28 +976,28 @@ jobs:
           exit 1
 
       - name: Clean stale qcow2 in runner workspace
-        # runner 的工作目录跨 run 持久化:上一次 run 留下的半截 qcow2 会一直躺在
-        # $workspace/qcow2 里(2026-12-15 实测:被取消的那次 artifact 下载留下
-        # 255 MB 的残留文件)。取件步骤按「最新」挑,但目录里混着旧残留时,
-        # 谁是谁就说不清了 —— 先清空,让这一步只可能拿到本次 run 的东西。
+        # The runner's working dir persists across runs: a half-downloaded qcow2 from the previous run stays in
+        # $workspace/qcow2 (measured 2026-12-15: a cancelled artifact download left a 255 MB leftover file). The fetch
+        # step picks the "newest" one, but with old leftovers mixed in nobody can tell which is which --
+        # clear it first so this step can only get this run's file.
         shell: bash
         run: rm -rf "${{ github.workspace }}/qcow2"
 
       - name: Fetch qcow2 from Release asset (fast path)
-        # artifact 走 blob.core.windows.net:在自托管 runner(经 mihomo 代理)上实测
-        # 只有 ~60 KB/s,1.27 GB 要 5 小时,会把本 job 的 180 分钟预算烧光
-        # (2026-12-15 实测:run 49444937175 的这条腿就是被一条挂死的连接拖到超时
-        # 判 cancelled)。同一份字节作为 Release 资产(release-assets.githubusercontent.com)
-        # 实测 ~1.1 MB/s,20 分钟内下完 —— 同一条代理线路,只是 CDN 换了。
+        # Artifacts go through blob.core.windows.net: measured on the self-hosted runner (via the mihomo proxy) at only
+        # ~60 KB/s, so 1.27 GB takes 5 hours and would burn this job's 180-minute budget
+        # (measured 2026-12-15: run 49444937175's leg was dragged to a timeout by one hung connection
+        # and marked cancelled). The same bytes as a Release asset (release-assets.githubusercontent.com) measured
+        # ~1.1 MB/s and finished inside 20 minutes -- same proxy line, different CDN.
         #
-        # 信任边界不变:资产由 build-qcow2 腿从**同一份文件**晋级而来(硬链接,零拷贝),
-        # SHA256SUMS 就是从那份字节现算的。下载前先确认 Release 指向本 run 的 commit,
-        # 下载后逐字校验,校验不过就不用(降级到下一步的 artifact 兜底)。
+        # Trust boundary unchanged: the asset was promoted by the build-qcow2 leg from **the same file** (hard link, zero copy),
+        # and SHA256SUMS is computed from those bytes. Confirm before download that the Release points at this run's commit,
+        # verify after download, and discard on mismatch (fall back to the artifact path in the next step).
         id: qcow2_release
-        # 主路径失败不直接判红:交给 artifact 兜底;两者都失败时 boot 步骤会因找不到
-        # .qcow2 而红,方向不会丢。
+        # A failed main path does not turn red directly: the artifact fallback takes over; when both fail the boot step
+        # turns red for a missing .qcow2, so the failure direction is not lost.
         continue-on-error: true
-        # 死连接的兜底:单连接挂死最多吃 45 分钟,不把整个 job 的预算耗光。
+        # Backstop for a dead connection: one hung connection eats at most 45 minutes instead of the whole job budget.
         timeout-minutes: 45
         shell: bash
         env:
@@ -1024,14 +1025,14 @@ jobs:
           echo "已从 Release 资产取得 $name(sha256 校验通过)"
 
       - name: Download qcow2 artifact (fallback)
-        # Release 资产拿不到时的兜底:同一份字节的 artifact 副本。它比 Release 资产慢
-        # 一个数量级,但至少是本次 run 直接上传的那一份。
+        # Fallback when the Release asset is unavailable: the artifact copy of the same bytes. It is an order of
+        # magnitude slower, but it is at least the copy this run uploaded directly.
         #
-        # 这条路自己也得有界:artifact 走 blob.core.windows.net,实测 ~62 KB/s
-        # (1.27 GB 要 5 小时),一条挂死的连接曾把本 job 的 180 分钟预算烧光
-        # (2026-12-15 实测:run 49444937175 的这条腿正是如此被取消)。主路径有界
-        # 不等于整条腿有界 —— 主路径一失败就落到这条路上。
-        # 超时不当场判红:交给 boot 步报「两条路都失败」,证据步骤(if: always())照跑。
+        # This path must be bounded too: artifacts go through blob.core.windows.net at a measured ~62 KB/s
+        # (1.27 GB takes 5 hours); one hung connection once burned this job's 180-minute budget
+        # (measured 2026-12-15: run 49444937175's leg was cancelled that way). A bounded main path
+        # does not make the whole leg bounded -- as soon as the main path fails, this path takes over.
+        # A timeout does not turn red here: the boot step reports "both paths failed" and the evidence step (if: always()) still runs.
         if: ${{ always() && steps.qcow2_release.outcome != 'success' }}
         continue-on-error: true
         timeout-minutes: 30
@@ -1044,8 +1045,8 @@ jobs:
         shell: bash
         working-directory: daedalus-core
         env:
-          # 按 run 隔离:自托管 runner 的工作目录跨 run 持久化,固定路径会让上一次
-          # run 的产物串到这一次。指纹机制管同一 run 内的复用,这里管跨 run。
+          # Isolate per run: the self-hosted runner's working dir persists across runs, and a fixed path lets the previous
+          # run's artifacts bleed into this one. The fingerprint mechanism covers reuse within a run; this covers across runs.
           VERIFY_WORK: ${{ github.workspace }}/verify-out-${{ github.run_id }}
         run: |
           # 取**最新**的一份(按 mtime):$workspace/qcow2 里除了本次取到的文件,
@@ -1060,10 +1061,11 @@ jobs:
           sudo VERIFY_WORK="$VERIFY_WORK" bash tests/real-machine/bootc-verify.sh --qcow2 "$qcow2"
 
       - name: Stage KVM evidence (logs only; disk images excluded)
-        # 证据包过去传的是整个 run 工作目录(qcow2 也会一并上传),
-        # 30 天保留 → 2026-11-16 实测 GitHub 上积了 371 GB / 187 个 artifact。磁盘不可重造的
-        # 部分在 Release 里已有;不可重造的是日志。这里只把 ≤8 MiB 的小文件挑进
-        # evidence/ 子目录。staging 失败不能让一条绿的部署腿变红,但必须留 warning。
+        # The evidence bundle used to carry the whole run working dir (qcow2 went up with it),
+        # 30-day retention -> measured 2026-11-16: 371 GB / 187 artifacts piled up on GitHub. The non-reproducible
+        # part already lives in the Release; the logs are the non-reproducible part worth keeping. Here only
+        # files <= 8 MiB are picked into the evidence/ subdir. A staging failure must not turn a green deploy leg red,
+        # but it must leave a warning.
         if: always()
         shell: bash
         working-directory: daedalus-core
@@ -1074,31 +1076,31 @@ jobs:
             || echo "::warning::证据挑选失败(见上方输出);磁盘镜像不会进入 artifact"
 
       - name: Upload boot evidence
-        # 引导失败时证据照样回传:串口日志是排查 panic 的唯一线索。
-        # 前置就失败时目录可能压根没建出来,所以用 warn 而不是 error——
-        # 「证据上传」不该变成第二个失败源。
+        # Evidence comes back even when the boot fails: the serial log is the only clue for debugging a panic.
+        # When a prerequisite already failed the dir may not even exist, so use warn rather than error --
+        # "uploading evidence" must not become a second failure source.
         #
-        # 证据走 blob.core.windows.net:2026-12-18 实测在这里报过
+        # Evidence goes through blob.core.windows.net: on 2026-12-18 this step reported
         # `Failed to FinalizeArtifact: Unable to make request: ECONNRESET`
-        # (run 50308745724)—— 一次传输层抖动让整条腿变红,而那一刻网络并没有
-        # 真的坏。upload-artifact 没有 retry 输入,能给的只有「再来一次」:
-        # 故第一次失败让出来(continue-on-error),由下面第二步重传。
+        # (run 50308745724) -- one transport-layer blip turned the whole leg red while the network was not really down.
+        # upload-artifact has no retry input; the only thing available is "try again":
+        # so the first failure is let through (continue-on-error) and the second step below re-uploads.
         if: always()
         id: upload-kvm-evidence
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deploy-verify-kvm-evidence
-          # 与 staging 步骤同步:只传 evidence/ 子目录(整目录会带上磁盘镜像)。
+          # In sync with the staging step: upload only the evidence/ subdir (the whole dir would carry the disk image).
           path: ${{ github.workspace }}/verify-out-${{ github.run_id }}/evidence
           if-no-files-found: warn
           retention-days: 30
 
       - name: Upload boot evidence (retry)
-        # 只在第一次失败时跑:overwrite: true 让同名 artifact 先删再传(第一次可能
-        # 已经在服务端建了半个 artifact,不清掉重传会撞 already exists)。
-        # 这一步**不加** continue-on-error —— 真的传不上去就该判红:否则等于把
-        # 一次抖动换成一次静默的证据丢失(更糟的是没人知道证据没了)。
+        # Runs only after the first attempt failed: overwrite: true deletes the same-named artifact before uploading
+        # (the first attempt may already have created half an artifact server-side, and re-uploading without deleting hits already exists).
+        # This step **does not** get continue-on-error -- if it truly cannot upload, that must turn red: otherwise one
+        # blip becomes a silent loss of evidence (worse: nobody knows the evidence is gone).
         if: always() && steps.upload-kvm-evidence.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1109,9 +1111,9 @@ jobs:
           overwrite: true
 
       - name: Prune stale verify work dirs
-        # runner 是持久化的:按 run 隔离的目录每次留下 ~1.3GB,不清理会把盘吃满,
-        # 之后 qemu 建不出磁盘、podman 存不下镜像 —— 门禁会以"镜像坏了"的样子红。
-        # 只留最近两个(当前 + 上一次便于对照)。清理不是门禁,失败不该改判本 job。
+        # The runner is persistent: the per-run isolated dir leaves ~1.3GB each time, and without cleanup the disk fills up,
+        # after which qemu cannot create disks and podman cannot store images -- the gate then turns red looking like "the image is broken".
+        # Keep only the two most recent (current + previous for comparison). Cleanup is not a gate; its failure must not change this job's verdict.
         if: always()
         continue-on-error: true
         shell: bash
@@ -1120,20 +1122,21 @@ jobs:
           bash tests/real-machine/lib/cleanup-verify-work.sh --keep 2 \
             "${{ github.workspace }}" "verify-out-"
 
-  # bootc 部署链门禁:在真 KVM 里验证「换部署 + 回滚」真的生效。
-  # 与 deploy-verify-kvm 的分工 —— 那条只验「能引导到 login 提示符」(第一跳);
-  # 本条验「能切到别的部署、能回滚回来」(第二、三跳)。产品的「原子更新 + 一键回滚」
-  # 主张此前零证据,这条是它唯一的实机判据;判定用部署 digest + 内容 marker 双重证据,
-  # 不接受「命令返回 0 就算过」。
+  # bootc deployment chain gate: verify on real KVM that "switch deployment + rollback" really works.
+  # Division of labour with deploy-verify-kvm -- that one only verifies "it boots to a login prompt" (first hop);
+  # this one verifies "it can switch to another deployment and roll back" (second and third hops). The product's
+  # "atomic update + one-click rollback" claim had zero evidence; this is its only real-machine criterion.
+  # The verdict uses deployment digest + content marker as double evidence;
+  # "the command returned 0" is not accepted.
   deploy-verify-bootc-switch:
     name: Deploy Verify (bootc switch + rollback)
-    # 与 deploy-verify-kvm 同宿主同标签:两者会在这台 runner 上串行(每条约 20 分钟)。
-    # 同样只对出货档开放 —— 自托管 runner 会执行构建产物,PR 与 feat/* 绝不触发。
+    # Same host and label as deploy-verify-kvm: the two run serially on that runner (~20 minutes each).
+    # Likewise open only for the shipping tier -- a self-hosted runner executes build artifacts, and PRs / feat/* never trigger it.
     runs-on: [self-hosted, linux, x64, daedalus-kvm]
     needs: build-image
     if: ${{ !cancelled() && needs.build-image.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.PUSH) || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
-    # timeout 说明见 deploy-verify-kvm 处的注释:单 runner 下排队时间计入 timeout,
-    # 三条腿统一 180 分钟,只当卡死兜底。needs 刻意不串成链:一条腿红不影响另外两条。
+    # See the deploy-verify-kvm comment for the timeout rationale: with a single runner the queue time counts towards the timeout,
+    # all three legs use a uniform 180 minutes as a hung backstop only. needs is deliberately not chained: one red leg does not affect the other two.
     timeout-minutes: 180
     permissions:
       contents: read
@@ -1141,9 +1144,9 @@ jobs:
       - name: Checkout repository
         id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        # 自托管 runner 走的是跨境链路:一次 fetch 可能连续 60 秒零字节(2026-11-25
-        # 两次实测),actions/checkout 里那个 git 会被低速看门狗直接判死。这里把
-        # 失败让出来,交给下一步内联重试;成功时那一步自动跳过。
+        # The self-hosted runner uses a cross-border link: one fetch can stall at 60 zero bytes (measured twice on
+        # 2026-11-25) and the git inside actions/checkout is killed by the low-speed watchdog. Let the failure
+        # through here and hand it to the next step's inline retry; on success that step is skipped automatically.
         continue-on-error: true
         with:
           persist-credentials: false
@@ -1178,17 +1181,17 @@ jobs:
           exit 1
 
       - name: "KVM: boot -> bootc switch -> bootc rollback"
-        # 脚本自己会派生一次性 verify 镜像(复刻 78-dev-user.sh 的凭据注入)——
-        # 发布镜像本身没有登录账号,而 switch/rollback 必须在 guest 内执行。
-        # 该派生镜像只在本地存在:不推 registry、不进发布产物、密码随机用完即弃。
+        # The script derives a one-off verify image itself (replicating 78-dev-user.sh's credential injection) --
+        # the released image has no login account, while switch/rollback must run inside the guest.
+        # That derived image exists locally only: not pushed to a registry, not part of the release artifacts, random password discarded after use.
         shell: bash
         working-directory: daedalus-core
         env:
-          # 按 run 隔离:同 guest-driver 的缓存污染面 —— 固定路径会让上一次 run 的
-          # qcow2 冒充本次镜像的产物。本腿只有一个消费者,复用收益小,隔离更值。
+          # Isolate per run: same cache-pollution surface as guest-driver -- a fixed path lets the previous run's
+          # qcow2 impersonate this run's image product. This leg has a single consumer, so reuse buys little and isolation buys more.
           VERIFY_WORK: ${{ github.workspace }}/switch-verify-${{ github.run_id }}
-          # 本次构建推出的 manifest digest:本地那份对不上就必须重拉,
-          # 不需要（也不信任）registry 的即时状态。
+          # The manifest digest pushed by this build: if the local copy does not match it, the image must be pulled again;
+          # the registry's instantaneous state is neither needed nor trusted.
           VERIFY_IMAGE_DIGEST: ${{ needs.build-image.outputs.image_digest }}
         run: |
           # 验的就是本 run 刚构建的镜像(按 :<sha> 取)
@@ -1199,10 +1202,11 @@ jobs:
             bash tests/real-machine/bootc-switch-verify.sh
 
       - name: Stage switch evidence (logs only; disk images excluded)
-        # 证据包过去传的是整个 run 工作目录(switch-target.tar 1.3GB 一并上传),
-        # 30 天保留 → 2026-11-16 实测 GitHub 上积了 371 GB / 187 个 artifact。磁盘不可重造的
-        # 部分在 Release 里已有;不可重造的是日志。这里只把 ≤8 MiB 的小文件挑进
-        # evidence/ 子目录。staging 失败不能让一条绿的部署腿变红,但必须留 warning。
+        # The evidence bundle used to carry the whole run working dir (switch-target.tar 1.3GB went up with it),
+        # 30-day retention -> measured 2026-11-16: 371 GB / 187 artifacts piled up on GitHub. The non-reproducible
+        # part already lives in the Release; the logs are the non-reproducible part worth keeping. Here only
+        # files <= 8 MiB are picked into the evidence/ subdir. A staging failure must not turn a green deploy leg red,
+        # but it must leave a warning.
         if: always()
         shell: bash
         working-directory: daedalus-core
@@ -1213,26 +1217,26 @@ jobs:
             || echo "::warning::证据挑选失败(见上方输出);磁盘镜像不会进入 artifact"
 
       - name: Upload switch/rollback evidence
-        # 失败时证据照样回传:三次引导的串口日志 + 完整日志是唯一线索。
+        # Evidence comes back even when the run fails: the serial logs of the three boots plus the full log are the only clues.
         #
-        # 证据走 blob.core.windows.net:2026-12-18 实测在别的腿的同一步骤上报过
-        # `Failed to FinalizeArtifact: Unable to make request: ECONNRESET` ——
-        # 一次传输层抖动让整条腿变红。upload-artifact 没有 retry 输入,能给的
-        # 只有「再来一次」:第一次失败让出来,由下面第二步重传。
+        # Evidence goes through blob.core.windows.net: on 2026-12-18 the same kind of upload step on another leg reported
+        # `Failed to FinalizeArtifact: Unable to make request: ECONNRESET` --
+        # one transport-layer blip turned the whole leg red. upload-artifact has no retry input, so the only
+        # thing available is "try again": the first failure is let through and the second step below re-uploads.
         if: always()
         id: upload-switch-evidence
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deploy-verify-bootc-switch-evidence
-          # 与 staging 步骤同步:只传 evidence/ 子目录(整目录会带上 switch-target.tar)。
+          # In sync with the staging step: upload only the evidence/ subdir (the whole dir would carry switch-target.tar).
           path: ${{ github.workspace }}/switch-verify-${{ github.run_id }}/evidence
           if-no-files-found: warn
           retention-days: 30
 
       - name: Upload switch/rollback evidence (retry)
-        # 只在第一次失败时跑;overwrite: true 先删同名 artifact 再传。
-        # 这一步**不加** continue-on-error —— 真失败仍判红(证据缺失必须有人看见)。
+        # Runs only after the first attempt failed; overwrite: true deletes the same-named artifact before uploading.
+        # This step **does not** get continue-on-error -- a real failure still turns red (missing evidence must be seen by someone).
         if: always() && steps.upload-switch-evidence.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1243,7 +1247,7 @@ jobs:
           overwrite: true
 
       - name: Prune stale switch-verify work dirs
-        # 同 deploy-verify-kvm 的理由:runner 持久化,每次 run 留下 ~1.3GB。
+        # Same reason as deploy-verify-kvm: the runner is persistent, each run leaves ~1.3GB.
         if: always()
         continue-on-error: true
         shell: bash
@@ -1252,45 +1256,45 @@ jobs:
           bash tests/real-machine/lib/cleanup-verify-work.sh --keep 2 \
             "${{ github.workspace }}" "switch-verify-"
 
-  # ISO 交付形态门禁:产出 ISO 并验证它真能引导到安装器。
-  # 此前 `just iso`(legacy `bootc-image-builder --type iso`)根本构建不出 ISO ——
-  # osbuild 每个包下载都失败,上游已把该 image type 标为 legacy 不再支持(core#84)。
-  # 本条走官方推荐的新 CLI + generic-iso,并把 ISO 载荷补在**一次性派生镜像**里 ——
-  # 发布产物一格不动,故 qcow2 与其它门禁零影响。
+  # ISO delivery-form gate: produce an ISO and verify it really boots into the installer.
+  # `just iso` (legacy `bootc-image-builder --type iso`) could not build an ISO at all --
+  # every osbuild package download failed and upstream marked that image type legacy and unsupported (core#84).
+  # This leg uses the officially recommended new CLI + generic-iso, and puts the ISO payload into a **one-off derived image** --
+  # the release artifacts stay untouched, so qcow2 and the other gates are unaffected.
   deploy-verify-iso:
     name: Deploy Verify (ISO boot + unattended install)
-    # 与 deploy-verify-kvm / deploy-verify-bootc-switch 同宿主同标签,会串行;同样
-    # 只对出货档开放 —— 自托管 runner 会执行构建产物。
+    # Same host and label as deploy-verify-kvm / deploy-verify-bootc-switch, so they run serially; likewise
+    # open only for the shipping tier -- a self-hosted runner executes build artifacts.
     #
-    # 判据(rev-2,依据 Task 1 探查结论):
-    #   段一 P2-2a(本 job 的绿线):ISO 引导出的 live 系统可用,用 SSH 自证 ——
-    #     hostfwd 2222 登入 → 根确为 live 介质 → 系统就是本镜像。live 内核参数没有
-    #     console=ttyS0,串口不可能有输出,所以判据只能落在 SSH 上。
-    #   段二 P2-2b(默认硬判据):live 环境里的 oneshot 单元对空虚拟盘 bootc install to-disk,
-    #     装完重启 → 引导该盘 → 串口 login: + 目标盘分区表。**这条腿必须绿**:
-    #     脚本默认 VERIFY_REQUIRE_INSTALL=1,本 job 也显式写死 1(出货档不允许用 LIVE_OK 掩盖
-    #     装机链退化);只有本地排查段一时才临时设 0。
-    #   注意:"可引导到安装器菜单"这种判据已被证明是假绿 —— generic-iso 不消费 blueprint
-    #   (传了也静默忽略),而且它根本不是安装器,只是 payload 容器 rootfs 的 live ISO;
-    #   探针证据见 docs/superpowers/plans/notes/2026-11-06-iso-blueprint.md。
+    # Criterion (rev-2, based on the Task 1 probe findings):
+    #   Stage one P2-2a (this job's green line): the live system booted from the ISO is usable, self-proven over SSH --
+    #     log in via hostfwd 2222 -> root is the live medium -> the system is this image. The live kernel args have no
+    #     console=ttyS0, so the serial console cannot produce output and the criterion must land on SSH.
+    #   Stage two P2-2b (the default hard criterion): a oneshot unit in the live environment runs bootc install to-disk on an
+    #     empty virtual disk, reboots after the install -> boots that disk -> serial login: plus the target disk's partition table.
+    #     **This leg must be green**: the script defaults to VERIFY_REQUIRE_INSTALL=1 and this job pins 1 explicitly
+    #     (the shipping tier must not use LIVE_OK to mask a degraded install chain); only local triage of stage one sets 0 temporarily.
+    #   Note: "boots to the installer menu" has been proven to be a false green -- generic-iso does not consume the blueprint
+    #   (it ignores it silently) and it is not an installer at all, just a live ISO wrapping the payload container's rootfs;
+    #   probe evidence in docs/superpowers/plans/notes/2026-11-06-iso-blueprint.md.
     runs-on: [self-hosted, linux, x64, daedalus-kvm]
     needs: build-image
     if: ${{ !cancelled() && needs.build-image.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.PUSH) || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
     timeout-minutes: 180
-    # contents:write 只为末尾的「晋级到 Release」那一步(gh release create/upload
-    # 走 GITHUB_TOKEN)。本 job 跑在**自托管** runner 上、以 sudo 执行仓库脚本
-    # (构建产物 + 派生镜像都会落地),故这条提权只在本 job 内授予,且 job 级 if
-    # 已把触发面限死在出货档(main / tag / dispatch 且 PUSH=true)—— PR 与
-    # feat/* 分支一律不进来。绝不下放到 workflow 级。
+    # contents:write is only for the final "promote to Release" step (gh release create/upload
+    # via GITHUB_TOKEN). This job runs on a **self-hosted** runner and executes repo scripts with sudo
+    # (build products and derived images land on disk), so this elevation is granted only inside this job, and the job-level if
+    # has already limited the trigger surface to the shipping tier (main / tag / dispatch with PUSH=true) -- PRs and
+    # feat/* branches never get in. Never lower it to workflow level.
     permissions:
       contents: write
     steps:
       - name: Checkout repository
         id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        # 自托管 runner 走的是跨境链路:一次 fetch 可能连续 60 秒零字节(2026-11-25
-        # 两次实测),actions/checkout 里那个 git 会被低速看门狗直接判死。这里把
-        # 失败让出来,交给下一步内联重试;成功时那一步自动跳过。
+        # The self-hosted runner uses a cross-border link: one fetch can stall at 60 zero bytes (measured twice on
+        # 2026-11-25) and the git inside actions/checkout is killed by the low-speed watchdog. Let the failure
+        # through here and hand it to the next step's inline retry; on success that step is skipped automatically.
         continue-on-error: true
         with:
           persist-credentials: false
@@ -1329,24 +1333,24 @@ jobs:
         working-directory: daedalus-core
         env:
           VERIFY_WORK: ${{ github.workspace }}/iso-verify-${{ github.run_id }}
-          # 出货档必须验到「装完能引导到 login:」:段二(P2-2b)是硬判据,不允许
-          # 用 LIVE_OK 掩盖装机链退化(autoinstall 单元 / kernel args / payload 的
-          # dmsquash-live 任何一处坏掉都必须红)。脚本自身的默认值也是 1,
-          # 这里显式写出来是为了让「出货档必须硬门禁」这件事在 workflow 里可见、可审。
+          # The shipping tier must verify "after install it boots to login:": stage two (P2-2b) is the hard criterion and
+          # LIVE_OK must not mask a degraded install chain (a broken autoinstall unit / kernel args / payload's
+          # dmsquash-live anywhere must turn red). The script's own default is 1 as well;
+          # writing it out explicitly makes "the shipping tier is a hard gate" visible and reviewable in the workflow.
           VERIFY_REQUIRE_INSTALL: "1"
-          # guest 装机的拉取通道。**只有代理这一条路**:外部加速镜像(ghcr.1ms.run)已退役
-          # —— 它本身是单点(blob 被重定向到另一个 CDN 主机,实测 TLS 超时/挂死),而且
-          # 一挂就是整腿红(5 次里红了 4 次,详见 core#138)。代理走的是我们自己的 mihomo,
-          # 实测 guest 内 5m33s 装完 1.3GB。
-          # 值来源优先级:仓库 secret > 自托管 runner 自己的环境变量(runner 的 .env,
-          # 值完全不经过 GitHub)> 未配置(不启用)。
-          # 这里用**独立变量名**承接 secret:若直接在 env: 里写 VERIFY_INSTALL_PROXY,
-          # 空值会把 runner 提供的同名环境变量覆盖掉。
-          # 代理只在 iso-verify.sh 内部生效,不污染其它步骤;地址从不打印,也不写进 payload
-          # —— payload 会烘成 ISO 并晋级成 Release 资产,地址不能留在那里。
+          # Fetch channel for the guest install. **The proxy is the only path**: the external accelerator mirror (ghcr.1ms.run) is retired
+          # -- it was a single point of failure (blobs are redirected to another CDN host, with measured TLS timeouts/hangs), and
+          # one hang turns the whole leg red (4 of 5 attempts red, see core#138). The proxy is our own mihomo,
+          # measured to install 1.3GB in 5m33s inside the guest.
+          # Value source priority: repo secret > the self-hosted runner's own environment variable (the runner's .env,
+          # whose value never passes through GitHub) > not configured (disabled).
+          # The secret is carried by an **independent variable name**: writing VERIFY_INSTALL_PROXY directly in env: would
+          # let an empty value override the runner-provided variable of the same name.
+          # The proxy only takes effect inside iso-verify.sh and does not leak into other steps; the address is never printed
+          # and never written into the payload -- the payload is baked into an ISO and promoted to a Release asset, so the address must not stay there.
           ISO_INSTALL_PROXY_SECRET: ${{ secrets.ISO_INSTALL_PROXY }}
-          # 本次构建推出的 manifest digest。ISO 是拿 $IMAGE 派生 payload 再构建的,
-          # 本地缓存若还是旧内容,产出的「可引导 + 装完能 login」就是给旧镜像的假绿。
+          # The manifest digest pushed by this build. The ISO derives its payload from $IMAGE and rebuilds it,
+          # so a stale local cache yields a false green "boots + logs in after install" for an old image.
           VERIFY_IMAGE_DIGEST: ${{ needs.build-image.outputs.image_digest }}
         run: |
           IMAGE="ghcr.io/$(printf '%s' '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/daedalus-os:${{ github.sha }}"
@@ -1360,10 +1364,10 @@ jobs:
             bash tests/real-machine/iso-verify.sh
 
       - name: Stage ISO evidence (logs only; disk images excluded)
-        # 证据包过去传的是整个 run 工作目录(target-disk.qcow2 2.3GB 一并上传),
-        # 30 天保留 → 2026-11-16 实测 GitHub 上积了 371 GB / 187 个 artifact。被验证的 ISO 在
-        # Release 晋级链里有自己的一份;要留的是判「引导到哪一步」的日志。
-        # 这里只把 ≤8 MiB 的小文件挑进 evidence/ 子目录。
+        # The evidence bundle used to carry the whole run working dir (target-disk.qcow2 2.3GB went up with it),
+        # 30-day retention -> measured 2026-11-16: 371 GB / 187 artifacts piled up on GitHub. The verified ISO has
+        # its own copy in the Release promote chain; what is worth keeping is the log showing how far the boot got.
+        # Here only files <= 8 MiB are picked into the evidence/ subdir.
         if: always()
         shell: bash
         working-directory: daedalus-core
@@ -1374,26 +1378,26 @@ jobs:
             || echo "::warning::证据挑选失败(见上方输出);磁盘镜像不会进入 artifact"
 
       - name: Upload ISO verify evidence
-        # 失败时证据照样回传:串口日志是判断「引导到哪一步」的唯一线索。
+        # Evidence comes back even when the run fails: the serial log is the only clue for judging how far the boot got.
         #
-        # 证据走 blob.core.windows.net:2026-12-18 实测在自托管腿的这一类上传步上
-        # 报过 `Failed to FinalizeArtifact: Unable to make request: ECONNRESET`
-        # —— 一次传输层抖动让整条腿变红。upload-artifact 没有 retry 输入,能给的
-        # 只有「再来一次」:第一次失败让出来,由下面第二步重传。
+        # Evidence goes through blob.core.windows.net: on 2026-12-18 this kind of upload step on the self-hosted leg reported
+        # `Failed to FinalizeArtifact: Unable to make request: ECONNRESET`
+        # -- one transport-layer blip turned the whole leg red. upload-artifact has no retry input, so the only
+        # thing available is "try again": the first failure is let through and the second step below re-uploads.
         if: always()
         id: upload-iso-evidence
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deploy-verify-iso-evidence
-          # 与 staging 步骤同步:只传 evidence/ 子目录(整目录会带上 target-disk.qcow2)。
+          # In sync with the staging step: upload only the evidence/ subdir (the whole dir would carry target-disk.qcow2).
           path: ${{ github.workspace }}/iso-verify-${{ github.run_id }}/evidence
           if-no-files-found: warn
           retention-days: 30
 
       - name: Upload ISO verify evidence (retry)
-        # 只在第一次失败时跑;overwrite: true 先删同名 artifact 再传。
-        # 这一步**不加** continue-on-error —— 真失败仍判红(证据缺失必须有人看见)。
+        # Runs only after the first attempt failed; overwrite: true deletes the same-named artifact before uploading.
+        # This step **does not** get continue-on-error -- a real failure still turns red (missing evidence must be seen by someone).
         if: always() && steps.upload-iso-evidence.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1404,17 +1408,17 @@ jobs:
           overwrite: true
 
       - name: Promote ISO to GitHub Release
-        # 与 build-qcow2 那条腿同型:只对出货档上传,提权只在 job 内、只在出货 ref 上。
-        # success() 不能省:这条腿前面正是 **ISO 的引导验证**,而 iso-verify.sh 引导
-        # 失败时 exit 1 但 ISO 文件仍在盘上 —— 用 !cancelled() 会把一个没通过验证的
-        # ISO 发出去,且发布步骤显示绿。括号同样不能省(见另一条腿的说明)。
+        # Same shape as the build-qcow2 leg: upload only for the shipping tier, elevation only inside the job and only on shipping refs.
+        # success() cannot be dropped: the leg before this one is **the ISO boot verification**, and iso-verify.sh exits 1 on a
+        # boot failure while the ISO file is still on disk -- with !cancelled() an unverified ISO gets published and the
+        # publish step shows green. The parentheses matter here too (see the other leg's note).
         if: ${{ success() && ((github.event_name == 'workflow_dispatch' && inputs.PUSH) || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
         shell: bash
         working-directory: daedalus-core
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-          # 与上方构建步骤同一个工作目录:晋级的就是这一条腿刚刚验证过的那份 ISO。
+          # Same working dir as the build step above: what gets promoted is exactly the ISO this leg just verified.
           VERIFY_WORK: ${{ github.workspace }}/iso-verify-${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -1496,8 +1500,8 @@ jobs:
           echo "已晋级 Release 资产: $name + SHA256SUMS"
 
       - name: Prune stale iso-verify work dirs
-        # 同 deploy-verify-kvm 的理由:runner 持久化,每个 run 在盘上留 ~2.2GB(ISO 与派生层都在里面)。
-        # 跑在 Promote 之后:晋级读的就是 $VERIFY_WORK/output,清理不能抢在它前面;上传更在清理之前,证据不受影响。
+        # Same reason as deploy-verify-kvm: the runner is persistent, each run leaves ~2.2GB on disk (the ISO and its derived layers).
+        # Runs after Promote: the promote step reads $VERIFY_WORK/output, so cleanup must not get ahead of it; the upload happens even earlier, so evidence is unaffected.
         if: always()
         continue-on-error: true
         shell: bash
@@ -1505,20 +1509,20 @@ jobs:
         run: |
           bash tests/real-machine/lib/cleanup-verify-work.sh --keep 2 \
             "${{ github.workspace }}" "iso-verify-"
-  # guest 实机探针门禁:把「只有真 guest 才能证伪」的面各做成一条可重跑、有判定、
-  # 有证据的探针(A3 沙箱反证 / A4 audit 真 inode / A5 破坏性插件回滚 / A6 fs 写
-  # 守卫判据 / A7 只读插件真数据源 / A12 插件盘点 / copilot / A2 install+upgrade),
-  # 全部经共享驱动派生一次性 verify 镜像后进 guest 执行。
-  # 与 deploy-verify-kvm / -bootc-switch / -iso 同宿主同标签,会串行;同样只对出货档
-  # 开放 —— 自托管 runner 会执行构建产物,PR 与 feat/* 绝不触发。
-  # copilot 探针缺 DAEDALUS_LLM_API_KEY 时只记 BLOCKED 并自身退 0,故不阻塞。
+  # Guest real-machine probe gate: turn each face that "only a real guest can falsify" into a rerunnable probe with a
+  # verdict and evidence (A3 sandbox counter-example / A4 audit real inode / A5 destructive plugin rollback / A6 fs write
+  # guard criterion / A7 read-only plugin real data source / A12 plugin inventory / copilot / A2 install+upgrade),
+  # all deriving a one-off verify image through the shared driver and then running inside the guest.
+  # Same host and label as deploy-verify-kvm / -bootc-switch / -iso, so they run serially; likewise open only for the shipping tier
+  # -- a self-hosted runner executes build artifacts, and PRs / feat/* never trigger it.
+  # The copilot probe only records BLOCKED and exits 0 when DAEDALUS_LLM_API_KEY is missing, so it does not block.
   deploy-verify-guest-probes:
     name: Deploy Verify (guest probes A3/A4/A5/A6/A7/A12/copilot/A2)
     runs-on: [self-hosted, linux, x64, daedalus-kvm]
     needs: build-image
     if: ${{ !cancelled() && needs.build-image.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.PUSH) || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
-    # 排队时间计入 timeout-minutes:三条实机腿共用同一台自托管 runner,串行排队
-    # 时长叠加。180 分钟与既有三条腿一致(PR #87),45/60 会让排不上的腿被误判 cancelled。
+    # Queue time counts towards timeout-minutes: the three real-machine legs share one self-hosted runner and the serial
+    # queue adds up. 180 minutes matches the existing three legs (PR #87); 45/60 would mark legs that did not get scheduled as cancelled.
     timeout-minutes: 180
     permissions:
       contents: read
@@ -1526,9 +1530,9 @@ jobs:
       - name: Checkout repository
         id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        # 自托管 runner 走的是跨境链路:一次 fetch 可能连续 60 秒零字节(2026-11-25
-        # 两次实测),actions/checkout 里那个 git 会被低速看门狗直接判死。这里把
-        # 失败让出来,交给下一步内联重试;成功时那一步自动跳过。
+        # The self-hosted runner uses a cross-border link: one fetch can stall at 60 zero bytes (measured twice on
+        # 2026-11-25) and the git inside actions/checkout is killed by the low-speed watchdog. Let the failure
+        # through here and hand it to the next step's inline retry; on success that step is skipped automatically.
         continue-on-error: true
         with:
           persist-credentials: false
@@ -1563,17 +1567,17 @@ jobs:
           exit 1
 
       - name: "Guest probes: systemd sandbox / audit inode / destructive / fs guard / readonly / inventory / copilot / bootc install+upgrade / blueprint-ui / host bootc / first run"
-        # 十一个探针串行跑:共享一个 VERIFY_WORK 目录 —— 首个探针派生一次性 verify
-        # 镜像与 qcow2,其余复用(driver_init 幂等),否则每条都要重出 ~7GB 镜像。
-        # 任一探针非 0 即 job 红(含 fs 写守卫:它已是判据任务)。
+        # Eleven probes run serially sharing one VERIFY_WORK dir -- the first probe derives the one-off verify
+        # image and qcow2, the rest reuse them (driver_init is idempotent), otherwise each would rebuild a ~7GB image.
+        # Any probe exiting non-zero turns the job red (incl. the fs write guard: it is a criterion task).
         shell: bash
         working-directory: daedalus-core
         env:
-          # 按 run 隔离:自托管 runner 的工作目录跨 run 持久化,固定路径会让上一次
-          # run 的 qcow2 冒充本次镜像的产物(2026-11-07 实测的假红就是这么来的)。
+          # Isolate per run: the self-hosted runner's working dir persists across runs, and a fixed path lets the previous
+          # run's qcow2 impersonate this run's image product (that is where the false red measured on 2026-11-07 came from).
           VERIFY_WORK: ${{ github.workspace }}/guest-probes-${{ github.run_id }}
-          # 本次构建推出的 manifest digest:十个探针共用同一个 VERIFY_WORK,
-          # 首个探针据此把本地镜像对齐到本次产物,后续探针命中同一指纹直接复用。
+          # The manifest digest pushed by this build: ten probes share one VERIFY_WORK, so the
+          # first probe aligns the local image with this build's product and the later probes reuse the same fingerprint.
           VERIFY_IMAGE_DIGEST: ${{ needs.build-image.outputs.image_digest }}
         run: |
           IMAGE="ghcr.io/$(printf '%s' '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/daedalus-os:${{ github.sha }}"
@@ -1602,9 +1606,9 @@ jobs:
           exit "$fail"
 
       - name: Stage guest-probe evidence (logs only; disk images excluded)
-        # 证据包过去传的是整个 run 工作目录(a2-source.tar 1.3GB 与 a2-vdb.qcow2
-        # 一并上传),30 天保留 → 2026-11-16 实测 GitHub 上积了 371 GB / 187 个 artifact。
-        # 探针的判据全在日志里(probe-*.log 1.5K–39K),磁盘没有诊断价值。
+        # The evidence bundle used to carry the whole run working dir (a2-source.tar 1.3GB and a2-vdb.qcow2
+        # went up with it), 30-day retention -> measured 2026-11-16: 371 GB / 187 artifacts piled up on GitHub.
+        # The probes' verdicts live entirely in the logs (probe-*.log 1.5K-39K); the disks have no diagnostic value.
         if: always()
         shell: bash
         working-directory: daedalus-core
@@ -1615,29 +1619,29 @@ jobs:
             || echo "::warning::证据挑选失败(见上方输出);磁盘镜像不会进入 artifact"
 
       - name: Upload guest probe evidence
-        # 失败时证据照样回传:每条探针的驱动日志与 guest 内原始输出是唯一线索。
+        # Evidence comes back even when the run fails: each probe's driver log and raw guest output are the only clues.
         #
-        # 2026-12-18 实测(run 50308745724)就是这一步红的:
+        # On 2026-12-18 (run 50308745724) this very step turned red:
         # `Failed to FinalizeArtifact: Unable to make request: ECONNRESET`
-        # —— 一次传输层抖动让整条腿变红,而那一刻网络并没有真的坏。
-        # upload-artifact 没有 retry 输入,能给的只有「再来一次」:
-        # 第一次失败让出来,由下面第二步重传。
+        # -- one transport-layer blip turned the whole leg red while the network was not really down.
+        # upload-artifact has no retry input, so the only thing available is "try again":
+        # the first failure is let through and the second step below re-uploads.
         if: always()
         id: upload-guest-probe-evidence
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deploy-verify-guest-probes-evidence
-          # 与 staging 步骤同步:只传 evidence/ 子目录(整目录会带上 a2-source.tar)。
+          # In sync with the staging step: upload only the evidence/ subdir (the whole dir would carry a2-source.tar).
           path: ${{ github.workspace }}/guest-probes-${{ github.run_id }}/evidence
           if-no-files-found: warn
           retention-days: 30
 
       - name: Upload guest probe evidence (retry)
-        # 只在第一次失败时跑;overwrite: true 先删同名 artifact 再传(第一次可能
-        # 已经在服务端建了半个 artifact)。
-        # 这一步**不加** continue-on-error —— 真失败仍判红:证据缺失必须有人看见,
-        # 否则等于把一次抖动换成一次静默的证据丢失。
+        # Runs only after the first attempt failed; overwrite: true deletes the same-named artifact before uploading (the first
+        # attempt may already have created half an artifact server-side).
+        # This step **does not** get continue-on-error -- a real failure still turns red: missing evidence must be seen by
+        # someone, otherwise one blip becomes a silent loss of evidence.
         if: always() && steps.upload-guest-probe-evidence.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1648,7 +1652,7 @@ jobs:
           overwrite: true
 
       - name: Prune stale guest-probes work dirs
-        # 同 deploy-verify-kvm 的理由:runner 持久化,每次 run 留下 ~1.3GB。
+        # Same reason as deploy-verify-kvm: the runner is persistent, each run leaves ~1.3GB.
         if: always()
         continue-on-error: true
         shell: bash
@@ -1658,13 +1662,13 @@ jobs:
             "${{ github.workspace }}" "guest-probes-"
 
 
-  # Release 保留策略:core 每推一次 main 产出约 2.7GB 资产(qcow2 1.27GB + ISO 1.46GB)。
-  # 2026-11-16 手工清过一次(31 → 2),当天又长回 6(11.7GB)—— 手工保留策略等于没有。
+  # Release retention policy: every core push to main produces ~2.7GB of assets (qcow2 1.27GB + ISO 1.46GB).
+  # Cleaned by hand once on 2026-11-16 (31 -> 2) and grew back to 6 (11.7GB) the same day -- a manual retention policy is no policy.
   prune-releases:
     name: Prune old releases (keep 3)
     needs: [build-qcow2, deploy-verify-iso]
-    # 只对出货档跑;与两条发布腿同源判断。!cancelled() 是有意的:发布腿挂掉
-    # 也该清理历史(脚本只删**旧**的 sha tag,不碰本次的、不碰 draft/语义版本号)。
+    # Runs only for the shipping tier; the same judgement as the two release legs. !cancelled() is deliberate: even if a
+    # release leg fails, history should be cleaned (the script deletes only **old** sha tags, never this run's, never drafts/semver tags).
     if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.PUSH) || github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     permissions:

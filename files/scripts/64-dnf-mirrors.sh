@@ -2,29 +2,36 @@
 
 set -xeuo pipefail
 
-# Daedalus 扩展:把 dnf 仓库切到国内镜像(Aliyun),build 在国内机器上跑速度
-# 从 ~MB/s 级提到 ~百 MB/s。
+# Daedalus extension: switch dnf repos to the Aliyun mirror, raising build
+# speed on machines in China from ~MB/s to ~100 MB/s.
 #
-# 踩坑史(按时间顺序,每次都修不全):
-#  1. 最初只 sed mirrorlist= → bootc 镜像用 metalink= 不是 mirrorlist=,漏了
-#  2. sed 也处理 metalink= → 但 bootc 镜像的 .repo 文件常常**只有 metalink= 没
-#     baseurl= 行**,只 sed 替换在没 baseurl 时不生效
-#  3. 加 grep -q baseurl + echo 追加 → 但 bootc 镜像的 appstream 仓库定义
-#     **不在 /etc/yum.repos.d/ 里**,而是在 /etc/dnf/dnf.conf 内嵌 section
-#  4. 加 dnf.conf 扫描 + cat 验证 → dnf 居然**还**有第 4 处来源(可能是
-#     /usr/share/dnf/repos/、modular repo、/etc/dnf/repos.d/...?)
+# Pitfall history (chronological; each fix was partial):
+#  1. First only sed'd mirrorlist= -> bootc images use metalink=, not
+#     mirrorlist=, so that missed.
+#  2. sed also handled metalink= -> but bootc .repo files often **have only
+#     metalink= and no baseurl= line**; sed replacement has no effect without
+#     baseurl.
+#  3. Added grep -q baseurl + echo append -> but bootc's appstream repo
+#     definition is **not in /etc/yum.repos.d/**, it is an inline section in
+#     /etc/dnf/dnf.conf.
+#  4. Added dnf.conf scanning + cat verification -> dnf **still** had a 4th
+#     source (maybe /usr/share/dnf/repos/, modular repos,
+#     /etc/dnf/repos.d/...?).
 #
-# 核弹方案(本版):**不再修任何旧文件**。直接:
-#  a) 禁用所有现有的 .repo 文件(enabled=0)
-#  b) 禁用 /etc/dnf/dnf.conf 里所有非 [main] section
-#  c) 创建全新的 /etc/yum.repos.d/daedalus-aliyun.repo,所有需要的 repo 都走阿里云
-#  d) dnf proxy 兜底
-#  e) 收尾跑 dnf repolist 打印启用的 repo,build log 一眼能看出对错
+# Nuclear option (this version): **never patch old files again**. Instead:
+#  a) disable all existing .repo files (enabled=0)
+#  b) disable all non-[main] sections in /etc/dnf/dnf.conf
+#  c) create a fresh /etc/yum.repos.d/daedalus-aliyun.repo with every needed
+#     repo pointing at Aliyun
+#  d) dnf proxy fallback
+#  e) finish with dnf repolist printing the enabled repos so the build log
+#     shows right/wrong at a glance
 
 ALIYUN_BASE="https://mirrors.aliyun.com"
 
-# === 步骤 1:禁用所有现有的 .repo 文件 ===
-# 保留文件名,只改 enabled=1 → enabled=0(其他字段不动,排查时还能看原配置)
+# === Step 1: disable all existing .repo files ===
+# Keep file names, only flip enabled=1 -> enabled=0 (other fields untouched so
+# the original config is still visible when debugging)
 for repo_file in /etc/yum.repos.d/*.repo; do
     if [ -f "${repo_file}" ]; then
         sed -i 's|^enabled=1|enabled=0|' "${repo_file}"
@@ -32,13 +39,13 @@ for repo_file in /etc/yum.repos.d/*.repo; do
     fi
 done
 
-# === 步骤 2:禁用 /etc/dnf/dnf.conf 里所有非 [main] section ===
-# bootc 镜像常把 repo 定义内嵌在 dnf.conf(像 [appstream]、[extras] 等等)。
-# 用 awk 重写:遇到 [main] 保留原样;遇到其他 [xxx] 整段 enabled=1 → enabled=0;
-# 非 section 内行(应该没有)原样。
+# === Step 2: disable all non-[main] sections in /etc/dnf/dnf.conf ===
+# bootc images often inline repo definitions in dnf.conf (e.g. [appstream],
+# [extras]). awk rewrite: keep [main] as-is; inside any other [xxx] flip
+# enabled=1 -> enabled=0; lines outside sections (none expected) stay as-is.
 DNF_CONF="/etc/dnf/dnf.conf"
 if [ -f "${DNF_CONF}" ]; then
-    # 备份方便回滚/debug
+    # Keep a backup for rollback/debug
     cp -p "${DNF_CONF}" "${DNF_CONF}.bak.64-dnf-mirrors"
     awk '
         BEGIN { in_non_main = 0 }
@@ -50,9 +57,10 @@ if [ -f "${DNF_CONF}" ]; then
     echo "64-dnf-mirrors: disabled all non-[main] sections in ${DNF_CONF} (备份 .bak.64-dnf-mirrors)"
 fi
 
-# === 步骤 3:创建全新的 daedalus-aliyun.repo(所有需要的 repo 都走阿里云) ===
-# dnf 找 repo 名时优先用启用的 .repo,新文件 enabled=1,旧的全 disabled=0,
-# 名字即使重复 dnf 也用启用的(daedalus- 前缀避免与原名冲突)。
+# === Step 3: create a fresh daedalus-aliyun.repo (all needed repos on Aliyun) ===
+# dnf prefers enabled .repo files; the new file is enabled=1 and the old ones
+# are all disabled=0, so even on a name clash dnf uses the enabled one (the
+# daedalus- prefix avoids clashing with original names).
 cat > /etc/yum.repos.d/daedalus-aliyun.repo <<'REPO_EOF'
 [daedalus-aliyun-baseos]
 name=Daedalus Aliyun BaseOS (AlmaLinux 10)
@@ -94,31 +102,35 @@ name=Daedalus Aliyun EPEL 10
 baseurl=https://mirrors.aliyun.com/epel/10/Everything/x86_64/
 enabled=1
 gpgcheck=1
-# 注意:不能用 file:///etc/pki/rpm-gpg/RPM-GPG-KEY-EPEL-10 —— 那个 key 文件由
-# epel-release 包安装,而本脚本(64)跑在 stage 0.5(装 epel-release 之前),
-# 文件尚不存在,dnf 刷 EPEL 元数据时会 Curl error 37 直接 exit 1。
-# 改用阿里云镜像上的 HTTPS key URL(dnf 会自动下载导入)。
+# Note: cannot use file:///etc/pki/rpm-gpg/RPM-GPG-KEY-EPEL-10 -- that key file
+# is installed by the epel-release package, while this script (64) runs in
+# stage 0.5 (before epel-release is installed), so the file does not exist yet
+# and dnf refreshing EPEL metadata dies with Curl error 37 (exit 1). Use the
+# HTTPS key URL on the Aliyun mirror instead (dnf downloads and imports it).
 gpgkey=https://mirrors.aliyun.com/epel/RPM-GPG-KEY-EPEL-10
 REPO_EOF
 echo "64-dnf-mirrors: created /etc/yum.repos.d/daedalus-aliyun.repo (6 repos 全部阿里云)"
 
-# === 步骤 3.5:补 /etc/dnf/vars/releasever ===
-# kitten 基座镜像**没有** almalinux-release / system-release 包,/etc/dnf/vars/ 里
-# 只有 stream。于是任何引用 $releasever 的仓库(镜像里残留的 kitten mirrorlist 就是)
-# 会带着**字面量** "$releasever" 去请求 → 404,dnf 因该仓库元数据取不到而中止整个
-# 事务。后果不止是慢:镜像在**容器 / 构建器上下文**里根本装不了包 —— `dnf install`
-# 失败,`bootc-image-builder --type iso`(要下 Anaconda 环境 RPM)直接构建失败。
-# 这里补上 releasever,值与 baseurl 里的 /almalinux/10/ 一致。
+# === Step 3.5: provide /etc/dnf/vars/releasever ===
+# The kitten base image **lacks** the almalinux-release / system-release
+# package and /etc/dnf/vars/ only has stream. So any repo referencing
+# $releasever (such as the leftover kitten mirrorlist) requests the literal
+# string "$releasever" -> 404, and dnf aborts the whole transaction because
+# that repo's metadata is unreachable. Worse than slow: the image cannot
+# install packages at all in a **container / builder context** -- `dnf install`
+# fails and `bootc-image-builder --type iso` (which downloads Anaconda
+# environment RPMs) fails outright. Provide releasever here, matching the
+# /almalinux/10/ in the baseurl.
 echo 10 > /etc/dnf/vars/releasever
 echo "64-dnf-mirrors: 写入 /etc/dnf/vars/releasever=10(修 \$releasever 无法展开导致的 404)"
 
-# === 步骤 4:dnf proxy 兜底(任何漏网的 repo 走 host proxy) ===
+# === Step 4: dnf proxy fallback (any leftover repo goes via host proxy) ===
 if [ -n "${HTTP_PROXY:-}" ]; then
     echo "proxy=${HTTP_PROXY}" >> /etc/dnf/dnf.conf
     echo "64-dnf-mirrors: dnf proxy=${HTTP_PROXY} (兜底)"
 fi
 
-# === 步骤 5:验证 — dnf repolist 一眼能看出启用了哪些 repo ===
+# === Step 5: verify -- dnf repolist shows at a glance which repos are enabled ===
 echo "===== 64-dnf-mirrors 验证 dnf repolist ====="
 dnf --disablerepo="*" --enablerepo="daedalus-aliyun-*" repolist 2>&1 || true
 echo "===== 验证完毕 ====="
