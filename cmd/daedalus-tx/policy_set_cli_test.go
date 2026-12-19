@@ -1,7 +1,7 @@
 package main
 
-// policy_set_cli_test.go —— policy.set 的 CLI 全链路测试。
-// 经由 run(argv...) 走 begin→propose→apply→rollback→status 完整回路。
+// policy_set_cli_test.go -- full CLI loop tests for policy.set.
+// Through run(argv...) the full begin->propose->apply->rollback->status loop is exercised.
 
 import (
 	"os"
@@ -12,10 +12,11 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/policy"
 )
 
-// setPolicyFilePathForTest 把 package var policyFilePath 临时改为 path(模拟 manager
-// 把目标 policy.toml 改到测试目录),测试结束自动还原。CLI 路径是 --policy-dir,
-// 但 harness 的 run() 暂未提供 policy_dir 旗标透传; 走 package var 直改是 v1
-// 测试的最简方式,见 plan "what's left to the builder"。
+// setPolicyFilePathForTest temporarily changes the package var policyFilePath to path
+// (simulating a manager that moves the target policy.toml into a test directory) and
+// restores it when the test ends. The CLI flag is --policy-dir, but the harness's
+// run() does not yet forward policy_dir; changing the package var directly is the
+// simplest v1 test path.
 func setPolicyFilePathForTest(t *testing.T, path string) {
 	t.Helper()
 	orig := policyFilePath
@@ -61,12 +62,12 @@ func TestPolicySet_CLI_RoundTrip_Loaded(t *testing.T) {
 	if st.Status != "rolled_back" {
 		t.Fatalf("终态异常: %+v", st)
 	}
-	// 文件经 apply + rollback 恢复,应为 origContent
+	// The file is restored by apply + rollback and should equal origContent
 	got, _ := os.ReadFile(targetPath)
 	if string(got) != string(origContent) {
 		t.Errorf("rollback 后文件未恢复, got %q", got)
 	}
-	// 盖章: begin + apply + rollback = 3 条同 tx_id
+	// Stamping: begin + apply + rollback = 3 records with the same tx_id
 	recs := readAudit(t, logPath)
 	if got := inTxCount(recs, id); got != 3 {
 		t.Fatalf("in-tx 记录数 = %d, want 3", got)
@@ -93,7 +94,7 @@ func TestPolicySet_CLI_RoundTrip_AbsentReversible(t *testing.T) {
 	if c, out, e := rc("apply", id); c != exitOK {
 		t.Fatalf("apply 退出码 = %d; stderr: %s out=%s", c, e, out)
 	}
-	// apply 后文件应为 sentinel
+	// After apply the file should be the sentinel
 	got, _ := os.ReadFile(targetPath)
 	if string(got) != policy.DisabledSentinel {
 		t.Fatalf("absent apply 后文件应为 sentinel, got %q", got)
@@ -106,7 +107,7 @@ func TestPolicySet_CLI_RoundTrip_AbsentReversible(t *testing.T) {
 	if string(got) != string(origContent) {
 		t.Errorf("absent rollback 应恢复原内容(kill switch 可逆), got %q", got)
 	}
-	// 链 + 盖章
+	// Chain + stamping
 	recs := readAudit(t, logPath)
 	if got := inTxCount(recs, id); got != 3 {
 		t.Fatalf("in-tx 记录数 = %d, want 3", got)

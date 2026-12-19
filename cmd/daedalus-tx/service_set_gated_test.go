@@ -1,12 +1,14 @@
 package main
 
-// service_set_gated_test.go —— service.set 对真实 systemd user manager 的
-// 端到端门控测试(正向路径的 Go 形态)。门控协议: 经注入缝
-// systemctlUserBinary 探测 `systemctl --user show-environment`, 失败即
-// t.Skip("no user manager") —— 无用户会话的 CI(headless runner)恒绿。
-// 通过时把一次性 oneshot fixture 写进真实 ~/.config/systemd/user, 全 CLI
-// 回路 begin→propose(started)→apply→观测 active→rollback→观测恢复到
-// inactive→status, t.Cleanup 强制 stop + 删 fixture + daemon-reload。
+// service_set_gated_test.go -- end-to-end gated test of service.set against the real
+// systemd user manager (the Go form of the positive path). Gating protocol: probe
+// `systemctl --user show-environment` through the injection seam systemctlUserBinary,
+// skipping with t.Skip("no user manager") on failure -- always green on CI without a
+// user session (headless runner).
+// When it passes, a disposable oneshot fixture is written into the real
+// ~/.config/systemd/user and the full CLI loop runs begin->propose(started)->apply->
+// observe active->rollback->observe back to inactive->status; t.Cleanup forces stop +
+// removes the fixture + daemon-reload.
 
 import (
 	"crypto/rand"
@@ -19,7 +21,7 @@ import (
 	"testing"
 )
 
-// showActiveState 用真 systemctl 读一个单元的 ActiveState(门控测试专用)。
+// showActiveState reads a unit's ActiveState with the real systemctl (for the gated test only).
 func showActiveState(t *testing.T, unit string) string {
 	t.Helper()
 	data, err := exec.Command(systemctlUserBinary, "--user", "show", unit, "--property=ActiveState").Output()
@@ -29,11 +31,12 @@ func showActiveState(t *testing.T, unit string) string {
 	return strings.TrimPrefix(strings.TrimSpace(string(data)), "ActiveState=")
 }
 
-// TestServiceSet_Gated_UserManagerRoundtrip 是正向路径的 Go 形态:
-// 先经注入缝探测 `systemctl --user show-environment`, 失败即 t.Skip —— 无用户
-// 会话的 CI 恒绿。通过时把一次性 fixture 单元放进真实 ~/.config/systemd/user,
-// 走 begin→propose(started)→apply→(观测 active)→rollback→(观测恢复到 inactive),
-// t.Cleanup 负责 stop + 删 fixture + daemon-reload(plan 强制 teardown)。
+// TestServiceSet_Gated_UserManagerRoundtrip is the Go form of the positive path:
+// first probe `systemctl --user show-environment` through the injection seam, t.Skip on
+// failure -- always green on CI without a user session. When it passes, a disposable
+// fixture unit goes into the real ~/.config/systemd/user, then
+// begin->propose(started)->apply->(observe active)->rollback->(observe back to inactive),
+// with t.Cleanup responsible for stop + fixture removal + daemon-reload.
 func TestServiceSet_Gated_UserManagerRoundtrip(t *testing.T) {
 	if err := exec.Command(systemctlUserBinary, "--user", "show-environment").Run(); err != nil {
 		t.Skip("no user manager")

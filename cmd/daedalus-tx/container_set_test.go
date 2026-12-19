@@ -1,11 +1,13 @@
 package main
 
-// container_set_test.go —— container.set 适配器正向行为测试。
+// container_set_test.go -- positive behaviour tests for the container.set adapter.
 //
-// podman 一律经包级注入缝 podmanExecutable 指向 t.TempDir() 下的 shell 夹具
-// (模式镜像 task_set_test.go:installFakeSystemctl): 每次调用把 "$*" 追加进
-// capture 文件(一行一次调用),"$2"=="inspect" 且 "$3"=="--type" 时按夹具回显
-// JSON,其他子命令返回 0。绝不触碰宿主真实 podman —— 测试确定性 + 隔离性双重保证。
+// podman always goes through the package-level injection seam podmanExecutable,
+// pointing at a shell fixture under t.TempDir() (modelled on
+// task_set_test.go:installFakeSystemctl): every call appends "$*" to the capture
+// file (one line per call), and when "$2"=="inspect" and "$3"=="--type" it echoes
+// the fixture JSON while other subcommands return 0. The host's real podman is never
+// touched -- determinism and isolation in one.
 
 import (
 	"context"
@@ -20,9 +22,10 @@ import (
 	"github.com/Daedalusys/daedalus-core/internal/tx"
 )
 
-// installFakePodman 安装假 podman 并注入包级变量(测试结束自动还原)。
-// inspectJSON 是 `inspect --type container --format json <name>` 的固定回显;
-// 其他子命令(start/stop/rm)返回 exitCode。
+// installFakePodman installs a fake podman and injects it into the package-level
+// variable (restored automatically when the test ends).
+// inspectJSON is the fixed echo of `inspect --type container --format json <name>`;
+// other subcommands (start/stop/rm) return exitCode.
 func installFakePodman(t *testing.T, inspectJSON string, exitCode int) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -47,9 +50,11 @@ func installFakePodman(t *testing.T, inspectJSON string, exitCode int) string {
 	return capture
 }
 
-// withNonRootEuid 临时把 geteuid 翻为 1000(模拟普通用户),测试结束自动还原。
-// euid 守门是 Propose/Apply/Rollback 三段共用前置,unit / guard 测试都需要
-// 走在 user-domain 才不会被 rootful 守门错拒。
+// withNonRootEuid temporarily flips geteuid to 1000 (simulating an ordinary user),
+// restored automatically when the test ends.
+// The euid gate is a shared precondition of the Propose/Apply/Rollback segments, so
+// both the unit and the guard tests must run in the user domain or the rootful gate
+// would reject them by mistake.
 func withNonRootEuid(t *testing.T) {
 	t.Helper()
 	orig := geteuid
@@ -146,10 +151,10 @@ func TestContainerSet_Propose_RejectsInvalidName(t *testing.T) {
 	installFakePodman(t, "[]", 0)
 
 	for _, name := range []string{
-		"a b",    // 空格
-		"a/b",    // 路径分隔
-		"-x",     // 前导中划线(argv 注入)
-		"a\x00b", // 空字节(经 json.Marshal 转 \u0000)
+		"a b",    // space
+		"a/b",    // path separator
+		"-x",     // leading hyphen (argv injection)
+		"a\x00b", // NUL byte (json.Marshal turns it into \u0000)
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := containerSetAdapter{}
@@ -168,7 +173,7 @@ func TestContainerSet_Propose_RejectsInvalidName(t *testing.T) {
 	}
 }
 
-// notFoundInspect 制造容器不存在的 fixture: podman inspect 返回空数组 + rc=0.
+// notFoundInspect builds the fixture for a missing container: podman inspect returns an empty array + rc=0.
 const notFoundInspect = `[]`
 
 func TestContainerSet_Propose_RejectsPresentWhenAbsent(t *testing.T) {
@@ -280,7 +285,7 @@ func TestContainerSet_Propose_RejectsTrailingJSON(t *testing.T) {
 
 // ===== Apply =====
 
-// mustBuildContainerSetBefore 构造 before_state JSON(Apply/Rollback 测试共用).
+// mustBuildContainerSetBefore builds the before_state JSON (shared by the Apply/Rollback tests).
 func mustBuildContainerSetBefore(t *testing.T, name, id string, running bool, image, status string) json.RawMessage {
 	t.Helper()
 	b, err := json.Marshal(containerSetBefore{
@@ -296,7 +301,7 @@ func mustBuildContainerSetBefore(t *testing.T, name, id string, running bool, im
 	return b
 }
 
-// readPodmanCalls 读 capture 为"每次调用一行 argv"的切片;不存在 → nil.
+// readPodmanCalls reads the capture into a slice of "one argv line per call"; missing file -> nil.
 func readPodmanCalls(t *testing.T, capture string) []string {
 	t.Helper()
 	data, err := os.ReadFile(capture)
@@ -335,8 +340,8 @@ func TestContainerSet_Apply_Present_Idempotent(t *testing.T) {
 	}
 }
 
-// TestContainerSet_Apply_Absent_RmForceWhenContainerExists 锁「容器存在时才 rm」:
-// inspect 回存在容器 ⇒ Apply 先观测再发 rm --force。
+// TestContainerSet_Apply_Absent_RmForceWhenContainerExists pins "rm only when the container
+// exists": inspect echoes an existing container => Apply observes first, then issues rm --force.
 func TestContainerSet_Apply_Absent_RmForceWhenContainerExists(t *testing.T) {
 	withNonRootEuid(t)
 	capture := installFakePodman(t,
@@ -428,7 +433,7 @@ func TestContainerSet_Apply_Stopped_NoOpWhenAlreadyStopped(t *testing.T) {
 
 // ===== Rollback =====
 
-// absentBefore 构造 absent + 容器不曾存在的快照(ContainerID 空字符串).
+// absentBefore builds the snapshot for absent plus a container that never existed (empty ContainerID).
 func absentBefore(t *testing.T, name string) json.RawMessage {
 	t.Helper()
 	b, err := json.Marshal(containerSetBefore{ContainerName: name})
@@ -462,8 +467,8 @@ func TestContainerSet_Rollback_Absent_NoOpWithNote(t *testing.T) {
 }
 
 func TestContainerSet_Rollback_RestoresStoppedFromStarted(t *testing.T) {
-	// before 记录了"stopped"现况; Apply 发了 `start web` 到达 running;
-	// Rollback 应还原到 stopped,调 `stop web`(幂等)。
+	// before recorded the "stopped" state; Apply issued `start web` to reach running;
+	// Rollback should restore stopped, issuing `stop web` (idempotent).
 	withNonRootEuid(t)
 	capture := installFakePodman(t, "[]", 0)
 
@@ -482,8 +487,8 @@ func TestContainerSet_Rollback_RestoresStoppedFromStarted(t *testing.T) {
 }
 
 func TestContainerSet_Rollback_RestoresRunningFromStopped(t *testing.T) {
-	// before 记录了"running"现况; Apply 发了 `stop web`;
-	// Rollback 应还原到 running,调 `start web`.
+	// before recorded the "running" state; Apply issued `stop web`;
+	// Rollback should restore running, issuing `start web`.
 	withNonRootEuid(t)
 	capture := installFakePodman(t, "[]", 0)
 
@@ -502,8 +507,8 @@ func TestContainerSet_Rollback_RestoresRunningFromStopped(t *testing.T) {
 }
 
 func TestContainerSet_Rollback_PresentFromPresent(t *testing.T) {
-	// before 记录了"running"(present assert 场景下 BeforeState 也填); Rollback
-	// 按 running=true 映射到 `start`(幂等).
+	// before recorded "running" (BeforeState is filled in the present-assert case too);
+	// Rollback maps running=true to `start` (idempotent).
 	withNonRootEuid(t)
 	capture := installFakePodman(t, "[]", 0)
 

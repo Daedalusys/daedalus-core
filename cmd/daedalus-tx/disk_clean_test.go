@@ -1,14 +1,16 @@
 package main
 
-// disk_clean_test.go —— disk.clean 适配器的单元测试。
+// disk_clean_test.go -- unit tests for the disk.clean adapter.
 //
-// 覆盖:
-//   - TestDiskCleanRoundTrip: tmpdir + 2 个文件 → Propose → Apply 验证
-//     文件已删 → Rollback 验证空文件已重建,mode 保留。
-//   - TestDiskCleanRollbackRestoresDirectory: 目录目标 Apply 删目录 →
-//     Rollback 必须重建为目录(而非空文件),即 I2 修后的 IsDir 分支。
-//   - TestDiskCleanPathGuardRejects: /etc/shadow 写二档拒。
-//   - TestDiskCleanDisallowUnknownFields: 多余键即拒。
+// Coverage:
+//   - TestDiskCleanRoundTrip: tmpdir + 2 files -> Propose -> Apply verifies the
+//     files are gone -> Rollback verifies the empty files are recreated with the
+//     mode preserved.
+//   - TestDiskCleanRollbackRestoresDirectory: a directory target is removed by Apply ->
+//     Rollback must recreate it as a directory (not an empty file), i.e. the IsDir
+//     branch after the I2 fix.
+//   - TestDiskCleanPathGuardRejects: a write to /etc/shadow is rejected at tier two.
+//   - TestDiskCleanDisallowUnknownFields: an extra key is rejected.
 
 import (
 	"context"
@@ -83,7 +85,7 @@ func TestDiskCleanRoundTrip(t *testing.T) {
 }
 
 func TestDiskCleanRollbackRestoresDirectory(t *testing.T) {
-	// I2 修后 Rollback 必须按 IsDir 重建;目录删后还原为目录而非空文件。
+	// After the I2 fix Rollback must rebuild according to IsDir; a removed directory is restored as a directory, not an empty file.
 	root := t.TempDir()
 	withAllowedDirsTest(t, []string{root})
 

@@ -1,14 +1,19 @@
 package main
 
-// adapters_test.go —— 测试专用适配器(仅 _test 期注册, 生产注册表恒空)。
+// adapters_test.go -- test-only adapters (registered during _test runs only;
+// the production registry stays empty).
 //
-//   - noop:       Propose 返回非空 before/after(使其进入回滚计划), Apply/Rollback 均成功;
-//   - failapply:  Propose 非空 before, Apply 恒失败(Returncode 1 + Error)—— 供
-//                 "失败步 → MarkFailed + 部分回滚"测试钉桩;
-//   - nobefore:   Propose 返回**空** before —— 该步不进回滚计划(BuildRollbackPlan 依
-//                 BeforeState 非空筛选), 钉"无快照即无逆"的筛选面。
+//   - noop:       Propose returns non-empty before/after (so the step enters the
+//                 rollback plan), Apply/Rollback both succeed;
+//   - failapply:  Propose returns a non-empty before, Apply always fails
+//                 (Returncode 1 + Error) -- the stub for the "failed step ->
+//                 MarkFailed + partial rollback" test;
+//   - nobefore:   Propose returns an **empty** before -- such a step stays out of
+//                 the rollback plan (BuildRollbackPlan filters on non-empty
+//                 BeforeState), pinning the "no snapshot, no inverse" filter.
 //
-// 用 init 注册: go test 加载本文件即生效, 而 `go build` 生产二进制永不包含它们。
+// Registered via init: it takes effect when go test loads this file, while a
+// `go build` production binary never includes them.
 
 import (
 	"context"
@@ -50,7 +55,7 @@ func (failApplyAdapter) Rollback(_ context.Context, _ tx.Step) tx.OpResult {
 type noBeforeAdapter struct{}
 
 func (noBeforeAdapter) Propose(_ context.Context, _ json.RawMessage) (json.RawMessage, json.RawMessage, error) {
-	return nil, json.RawMessage(`{"after":"x"}`), nil // before 空 → 不进回滚计划
+	return nil, json.RawMessage(`{"after":"x"}`), nil // empty before -> not in the rollback plan
 }
 func (noBeforeAdapter) Apply(_ context.Context, _ tx.Step) tx.OpResult {
 	return tx.OpResult{Returncode: 0}

@@ -1,15 +1,17 @@
 package main
 
-// organize_move_test.go —— organize.move 适配器的单元测试。
+// organize_move_test.go -- unit tests for the organize.move adapter.
 //
-// 覆盖:
-//   - TestOrganizeMoveRoundTrip: tmpdir + 2 个文件 → Propose → Apply →
-//     验证文件已落到 to;→ Rollback → 验证 from 已恢复存在(content 仍是
-//     新值,因 os.Rename 不复制 inode,与 issue #3 范围对齐)。
-//   - TestOrganizeMovePathGuardRejects: Propose 对 /etc/shadow 写二档拒,
-//     before/after 必须为 nil,err 必须非空。
-//   - TestOrganizeMoveDisallowUnknownFields: 多余 JSON 键即拒(防手改注入)。
-//   - TestOrganizeMoveRejectsFromEqualsTo: from 与 to 同路径即拒。
+// Coverage:
+//   - TestOrganizeMoveRoundTrip: tmpdir + 2 files -> Propose -> Apply ->
+//     verify the files landed in to; -> Rollback -> verify from exists again (the
+//     content is still the new value, since os.Rename does not copy the inode,
+//     matching issue #3 scope).
+//   - TestOrganizeMovePathGuardRejects: Propose rejects a write to /etc/shadow at
+//     tier two; before/after must be nil and err must be non-nil.
+//   - TestOrganizeMoveDisallowUnknownFields: an extra JSON key is rejected (blocks
+//     hand-edit injection).
+//   - TestOrganizeMoveRejectsFromEqualsTo: from equal to to is rejected.
 
 import (
 	"context"
@@ -23,7 +25,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/pathguard"
 )
 
-// withAllowedDirs 临时把 pathguard.AllowedDirs 替换为指定白名单,测试结束还原。
+// withAllowedDirs temporarily replaces pathguard.AllowedDirs with the given allowlist and restores it when the test ends.
 func withAllowedDirs(t *testing.T, dirs []string) {
 	t.Helper()
 	prev := pathguard.AllowedDirs
@@ -113,7 +115,7 @@ func TestOrganizeMoveRoundTrip(t *testing.T) {
 }
 
 func TestOrganizeMovePathGuardRejects(t *testing.T) {
-	// 白名单不含 /etc: ValidateWritePath 对 /etc/shadow 直接拒。
+	// The allowlist excludes /etc: ValidateWritePath rejects /etc/shadow outright.
 	withAllowedDirs(t, []string{"/tmp"})
 
 	raw := json.RawMessage(`{"plan_id":"x","moves":[{"from":"/etc/shadow","to":"/tmp/shadow","size_bytes":0,"rule":"by_ext"}]}`)
@@ -128,7 +130,7 @@ func TestOrganizeMovePathGuardRejects(t *testing.T) {
 }
 
 func TestOrganizeMoveDisallowUnknownFields(t *testing.T) {
-	// 多余键 "evil" 必须被 DisallowUnknownFields 拒。
+	// The extra key "evil" must be rejected by DisallowUnknownFields.
 	raw := json.RawMessage(`{"plan_id":"x","moves":[{"from":"/tmp/a","to":"/tmp/b","evil":1}]}`)
 	a := organizeMoveAdapter{}
 	_, _, err := a.Propose(context.Background(), raw)

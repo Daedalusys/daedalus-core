@@ -1,9 +1,12 @@
 package main
 
-// main_test.go —— daedalus-tx CLI 端到端测试(直接调 run(), 不 spawn 子进程)。
-// 夹具经 t.Setenv 隔离: DAEDALUS_TX_DIR→t.TempDir, DAEDALUS_AUDIT_LOG_PATH→临时 jsonl。
-// 承重断言: 盖章规则(仅 begin/apply/rollback 带 tx_id)、事务链经 audit.Verify 通过、
-// stdout JSON 契约、退出码、路径门、失败步 → MarkFailed + 部分回滚。
+// main_test.go -- end-to-end tests for the daedalus-tx CLI (calling run() directly,
+// without spawning a subprocess).
+// Fixtures are isolated via t.Setenv: DAEDALUS_TX_DIR->t.TempDir,
+// DAEDALUS_AUDIT_LOG_PATH->a temp jsonl.
+// Load-bearing assertions: the stamping rule (only begin/apply/rollback carry a
+// tx_id), the transaction chain passing audit.Verify, the stdout JSON contract,
+// exit codes, path gates, and failed step -> MarkFailed + partial rollback.
 
 import (
 	"bytes"
@@ -17,7 +20,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/audit"
 )
 
-// harness 建一个隔离环境并返回 (audit 日志路径, runCapture 闭包)。
+// harness builds an isolated environment and returns (audit log path, runCapture closure).
 func harness(t *testing.T) (string, func(...string) (int, string, string)) {
 	t.Helper()
 	d := t.TempDir()
@@ -31,7 +34,7 @@ func harness(t *testing.T) (string, func(...string) (int, string, string)) {
 	}
 }
 
-// doBegin 跑 begin 并解析出 tx_id(stdout 契约 {"tx_id":"..."})。
+// doBegin runs begin and parses out the tx_id (stdout contract {"tx_id":"..."}).
 func doBegin(t *testing.T, rc func(...string) (int, string, string)) string {
 	t.Helper()
 	code, out, errOut := rc("begin")
@@ -48,7 +51,7 @@ func doBegin(t *testing.T, rc func(...string) (int, string, string)) string {
 	return doc.TxID
 }
 
-// auditRec 是审计行按需读取的最小视图。
+// auditRec is the minimal view for reading audit lines as needed.
 type auditRec struct {
 	Tool      string `json:"tool"`
 	Outcome   string `json:"outcome"`
@@ -57,7 +60,7 @@ type auditRec struct {
 	EntryHash string `json:"entry_hash"`
 }
 
-// readAudit 读取全部审计行(逐行 JSON)。
+// readAudit reads every audit line (one JSON document per line).
 func readAudit(t *testing.T, path string) []auditRec {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -95,7 +98,7 @@ func mustVerify(t *testing.T, path string) {
 	}
 }
 
-// statusDoc 是事务日志 stdout 的解析视图。
+// statusDoc is the parsed view of the transaction log stdout.
 type statusDoc struct {
 	ID     string `json:"id"`
 	Status string `json:"status"`
@@ -121,14 +124,14 @@ func TestTx_Roundtrip_StampingRuleAndChain(t *testing.T) {
 	logPath, rc := harness(t)
 	id := doBegin(t, rc)
 
-	// propose 两步(noop)—— 每次产出一条**空 tx_id**外围审计。
+	// propose twice (noop) -- each call produces an **empty tx_id** outer audit entry.
 	for _, arg := range []string{`{"n":1}`, `{"n":2}`} {
 		code, _, errOut := rc("propose", id, "noop", arg)
 		if code != exitOK {
 			t.Fatalf("propose 退出码 = %d; stderr: %s", code, errOut)
 		}
 	}
-	// apply 两步 → 两条 tx_apply 步 1..2。
+	// apply two steps -> two tx_apply entries for steps 1..2.
 	code, out, errOut := rc("apply", id)
 	if code != exitOK {
 		t.Fatalf("apply 退出码 = %d; stderr: %s\nout=%s", code, errOut, out)
@@ -136,21 +139,21 @@ func TestTx_Roundtrip_StampingRuleAndChain(t *testing.T) {
 	if st := parseStatus(t, out); st.Status != "applied" || len(st.Steps) != 2 {
 		t.Fatalf("apply 后状态异常: %+v", st)
 	}
-	// status —— 空 tx_id 外围审计。
+	// status -- an empty tx_id outer audit entry.
 	if c, _, e := rc("status", id); c != exitOK {
 		t.Fatalf("status 退出码 = %d; stderr: %s", c, e)
 	}
-	// rollback 两步 → 两条 tx_rollback 步 3..4。
+	// rollback two steps -> two tx_rollback entries for steps 3..4.
 	if c, _, e := rc("rollback", id); c != exitOK {
 		t.Fatalf("rollback 退出码 = %d; stderr: %s", c, e)
 	}
 
 	recs := readAudit(t, logPath)
-	// 盖章规则: 该 tx_id 的 in-tx 记录恰为 begin(1)+apply(2)+rollback(2)=5。
+	// Stamping rule: the in-tx records for this tx_id are exactly begin(1)+apply(2)+rollback(2)=5.
 	if got := inTxCount(recs, id); got != 5 {
 		t.Fatalf("同 tx_id 记录数 = %d, want 5 (begin+2apply+2rollback)", got)
 	}
-	// propose/status 外围条目必须 tx_id 为空。
+	// The outer entries for propose/status must carry an empty tx_id.
 	var plain int
 	for _, r := range recs {
 		if r.TxID == "" {
@@ -163,7 +166,7 @@ func TestTx_Roundtrip_StampingRuleAndChain(t *testing.T) {
 	if plain != 3 { // 2 propose + 1 status
 		t.Fatalf("外围(空 tx_id)条目数 = %d, want 3", plain)
 	}
-	// in-tx 步序升序 0..4。
+	// The in-tx step order ascends 0..4.
 	var steps []int
 	for _, r := range recs {
 		if r.TxID == id {
@@ -175,7 +178,7 @@ func TestTx_Roundtrip_StampingRuleAndChain(t *testing.T) {
 			t.Fatalf("in-tx 步序非升序连续: %+v (index %d = %d)", steps, i, s)
 		}
 	}
-	// 工具名映射。
+	// Tool name mapping.
 	tools := map[string]bool{}
 	for _, r := range recs {
 		tools[r.Tool] = true
@@ -185,19 +188,21 @@ func TestTx_Roundtrip_StampingRuleAndChain(t *testing.T) {
 			t.Fatalf("缺少审计 tool %s", want)
 		}
 	}
-	// 双链端到端: 整条日志经 audit.Verify 通过(全局 + 逐事务)。
+	// Dual-chain end to end: the whole log passes audit.Verify (global + per transaction).
 	mustVerify(t, logPath)
 }
 
 func TestTx_BeginSeedsGenesisFromAudit(t *testing.T) {
 	logPath, rc := harness(t)
-	// 前置一条真实非 tx 记录(模拟 shell 调用), 事务 begin 应越过它挂创世。
+	// Prepend a real non-tx record (simulating a shell call); the transaction begin must
+	// chain past it and hang genesis off it.
 	if _, err := audit.LogAudit(audit.Entry{Identity: "cli", Tool: "shell_exec",
 		Args: audit.NewObject(), Outcome: "success", LogPath: logPath}); err != nil {
 		t.Fatal(err)
 	}
 	id := doBegin(t, rc)
-	// 核对 begin 落盘行的 tx_prev_hash = 前置那条非 tx 记录的 entry_hash(非 64 零创世)。
+	// Check that the persisted begin row's tx_prev_hash equals the entry_hash of the
+	// preceding non-tx record (not the 64-zero genesis).
 	data, _ := os.ReadFile(logPath)
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
 	nonTxHash := auditLineField(t, lines[0], "entry_hash")
@@ -211,7 +216,7 @@ func TestTx_BeginSeedsGenesisFromAudit(t *testing.T) {
 	mustVerify(t, logPath)
 }
 
-// auditLineField 取某条审计行的顶层字符串字段。
+// auditLineField reads a top-level string field of an audit line.
 func auditLineField(t *testing.T, line, key string) string {
 	t.Helper()
 	var m map[string]any
@@ -231,7 +236,7 @@ func TestTx_FailedApplyMarksFailedAndPartialRollback(t *testing.T) {
 	if c, _, e := rc("propose", id, "failapply", `{}`); c != exitOK {
 		t.Fatalf("propose failapply: %d %s", c, e)
 	}
-	// apply: step1(noop)成功 → step2(failapply)失败 → exit 1 + {"error":...}。
+	// apply: step1(noop) succeeds -> step2(failapply) fails -> exit 1 + {"error":...}.
 	code, out, _ := rc("apply", id)
 	if code != exitRuntime {
 		t.Fatalf("失败 apply 退出码 = %d, want 1; out=%s", code, out)
@@ -240,7 +245,8 @@ func TestTx_FailedApplyMarksFailedAndPartialRollback(t *testing.T) {
 	if json.Unmarshal([]byte(strings.TrimSpace(out)), &e) != nil || !strings.Contains(e.Error, "boom") {
 		t.Fatalf("失败 apply 应回含 boom 的 error 文档, 实得 %q", out)
 	}
-	// 状态经 status 回读: failed + 步骤 OpResult 落盘(noop 成功 / failapply error boom)。
+	// The state read back via status: failed + the step OpResults persisted
+	// (noop succeeded / failapply error boom).
 	c2, statusOut, _ := rc("status", id)
 	if c2 != exitOK {
 		t.Fatalf("失败后 status 仍应可读, 得 %d", c2)
@@ -252,16 +258,18 @@ func TestTx_FailedApplyMarksFailedAndPartialRollback(t *testing.T) {
 	if len(st.Steps) != 2 || st.Steps[0].OpResult.Returncode != 0 || st.Steps[1].OpResult.Error != "boom" {
 		t.Fatalf("步骤 OpResult 不符: %+v", st.Steps)
 	}
-	// rollback(失败事务) → 只回滚已成功的前缀(noop), 仍成功, 状态保持 failed。
+	// rollback (failed transaction) -> rolls back only the successful prefix (noop), still
+	// succeeds, and the state stays failed.
 	if c, _, e := rc("rollback", id); c != exitOK {
 		t.Fatalf("部分回滚退出码 = %d; stderr: %s", c, e)
 	}
 	recs := readAudit(t, logPath)
-	// in-tx: begin + apply(noop) + apply(fail) + rollback(noop) = 4。
+	// in-tx: begin + apply(noop) + apply(fail) + rollback(noop) = 4.
 	if got := inTxCount(recs, id); got != 4 {
 		t.Fatalf("失败往返 in-tx 记录数 = %d, want 4", got)
 	}
-	// rollback 那条 outcome 应为 success(noop 回滚成功), failapply 步 outcome=error。
+	// The rollback entry's outcome should be success (the noop rolled back fine), while the
+	// failapply step's outcome is error.
 	var sawErrApply, sawOkRollback bool
 	for _, r := range recs {
 		if r.TxID == id && r.Tool == "daedalus_tx_apply" && r.Outcome == "error" {
@@ -274,14 +282,16 @@ func TestTx_FailedApplyMarksFailedAndPartialRollback(t *testing.T) {
 	if !sawErrApply || !sawOkRollback {
 		t.Fatalf("失败/回滚 outcome 缺失: errApply=%v okRollback=%v", sawErrApply, sawOkRollback)
 	}
-	mustVerify(t, logPath) // 失败步仍是合法盖章链 → Verify 通过
+	mustVerify(t, logPath) // A failed step is still a legal stamping chain -> Verify passes
 }
 
-// TestTx_ResolveCrashRecovery 守门测试:apply 中途进程崩溃留下的 applying 卡死态
-// 必须有一条显式恢复路径(resolve → failed),且恢复前 apply/rollback 双双拒入
-// (fail-closed, 不掩盖半途状态)、恢复后 rollback 不盲回滚未证步骤。
-// 崩溃形态用 tx.Load + MarkApplying 精确复刻:磁盘上是 applying 且各步
-// OpResult 未固化(全零),与真实半途被杀逐字节同形。
+// TestTx_ResolveCrashRecovery is a gate test: the applying stuck state left by a
+// process crashing mid-apply needs an explicit recovery path (resolve -> failed), and
+// before recovery both apply and rollback must refuse entry (fail-closed, never masking
+// the half-done state); after recovery rollback must not blindly roll back unproven steps.
+// The crash shape is reproduced precisely with tx.Load + MarkApplying: on disk the
+// state is applying and each step's OpResult is unpersisted (all zero), byte-for-byte
+// the same shape as a real mid-flight kill.
 func TestTx_ResolveCrashRecovery(t *testing.T) {
 	logPath, rc := harness(t)
 	id := doBegin(t, rc)
@@ -289,7 +299,8 @@ func TestTx_ResolveCrashRecovery(t *testing.T) {
 		t.Fatalf("propose noop: %d %s", c, e)
 	}
 
-	// 复刻崩溃:journal 落盘为 applying(步骤 OpResult 停留在未执行形态)。
+	// Reproduce the crash: the journal is persisted as applying (the step OpResults stay
+	// in their not-yet-executed shape).
 	tt, err := tx.Load(id)
 	if err != nil {
 		t.Fatalf("载入 journal 失败: %v", err)
@@ -298,7 +309,7 @@ func TestTx_ResolveCrashRecovery(t *testing.T) {
 		t.Fatalf("MarkApplying 失败: %v", err)
 	}
 
-	// 卡死态下 apply 重入与 rollback 都必须 exit 1 拒入。
+	// In the stuck state both re-entering apply and rollback must refuse with exit 1.
 	if c, out, _ := rc("apply", id); c != exitRuntime || !strings.Contains(out, "无法进入 applying") {
 		t.Fatalf("applying 态 apply 重入应被拒, 得 %d / %q", c, out)
 	}
@@ -306,12 +317,12 @@ func TestTx_ResolveCrashRecovery(t *testing.T) {
 	if c != exitRuntime || !strings.Contains(out, "正在应用中") {
 		t.Fatalf("applying 态 rollback 应被拒, 得 %d / %q", c, out)
 	}
-	// 拒入消息必须指向恢复命令(操作员可发现性)。
+	// The refusal message must point at the recovery command (operator discoverability).
 	if !strings.Contains(out, "resolve") {
 		t.Fatalf("rollback 拒绝消息应提示 resolve 恢复路径: %q", out)
 	}
 
-	// resolve → failed:stdout 回事务全文, 状态终态 failed。
+	// resolve -> failed: stdout returns the full transaction and the final state is failed.
 	c, out, errOut := rc("resolve", id)
 	if c != exitOK {
 		t.Fatalf("resolve 退出码 = %d; stderr: %s", c, errOut)
@@ -319,11 +330,13 @@ func TestTx_ResolveCrashRecovery(t *testing.T) {
 	if st := parseStatus(t, out); st.Status != "failed" {
 		t.Fatalf("resolve 后状态 = %s, want failed", st.Status)
 	}
-	// 二次 resolve:非 applying 态 → exit 1(resolve 是一次性判定, 不可重放)。
+	// A second resolve: a non-applying state -> exit 1 (resolve is a one-shot decision and
+	// cannot be replayed).
 	if c, out, _ := rc("resolve", id); c != exitRuntime || !strings.Contains(out, "仅适用于卡在 applying") {
 		t.Fatalf("重复 resolve 应被拒, 得 %d / %q", c, out)
 	}
-	// resolve 后 rollback:failed 态, 但未证步骤前缀为空 → 不盲回滚, 成功且保持 failed。
+	// rollback after resolve: the failed state has an empty unproven-step prefix -> no blind
+	// rollback; it succeeds and stays failed.
 	c, out, errOut = rc("rollback", id)
 	if c != exitOK {
 		t.Fatalf("resolve 后 rollback 退出码 = %d; stderr: %s", c, errOut)
@@ -332,8 +345,8 @@ func TestTx_ResolveCrashRecovery(t *testing.T) {
 		t.Fatalf("failed 态回滚后应保持 failed, 实得 %s", st.Status)
 	}
 
-	// 审计:resolve 是外围条目(空 tx_id, tool=daedalus_tx_resolve),
-	// 不污染事务盖章链; 整链 Verify 通过。
+	// Audit: resolve is an outer entry (empty tx_id, tool=daedalus_tx_resolve), so it
+	// does not pollute the transaction stamping chain; the whole chain passes Verify.
 	recs := readAudit(t, logPath)
 	var sawResolve, resolveInTx bool
 	for _, r := range recs {
@@ -353,15 +366,16 @@ func TestTx_ResolveCrashRecovery(t *testing.T) {
 	mustVerify(t, logPath)
 }
 
-// txFakeAttrs 免 root 注入,供跨轮转测试。
+// txFakeAttrs injects without root, for the cross-rotation tests.
 type txFakeAttrs struct{}
 
 func (txFakeAttrs) HasAppend(string) (bool, error) { return false, nil }
 func (txFakeAttrs) ClearAppend(string) error       { return nil }
 func (txFakeAttrs) SetAppend(string) error         { return nil }
 
-// TestTxScanTail_FindsRecordsInArchive:begin 被轮转进归档后,apply 仍能经
-// OpenLog(NewestFirst) 找到该事务的最大 step 与链尾哈希(否则 apply 会静默接错)。
+// TestTxScanTail_FindsRecordsInArchive: after begin is rotated into the archive,
+// apply must still find that transaction's max step and chain-tail hash via
+// OpenLog(NewestFirst) (otherwise apply would silently chain onto the wrong tail).
 func TestTxScanTail_FindsRecordsInArchive(t *testing.T) {
 	logPath, _ := harness(t)
 	orig := audit.CurrentAppendOnlyOps()
@@ -375,17 +389,18 @@ func TestTxScanTail_FindsRecordsInArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 轮转:begin 进归档
+	// Rotation: begin moves into the archive
 	archiveDir := filepath.Join(filepath.Dir(logPath), "archive")
 	if _, err := audit.Rotate(audit.RotateOptions{LogPath: logPath, ArchiveDir: archiveDir, Force: true}); err != nil {
 		t.Fatal(err)
 	}
-	// begin 进归档后、apply 尚未写时扫描:旧实现只扫活跃文件会得到空尾哈希。
+	// Scanning after begin entered the archive but before apply is written: the old
+	// implementation scanned only the active file and would get an empty tail hash.
 	tail := scanTxTail(txID)
 	if tail.prevHash != beginRec.EntryHash {
 		t.Fatalf("应从归档找到 begin 尾哈希: got %q want %q", tail.prevHash, beginRec.EntryHash)
 	}
-	// 用该尾哈希写 apply,再扫应得 maxStep=1 与 apply 的 entry_hash。
+	// Write apply with that tail hash; rescanning must yield maxStep=1 and apply's entry_hash.
 	applyRec, err := audit.LogAudit(audit.Entry{
 		Identity: "daedalus-tx", Tool: "daedalus_tx_apply", TxID: txID, TxStep: 1,
 		TxPrevHash: tail.prevHash, LogPath: logPath,

@@ -1,11 +1,12 @@
 package main
 
-// task_set_test.go —— task.set 适配器测试。
+// task_set_test.go -- tests for the task.set adapter.
 //
-// systemctl 一律经包级注入缝 systemctlUserBinary 指向 t.TempDir() 下的 shell
-// 夹具(模式镜像 service_set_test.go 的 fakeSystemctlUser): 每次调用把 "$*" 追加
-// 进 capture 文件(一行一次调用), "$2"==is-enabled 时按夹具回显 enabled_state。
-// 绝不触碰宿主真实 systemd —— 测试确定性 + 隔离性双重保证。
+// systemctl always goes through the package-level injection seam systemctlUserBinary,
+// pointing at a shell fixture under t.TempDir() (mirroring fakeSystemctlUser from
+// service_set_test.go): every call appends "$*" to the capture file (one line per call),
+// and when "$2"==is-enabled it echoes the fixture enabled_state.
+// The host's real systemd is never touched -- determinism and isolation in one.
 
 import (
 	"encoding/json"
@@ -20,12 +21,14 @@ import (
 	"github.com/Daedalusys/daedalus-core/internal/tx"
 )
 
-// installFakeSystemctl 安装假 systemctl 并注入包级变量(测试结束自动还原)。
-// enabledOut 是 `is-enabled` 子命令的固定回显(如 "disabled" / "enabled");
-// enabledExit 是 `is-enabled` 的独立退出码 —— 真机上 disabled/masked 合法态
-// 返回 rc=1,必须能造出来;
-// disableExit 是 `disable` 子命令独立退出码(0=成功 / 非零用于镶试 apply 负面路径);
-// 其他子命令均返回 0。返回 capture 路径。
+// installFakeSystemctl installs a fake systemctl and injects it into the package-level
+// variable (restored automatically when the test ends).
+// enabledOut is the fixed echo of the `is-enabled` subcommand (e.g. "disabled" / "enabled");
+// enabledExit is `is-enabled`'s own exit code -- on a real machine, legal disabled/masked
+// states return rc=1, so that must be reproducible;
+// disableExit is `disable`'s own exit code (0 = success / non-zero for exercising apply
+// negative paths);
+// other subcommands return 0. Returns the capture path.
 func installFakeSystemctl(t *testing.T, enabledOut string, enabledExit, disableExit int) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -45,7 +48,7 @@ func installFakeSystemctl(t *testing.T, enabledOut string, enabledExit, disableE
 	return capture
 }
 
-// readCaptured 读取 capture 为"每次调用一行 argv"的切片; 文件不存在 → nil(从未执行)。
+// readCaptured reads the capture into a slice of "one argv line per call"; missing file -> nil (never executed).
 func readCaptured(t *testing.T, capture string) []string {
 	t.Helper()
 	data, err := os.ReadFile(capture)
@@ -62,8 +65,10 @@ func readCaptured(t *testing.T, capture string) []string {
 	return strings.Split(s, "\n")
 }
 
-// mustBuildTaskSetBefore 构造 step.BeforeState JSON, 仅填 Propose/Apply 必需的 UnitFile。
-// Apply/Rollback 测试用本帮手生成 before_state: 内容与 enabled_state 供 Rollback 检查。
+// mustBuildTaskSetBefore builds the step.BeforeState JSON, filling only the UnitFile
+// needed by Propose/Apply.
+// Apply/Rollback tests use this helper to produce before_state: the content and
+// enabled_state for Rollback to check.
 func mustBuildTaskSetBefore(t *testing.T, unitDir, stem, content, enabledState string) json.RawMessage {
 	t.Helper()
 	unitFile, err := filepath.Abs(filepath.Join(unitDir, stem))
@@ -84,7 +89,7 @@ func mustBuildTaskSetBefore(t *testing.T, unitDir, stem, content, enabledState s
 	return b
 }
 
-// writeTimerFile 在 unitDir 下写一个 timer 单元文件。
+// writeTimerFile writes a timer unit file under unitDir.
 func writeTimerFile(t *testing.T, unitDir, stem, content string) {
 	t.Helper()
 	if err := os.MkdirAll(unitDir, 0o755); err != nil {
@@ -157,7 +162,7 @@ func TestTaskSet_Propose_RejectsUnknownDesiredState(t *testing.T) {
 }
 
 func TestTaskSet_Propose_RejectsMissingFile_AllStates(t *testing.T) {
-	unitDir := t.TempDir() // 空：没有任何 timer 文件
+	unitDir := t.TempDir() // empty: no timer files at all
 	for _, state := range []string{"enabled", "disabled", "absent"} {
 		t.Run(state, func(t *testing.T) {
 			a := taskSetAdapter{}
@@ -266,7 +271,7 @@ func TestTaskSet_Apply_Absent_DisablesRemovesReloads(t *testing.T) {
 func TestTaskSet_Apply_Absent_DisableFails_DoesNotRemove(t *testing.T) {
 	unitDir := filepath.Join(t.TempDir(), "units")
 	writeTimerFile(t, unitDir, "backup.timer", "[Timer]\n")
-	_ = installFakeSystemctl(t, "enabled", 0, 1) // disable 返回非零
+	_ = installFakeSystemctl(t, "enabled", 0, 1) // disable returns non-zero
 
 	a := taskSetAdapter{}
 	res := a.Apply(unitDirCtx(unitDir), tx.Step{
@@ -288,7 +293,7 @@ func TestTaskSet_Rollback_RestoresFileContent(t *testing.T) {
 	if err := os.MkdirAll(unitDir, 0o755); err != nil {
 		t.Fatalf("建 unitDir 失败: %v", err)
 	}
-	// file 不存在(已 absent 删除)
+	// The file does not exist (already removed via absent)
 	capture := installFakeSystemctl(t, "disabled", 0, 0)
 
 	a := taskSetAdapter{}
@@ -337,7 +342,7 @@ func TestTaskSet_Rollback_DoesNotDeleteUnmanagedFile(t *testing.T) {
 		t.Fatalf("建 unitDir 失败: %v", err)
 	}
 	writeTimerFile(t, unitDir, "backup.timer", "UNRELATED")
-	capture := installFakeSystemctl(t, "static", 0, 0) // is-enabled 返回 static(表外)→ 不发动词
+	capture := installFakeSystemctl(t, "static", 0, 0) // is-enabled returns static (out-of-table) -> no verb issued
 
 	a := taskSetAdapter{}
 	res := a.Rollback(unitDirCtx(unitDir), tx.Step{
@@ -362,7 +367,7 @@ func TestTaskSet_Rollback_DoesNotDeleteUnmanagedFile(t *testing.T) {
 func TestTaskSet_Rollback_SkipsUnknownEnabledState(t *testing.T) {
 	unitDir := filepath.Join(t.TempDir(), "units")
 	writeTimerFile(t, unitDir, "backup.timer", "[Timer]\n")
-	capture := installFakeSystemctl(t, "static", 0, 0) // is-enabled 返回静态
+	capture := installFakeSystemctl(t, "static", 0, 0) // is-enabled returns static
 
 	a := taskSetAdapter{}
 	res := a.Rollback(unitDirCtx(unitDir), tx.Step{
@@ -380,8 +385,10 @@ func TestTaskSet_Rollback_SkipsUnknownEnabledState(t *testing.T) {
 	}
 }
 
-// 真机语义:`is-enabled` 对 disabled 的 timer 回 stdout="disabled" 且 rc=1。
-// Propose 必须把它当合法观测,而不是错误 —— 这正是「把它启用」的场景。
+// Real-machine semantics: `is-enabled` answers stdout="disabled" and rc=1 for a disabled
+// timer.
+// Propose must treat that as a legal observation, not an error -- that is exactly the
+// "enable it" scenario.
 func TestTaskSet_Propose_DisabledTimerRc1IsValidObservation(t *testing.T) {
 	unitDir := filepath.Join(t.TempDir(), "units")
 	writeTimerFile(t, unitDir, "backup.timer", "[Timer]\n")
@@ -401,12 +408,12 @@ func TestTaskSet_Propose_DisabledTimerRc1IsValidObservation(t *testing.T) {
 	}
 }
 
-// unit 不存在:`is-enabled` 的 stdout 为空、stderr 有字、rc=1。
-// 必须 fail-closed 报错,不能当成某个表态。
+// The unit does not exist: `is-enabled` has empty stdout, something on stderr, rc=1.
+// It must fail closed and error, never be treated as some state.
 func TestTaskSet_Propose_MissingUnitIsError(t *testing.T) {
 	unitDir := filepath.Join(t.TempDir(), "units")
 	writeTimerFile(t, unitDir, "backup.timer", "[Timer]\n")
-	installFakeSystemctl(t, "", 1, 0) // stdout 空
+	installFakeSystemctl(t, "", 1, 0) // empty stdout
 
 	_, _, err := (taskSetAdapter{}).Propose(unitDirCtx(unitDir),
 		json.RawMessage(`{"name":"backup","desired_state":"enabled"}`))

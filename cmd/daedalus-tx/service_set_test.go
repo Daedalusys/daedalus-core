@@ -1,11 +1,12 @@
 package main
 
-// service_set_test.go —— service.set 适配器正向行为测试。
+// service_set_test.go -- positive behavior tests for the service.set adapter.
 //
-// systemctl 一律经包级注入缝 systemctlUserBinary 指向 t.TempDir() 下的 shell
-// 夹具(镜像 cmd/daedalus-service 的 fakeSystemctl 模式): 每次调用把 "$*" 追加
-// 进 capture 文件(一行一次调用), "$2"==show 时按夹具回显 ActiveState。
-// 绝不触碰宿主真实 systemd —— 测试确定性 + 隔离性双重保证。
+// systemctl always goes through the package-level injection seam systemctlUserBinary,
+// pointing at a shell fixture under t.TempDir() (mirroring the fakeSystemctl pattern of
+// cmd/daedalus-service): every call appends "$*" to the capture file (one line per
+// call), and when "$2"==show it echoes the fixture ActiveState.
+// The host's real systemd is never touched -- determinism and isolation in one.
 
 import (
 	"context"
@@ -19,18 +20,22 @@ import (
 	"github.com/Daedalusys/daedalus-core/internal/tx"
 )
 
-// fakeSystemctlUser 安装假 systemctl 并注入包级变量(测试结束自动还原)。
-// showOut 是 `show` 子命令的固定回显(如 "ActiveState=inactive");
-// exitCode 是恒定的退出码(0=全成功; 非零用于观测失败路径)。返回 capture 路径。
-// `is-enabled` 不回显 —— 等价于「enabled 维度观测不到」(缺失单元 / 无 user manager)。
+// fakeSystemctlUser installs a fake systemctl and injects it into the package-level
+// variable (restored automatically when the test ends).
+// showOut is the fixed echo of the `show` subcommand (e.g. "ActiveState=inactive");
+// exitCode is the constant exit code (0 = all succeed; non-zero for observation failure
+// paths). Returns the capture path.
+// `is-enabled` echoes nothing -- equivalent to "the enabled dimension is unobservable"
+// (missing unit / no user manager).
 func fakeSystemctlUser(t *testing.T, showOut string, exitCode int) string {
 	t.Helper()
 	return fakeSystemctlUserStates(t, showOut, "", exitCode)
 }
 
-// fakeSystemctlUserStates 是带 enabled 维度回显的变体: enabledOut 非空时
-// `is-enabled` 回显该值(实机取值 enabled|disabled|static|masked|…)。
-// 空串 = 不回显 → is-enabled 观测失败路径。
+// fakeSystemctlUserStates is the variant that also echoes the enabled dimension: when
+// enabledOut is non-empty, `is-enabled` echoes that value (real-world values
+// enabled|disabled|static|masked|...).
+// An empty string = no echo -> the is-enabled observation failure path.
 func fakeSystemctlUserStates(t *testing.T, showOut, enabledOut string, exitCode int) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -53,7 +58,7 @@ func fakeSystemctlUserStates(t *testing.T, showOut, enabledOut string, exitCode 
 	return capture
 }
 
-// captureCalls 读取 capture 为"每次调用一行 argv"的切片; 文件不存在 → nil(从未执行)。
+// captureCalls reads the capture into a slice of "one argv line per call"; missing file -> nil (never executed).
 func captureCalls(t *testing.T, capture string) []string {
 	t.Helper()
 	data, err := os.ReadFile(capture)
@@ -70,12 +75,12 @@ func captureCalls(t *testing.T, capture string) []string {
 	return strings.Split(s, "\n")
 }
 
-// unitDirCtx 构造带 --unit-dir 覆写的上下文(CLI 侧由 commands.go 注入同款值)。
+// unitDirCtx builds a context carrying the --unit-dir override (commands.go injects the same value on the CLI side).
 func unitDirCtx(dir string) context.Context {
 	return withUnitDir(context.Background(), dir)
 }
 
-// mustPropose 跑 propose 并要求成功, 返回解析后的 before/after 快照。
+// mustPropose runs propose, requiring success, and returns the parsed before/after snapshots.
 func mustPropose(t *testing.T, ctx context.Context, args string) (serviceSetBefore, serviceSetAfter) {
 	t.Helper()
 	a := serviceSetAdapter{}
@@ -94,7 +99,7 @@ func mustPropose(t *testing.T, ctx context.Context, args string) (serviceSetBefo
 	return b, af
 }
 
-// stepFor 用 propose 的真实产物拼一个可喂给 Apply/Rollback 的 tx.Step。
+// stepFor assembles a tx.Step that can be fed to Apply/Rollback from the real propose output.
 func stepFor(t *testing.T, ctx context.Context, args string) tx.Step {
 	t.Helper()
 	b, _ := mustPropose(t, ctx, args)
@@ -130,7 +135,7 @@ func TestServiceSet_Propose_SnapshotAndArgv(t *testing.T) {
 	if after.Unit != "demo.service" || after.DesiredState != "started" || after.Verb != "start" {
 		t.Errorf("after_state 不符: %+v", after)
 	}
-	// argv 逐字锁定: show(运行态) → is-enabled(enabled 维度), 两个维度都必须进快照。
+	// argv pinned verbatim: show (running state) -> is-enabled (enabled dimension); both dimensions must enter the snapshot.
 	got := captureCalls(t, capture)
 	want := []string{
 		"--user show demo.service --property=ActiveState",
@@ -145,7 +150,7 @@ func TestServiceSet_Propose_AbsentFileContentOmitted(t *testing.T) {
 	dir := t.TempDir()
 	fakeSystemctlUser(t, "ActiveState=inactive", 0)
 
-	// 单元文件尚不存在: file_content 键必须整个缺席(而非空串)。
+	// The unit file does not exist yet: the file_content key must be absent altogether (not an empty string).
 	raw, _, err := (serviceSetAdapter{}).Propose(unitDirCtx(dir),
 		json.RawMessage(`{"name":"ghost","desired_state":"enabled"}`))
 	if err != nil {
@@ -161,7 +166,7 @@ func TestServiceSet_Propose_AbsentFileContentOmitted(t *testing.T) {
 	if _, ok := b["enabled_state"]; ok {
 		t.Errorf("缺失单元的 enabled 维度观测不到, 不应带 enabled_state 键: %s", raw)
 	}
-	// .service 隐式后缀: name 已带后缀也不得重复追加(序列化面直查原文)。
+	// Implicit .service suffix: even when name already carries the suffix it must not be appended twice (checked directly on the serialized bytes).
 	if strings.Contains(string(raw), "ghost.service.service") {
 		t.Errorf("重复追加了 .service 后缀: %s", raw)
 	}
@@ -201,7 +206,7 @@ func TestServiceSet_Apply_VerbMap(t *testing.T) {
 			}
 			got := captureCalls(t, capture)
 			wantLast := "--user " + tc.verb + " demo.service"
-			// 前两次是 propose 期的观测(show + is-enabled), 末次才是 apply 的动词。
+			// The first two are the Propose-time observations (show + is-enabled); only the last is apply's verb.
 			if len(got) != 3 || got[2] != wantLast {
 				t.Errorf("capture = %v, want [show, is-enabled, %q]", got, wantLast)
 			}
@@ -210,8 +215,8 @@ func TestServiceSet_Apply_VerbMap(t *testing.T) {
 }
 
 func TestServiceSet_Apply_UnknownDesiredFails(t *testing.T) {
-	// propose 接受任意 desired_state(除 reload), 未知动词在 apply 拒绝
-	// (apply exit 1 + 拒绝原因落 OpResult)。
+	// propose accepts any desired_state (except reload), and unknown verbs are rejected at apply
+	// (apply exit 1 + the reason lands in OpResult).
 	dir := t.TempDir()
 	capture := fakeSystemctlUser(t, "ActiveState=inactive", 0)
 	ctx := unitDirCtx(dir)

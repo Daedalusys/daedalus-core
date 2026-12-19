@@ -15,17 +15,21 @@ import (
 
 	"github.com/Daedalusys/daedalus-core/internal/tx"
 	"github.com/Daedalusys/daedalus-sdk/audit"
-	// 编译必需(tx.Step/tx.OpResult 断言类型)。Go 规范要求全部 import 位于其他声明
-	// 之前, 无法落在分区内, 故在头部块追加, 属唯一非 append 改动, 不动任何既有用例。
-	// bytes/os/path/filepath 与 audit 服务于 Rollback 区的真文件往返与 E2E 审计链回放。
+	// Required to compile (tx.Step/tx.OpResult assertion types). The Go spec requires
+	// all imports to precede other declarations, so they cannot live in a separate
+	// group; appended to the header block. bytes/os/path/filepath and audit serve
+	// the real-file round trip and E2E audit-chain replay in the Rollback section.
 )
 
-// 后续 worker 在本分隔线之后 append Propose/Apply/Rollback 行为测试:
-// mock 注入契约见 package_set.go 头部注释(六个包级 var 缝 + geteuid + withTxID 通道)。
+// Propose/Apply/Rollback behavior tests follow below; the mock injection contract
+// is documented in the package_set.go header (six package-level var seams + geteuid
+// + withTxID channel).
 
-// stubRpmQuery 覆写 rpmQueryFn 注入缝并登记 t.Cleanup 还原 —— t.Cleanup 与
-// "defer 中恢复"语义等价(测试函数返回时执行)。
-// 生产调用点走 var 缝, 本 helper 即 mock 注入契约的消费端。
+// stubRpmQuery overrides the rpmQueryFn injection seam and registers t.Cleanup to
+// restore it -- t.Cleanup is semantically equivalent to "restore in defer" (runs
+// when the test function returns).
+// Production call sites go through the var seam; this helper is the consumer of the
+// mock injection contract.
 func stubRpmQuery(t *testing.T, fn func(context.Context, string) (bool, string, error)) {
 	t.Helper()
 	orig := rpmQueryFn
@@ -33,9 +37,10 @@ func stubRpmQuery(t *testing.T, fn func(context.Context, string) (bool, string, 
 	rpmQueryFn = fn
 }
 
-// TestPackageSet_Propose_HappyInstalled 钉已装现状的双快照: before 逐字段回显
-// stub 的 (installed=true, version), after 按 desired_state 映射 verb, 且 stub
-// 收到的 name 实参是解析后的值(钉查询目标是白名单校验过的包名)。
+// TestPackageSet_Propose_HappyInstalled pins the installed-state dual snapshot: before
+// echoes each field of the stub (installed=true, version), after maps verb by
+// desired_state, and the name argument received by the stub is the parsed value
+// (pinning that the query target is the allowlist-validated package name).
 func TestPackageSet_Propose_HappyInstalled(t *testing.T) {
 	var calls int
 	var gotName string
@@ -73,10 +78,12 @@ func TestPackageSet_Propose_HappyInstalled(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Propose_HappyNotInstalled 钉未装形态: before 里 "version" 键
-// 整体缺席(omitempty 实态, 用 map 解 JSON 断键而非 struct 零值——后者分不清
-// 缺席与空串)且 installed=false 在位; after 的 verb 由 desired_state(absent→
-// remove)独立决定, 证明两份快照彼此独立于 stub 布尔。
+// TestPackageSet_Propose_HappyNotInstalled pins the not-installed shape: the "version"
+// key is absent altogether from before (the real omitempty shape; decoded into a map
+// to assert key absence rather than struct zero values which cannot tell absent from
+// empty string), while installed=false is present; after's verb is decided independently
+// by desired_state (absent->remove), proving the two snapshots are independent of the
+// stub boolean.
 func TestPackageSet_Propose_HappyNotInstalled(t *testing.T) {
 	stubRpmQuery(t, func(context.Context, string) (bool, string, error) {
 		return false, "", nil
@@ -118,10 +125,11 @@ func TestPackageSet_Propose_HappyNotInstalled(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Propose_RejectsBadArgs 钉"任何拒绝都发生在 rpm 查询之前"的
-// 设计契约: 五种守卫出口(未知键/尾随数据/缺字段走解析门, 非法名走名称门,
-// 表外值走三元组门)逐一 err 非 nil + 错误串逐字前缀 + before/after 双 nil +
-// stub 调用计数恒 0。
+// TestPackageSet_Propose_RejectsBadArgs pins the "every rejection happens before the
+// rpm query" design contract: the five guard exits (unknown key/trailing data/missing
+// field via the parse gate, bad name via the name gate, out-of-table value via the
+// triple gate) each yield err != nil + verbatim error prefix + both before/after nil +
+// the stub call count stays 0.
 func TestPackageSet_Propose_RejectsBadArgs(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -159,8 +167,9 @@ func TestPackageSet_Propose_RejectsBadArgs(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Propose_RpmQueryError 钉查询失败如实上抛: stub 抛错 → 同字
-// 透传 error(不包装不吞)、双快照 nil、不 panic(本测试能正常返回即证不 panic)。
+// TestPackageSet_Propose_RpmQueryError pins that a query failure propagates verbatim:
+// the stub errors -> the same error passes through (not wrapped, not swallowed), both
+// snapshots nil, no panic (this test returning at all proves no panic).
 func TestPackageSet_Propose_RpmQueryError(t *testing.T) {
 	stubErr := errors.New("rpm 查询执行失败: rpmdb locked")
 	stubRpmQuery(t, func(context.Context, string) (bool, string, error) {
@@ -180,13 +189,14 @@ func TestPackageSet_Propose_RpmQueryError(t *testing.T) {
 	}
 }
 
-// applyTxID 是 happy 系 ctx 携带的事务 id: 16 位小写十六进制, 与 tx 日志的 id
-// 形状门同形态 —— sidecar 三元组断言里 txID 分量要逐字回比对, 用真形状而非任意串。
+// applyTxID is the transaction id carried in happy-path ctx: 16 lowercase hex digits,
+// the same shape as the tx log id gate -- the sidecar triple assertion compares the
+// txID component verbatim, so a real shape is used rather than an arbitrary string.
 const applyTxID = "0a1b2c3d4e5f6071"
 
-// applyStubs 描述四条注入缝的桩行为, 零值即"全链路 happy"缺省:
-// euid=0(root)、dnf 返零值 OpResult(rc=0 无输出)、history id 按 histID 回、
-// read/write 两缝不注入失败。
+// applyStubs describes the stub behavior of the four injection seams; the zero value
+// is the "full happy path" default: euid=0 (root), dnf returns a zero OpResult (rc=0,
+// no output), history id returns histID, and the read/write seams inject no failure.
 type applyStubs struct {
 	euid    int
 	dnf     tx.OpResult
@@ -195,8 +205,9 @@ type applyStubs struct {
 	sideErr error
 }
 
-// applySpy 捕获四条缝被调用时的实参与计数 —— argv 逐字、sidecar 三元组逐值、
-// 失败路径物理零调用三类契约全靠它断言。
+// applySpy captures arguments and counts when the four seams are called -- the argv
+// verbatim, the sidecar triple values, and the physically zero calls on failure paths
+// all rely on it for assertions.
 type applySpy struct {
 	dnfCalls   int
 	dnfArgs    []string
@@ -209,10 +220,12 @@ type applySpy struct {
 	sideHistID int64
 }
 
-// stubApplyDeps 一次性覆写 geteuid/dnfExecFn/readDnfHistoryIDFn/
-// writeDnfHistorySidecarFn 四条包级 var(mock 注入契约的消费端),
-// 每条缝各自登记 t.Cleanup 还原原值 —— 一缝一还原, 杜绝跨测试状态泄漏。
-// 绝不绕过 var 直改原始函数(那样 mock 不会生效)。
+// stubApplyDeps overrides the four package-level vars geteuid/dnfExecFn/
+// readDnfHistoryIDFn/writeDnfHistorySidecarFn (the consumer of the mock injection
+// contract), registering t.Cleanup per seam to restore the original value -- one
+// restore per seam, preventing cross-test state leakage.
+// Never bypass the var to call the original function directly (then the mock would
+// not take effect).
 func stubApplyDeps(t *testing.T, st applyStubs) *applySpy {
 	t.Helper()
 	spy := &applySpy{}
@@ -251,15 +264,16 @@ func stubApplyDeps(t *testing.T, st applyStubs) *applySpy {
 	return spy
 }
 
-// applyArgsJSON 构造 step.Args 的线上形态(两键 schema, 名称门恒过的 htop)。
+// applyArgsJSON builds the wire shape of step.Args (two-key schema, htop always passing the name gate).
 func applyArgsJSON(desiredState string) json.RawMessage {
 	return json.RawMessage(fmt.Sprintf(`{"name":"htop","desired_state":%q}`, desiredState))
 }
 
-// runApplyHappy 驱动一次全 happy 路径的 Apply(euid=0 + dnf rc=0 带 Stdout +
-// history id=42 + sidecar 写成功), ctx 经 withTxID 携带事务 id;
-// verb/三元组断言留在各测试函数自持。stepIndex 取互不相同的非零值, 证明
-// sidecar 三元组第二分量确实搬运 step.Index 而非任何默认值。
+// runApplyHappy drives one fully happy-path Apply (euid=0 + dnf rc=0 with Stdout +
+// history id=42 + sidecar write success); ctx carries the transaction id via withTxID.
+// The verb/triple assertions stay in each test function. stepIndex takes distinct
+// non-zero values, proving the sidecar triple's second component really carries
+// step.Index and not any default.
 func runApplyHappy(t *testing.T, desiredState string, stepIndex int) (tx.OpResult, *applySpy) {
 	t.Helper()
 	spy := stubApplyDeps(t, applyStubs{
@@ -272,8 +286,9 @@ func runApplyHappy(t *testing.T, desiredState string, stepIndex int) (tx.OpResul
 	return res, spy
 }
 
-// assertDnfArgv 钉 dnf 注入缝收到的 argv 逐字 = [verb, "-y", "htop"]
-// (variadic 实参快照; %q 序列化对比, 失败信息直接可读)。
+// assertDnfArgv pins the argv received by the dnf injection seam verbatim =
+// [verb, "-y", "htop"] (variadic argument snapshot, serialized with %q so failure
+// messages are directly readable).
 func assertDnfArgv(t *testing.T, spy *applySpy, verb string) {
 	t.Helper()
 	want := fmt.Sprintf("%q", []string{verb, "-y", "htop"})
@@ -282,9 +297,10 @@ func assertDnfArgv(t *testing.T, spy *applySpy, verb string) {
 	}
 }
 
-// TestPackageSet_Apply_RejectsNonRoot 钉 root 守门: geteuid 缝翻
-// 1000 → rc=1 + 逐字锁定错串(全等断言天然蕴含 "requires root" 子串),
-// 且 dnf/history/sidecar 三条缝物理零调用 —— 守门排在一切副作用之前。
+// TestPackageSet_Apply_RejectsNonRoot pins the root gate: the geteuid seam flipped to
+// 1000 -> rc=1 + verbatim locked error string (full-equality implies the "requires
+// root" substring), and all three seams dnf/history/sidecar are physically not called
+// -- the gate precedes every side effect.
 func TestPackageSet_Apply_RejectsNonRoot(t *testing.T) {
 	spy := stubApplyDeps(t, applyStubs{euid: 1000, histID: 42})
 	res := packageSetAdapter{}.Apply(withTxID(context.Background(), applyTxID),
@@ -301,9 +317,10 @@ func TestPackageSet_Apply_RejectsNonRoot(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Apply_HappyInstall 钉 present→install 全链路: rc=0 无 error、
-// dnf Stdout 成功态原样透传(service.set Apply 同款惯例)、argv 逐字
-// ["install","-y","htop"]、sidecar 三元组逐值 (applyTxID, step.Index=3, 42)。
+// TestPackageSet_Apply_HappyInstall pins the present->install chain: rc=0 no error,
+// dnf Stdout passes through unchanged on success (same convention as service.set
+// Apply), argv verbatim ["install","-y","htop"], sidecar triple values
+// (applyTxID, step.Index=3, 42).
 func TestPackageSet_Apply_HappyInstall(t *testing.T) {
 	res, spy := runApplyHappy(t, "present", 3)
 	if res.Returncode != 0 || res.Error != "" {
@@ -319,7 +336,7 @@ func TestPackageSet_Apply_HappyInstall(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Apply_HappyAbsent 钉 absent→remove 动词映射落到真实 argv。
+// TestPackageSet_Apply_HappyAbsent pins that the absent->remove verb mapping reaches the real argv.
 func TestPackageSet_Apply_HappyAbsent(t *testing.T) {
 	res, spy := runApplyHappy(t, "absent", 5)
 	if res.Returncode != 0 || res.Error != "" {
@@ -332,7 +349,7 @@ func TestPackageSet_Apply_HappyAbsent(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Apply_HappyLatest 钉 latest→upgrade 动词映射落到真实 argv。
+// TestPackageSet_Apply_HappyLatest pins that the latest->upgrade verb mapping reaches the real argv.
 func TestPackageSet_Apply_HappyLatest(t *testing.T) {
 	res, spy := runApplyHappy(t, "latest", 7)
 	if res.Returncode != 0 || res.Error != "" {
@@ -345,9 +362,10 @@ func TestPackageSet_Apply_HappyLatest(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Apply_RejectsBadDesiredState 钉三元组门在 Apply 侧重校验同样生效
-// (euid 桩给 0, 排除"被 root 门误拒"的假绿): 错误串与 Propose 侧逐字同源,
-// dnf 及后续两条缝零调用。
+// TestPackageSet_Apply_RejectsBadDesiredState pins that the triple gate's re-check also
+// takes effect on the Apply side (euid stubbed to 0, excluding a false green from
+// "mistakenly rejected by the root gate"): the error string shares the Propose-side
+// source verbatim, and dnf plus the subsequent two seams are not called.
 func TestPackageSet_Apply_RejectsBadDesiredState(t *testing.T) {
 	spy := stubApplyDeps(t, applyStubs{euid: 0, histID: 42})
 	res := packageSetAdapter{}.Apply(withTxID(context.Background(), applyTxID),
@@ -367,10 +385,11 @@ func TestPackageSet_Apply_RejectsBadDesiredState(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Apply_DnfExecFails 钉 dnf 失败的原样透传: stub 返 rc=1 带
-// Stderr → 返回的 OpResult 与 stub 值整体全等(rc/Stdout/Stderr/Error 一字不改),
-// 且 read/sidecar 两条缝零调用 —— dnf 失败绝不进 sidecar 路径
-// (失败的事务没有回滚材料可写)。
+// TestPackageSet_Apply_DnfExecFails pins verbatim passthrough of a dnf failure: the
+// stub returns rc=1 with Stderr -> the returned OpResult is wholly equal to the stub
+// value (rc/Stdout/Stderr/Error unchanged), and the read/sidecar seams are not called
+// -- a dnf failure never enters the sidecar path (a failed transaction has no rollback
+// material to write).
 func TestPackageSet_Apply_DnfExecFails(t *testing.T) {
 	boom := tx.OpResult{Returncode: 1, Stderr: "Error: Unable to find a match: htop"}
 	spy := stubApplyDeps(t, applyStubs{euid: 0, dnf: boom, histID: 42})
@@ -388,10 +407,11 @@ func TestPackageSet_Apply_DnfExecFails(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Apply_HistoryIDReadFails 钉 critical #1 第一失败支: history id
-// 读取抛错 → rc=1 + 逐字前缀 "rollback unavailable: dnf history cannot be captured: "
-// + 原始错误细节透传, 且 writeDnfHistorySidecarFn 计数器恒 0(plan 逐字要求 ——
-// 拿不到 id 就绝不落 sidecar)。dnf 成功输出的 Stdout 保留在透传 res 上供审计。
+// TestPackageSet_Apply_HistoryIDReadFails pins the first failure branch of critical #1:
+// reading the history id errors -> rc=1 + verbatim prefix "rollback unavailable: dnf
+// history cannot be captured: " + the raw error detail passes through, and the
+// writeDnfHistorySidecarFn counter stays 0 -- with no id, never persist a sidecar.
+// The successful dnf Stdout stays on the passed-through res for auditing.
 func TestPackageSet_Apply_HistoryIDReadFails(t *testing.T) {
 	spy := stubApplyDeps(t, applyStubs{
 		euid:    0,
@@ -418,10 +438,11 @@ func TestPackageSet_Apply_HistoryIDReadFails(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Apply_SidecarWriteFails 钉 critical #1 第二失败支: sidecar 写
-// 失败 → Returncode==1 + 逐字前缀 "rollback unavailable: dnf history sidecar
-// write failed: " + **绝不返 success**(dnf 已实际改了系统, 但回滚材料没落盘,
-// 谎报成功会制造不可回滚的事务)。
+// TestPackageSet_Apply_SidecarWriteFails pins the second failure branch of critical #1:
+// a sidecar write failure -> Returncode==1 + verbatim prefix "rollback unavailable:
+// dnf history sidecar write failed: " + **never report success** (dnf has actually
+// changed the system but the rollback material did not persist; reporting success
+// would manufacture an unrollbackable transaction).
 func TestPackageSet_Apply_SidecarWriteFails(t *testing.T) {
 	spy := stubApplyDeps(t, applyStubs{
 		euid:    0,
@@ -446,10 +467,11 @@ func TestPackageSet_Apply_SidecarWriteFails(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Apply_MissingTxIDCtx: 裸 context.Background()(txID 未透传)→
-// rc=1 + 逐字锁定错串, 且 dnf 缝零调用 —— 守门位于一切 dnf 副作用之前: 拿不到
-// txID 绝不先跑 dnf, 否则改造成不可回滚的既成事实。euid 桩给 0, 排除被 root 门
-// 误拒的假绿。
+// TestPackageSet_Apply_MissingTxIDCtx: a bare context.Background() (txID not passed) ->
+// rc=1 + verbatim locked error string, and the dnf seam is not called -- the gate sits
+// before every dnf side effect: with no txID, never run dnf first, or it would create
+// an unrollbackable fait accompli. euid stubbed to 0 to exclude a false green from
+// being rejected by the root gate.
 func TestPackageSet_Apply_MissingTxIDCtx(t *testing.T) {
 	spy := stubApplyDeps(t, applyStubs{euid: 0, histID: 42})
 	res := packageSetAdapter{}.Apply(context.Background(),
@@ -466,11 +488,14 @@ func TestPackageSet_Apply_MissingTxIDCtx(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Apply_HistoryCmdlineMismatchFailClosed 钉调用点契约: 真 readDnfHistoryID 在末行 Command line 与本次事务不符时抛
-// "与本次事务命令不符" error(其自身行为由 package_set_exec_test.go 钉)——
-// Apply 必须把本次实发的 verb 与包名透传给注入缝(桩侧断言收到
-// wantVerb=="install"/wantName=="htop", 证明新参数确实从调用点传到位),
-// 失败走 HistoryIDReadFails 同族通道: rc=1 + 逐字前缀 + sidecar 零调用。
+// TestPackageSet_Apply_HistoryCmdlineMismatchFailClosed pins the call-site contract: the
+// real readDnfHistoryID raises a "mismatch with this transaction command" error when
+// the last row's Command line does not match this transaction (its own behavior is
+// pinned by package_set_exec_test.go) -- Apply must pass the verb actually issued and
+// the package name to the injection seam (the stub asserts it receives
+// wantVerb=="install"/wantName=="htop", proving the new parameters really flow from
+// the call site), and failure takes the same family of channel as HistoryIDReadFails:
+// rc=1 + verbatim prefix + zero sidecar calls.
 func TestPackageSet_Apply_HistoryCmdlineMismatchFailClosed(t *testing.T) {
 	spy := stubApplyDeps(t, applyStubs{
 		euid: 0,
@@ -500,23 +525,28 @@ func TestPackageSet_Apply_HistoryCmdlineMismatchFailClosed(t *testing.T) {
 }
 
 //
-// Rollback 守门次序即契约: 三连重校验 → geteuid →
-// txIDFromCtx → readDnfHistorySidecar(真文件读)→ dnfHistoryExistsFn 探测 →
-// 分流(undo 透传 / remove best-effort / absent 严格 error)。sidecar 读门排在
-// 探测之前, 探测排在一切 dnf 动作之前 —— 各负例测试用对应缝的零调用计数锁定。
-// 读侧不设 mock 缝: 测试经 DAEDALUS_TX_DIR 指临时根后真写、真读,
-// 往返形态更接近生产。
+// The Rollback gate order is the contract: triple re-validation -> geteuid ->
+// txIDFromCtx -> readDnfHistorySidecar (real file read) -> dnfHistoryExistsFn probe ->
+// dispatch (undo passthrough / remove best-effort / absent strict error). The sidecar
+// read gate sits before the probe, and the probe before every dnf action -- each
+// negative test locks this via the corresponding seam's zero-call count.
+// The read side has no mock seam: tests set DAEDALUS_TX_DIR to a temp root and write
+// and read for real, closer to production round-trip behavior.
 
-// isolateTxDir 把事务根指进隔离临时目录(dirs 覆盖链首位, 值必须绝对路径)。
-// Rollback/E2E 测试一律先经本 helper, 杜绝 sidecar/tx journal 写进 $HOME 或系统路径。
+// isolateTxDir points the transaction root at an isolated temp directory (first in the
+// dirs override chain; the value must be an absolute path).
+// Rollback/E2E tests always go through this helper first, preventing sidecar/tx journal
+// writes into $HOME or system paths.
 func isolateTxDir(t *testing.T) {
 	t.Helper()
 	t.Setenv("DAEDALUS_TX_DIR", t.TempDir())
 }
 
-// seedSidecar 用真实 writeDnfHistorySidecar 预置回滚材料(与生产 readDnfHistorySidecar
-// 同源同格式: `<txID>-<stepIndex>.dnf_history_id`, 内容为十进制裸 id)。直调原始函数
-// 而非 var 缝: 覆写与否互不干扰, 真文件 IO 零系统副作用。
+// seedSidecar pre-populates rollback material with the real writeDnfHistorySidecar
+// (same source and format as production readDnfHistorySidecar:
+// `<txID>-<stepIndex>.dnf_history_id`, content is a bare decimal id). Calls the
+// original function directly rather than the var seam: overriding does not interfere,
+// and real file IO has zero system side effects.
 func seedSidecar(t *testing.T, txID string, stepIndex int, id int64) {
 	t.Helper()
 	if err := writeDnfHistorySidecar(txID, stepIndex, id); err != nil {
@@ -524,15 +554,18 @@ func seedSidecar(t *testing.T, txID string, stepIndex int, id int64) {
 	}
 }
 
-// existsSpy 捕获 dnfHistoryExistsFn 探测缝的调用计数与最近实参 ——
-// "守门拒绝时不探测"(exists calls==0)与"探测收到 sidecar 真读 id"两类契约靠它断言。
+// existsSpy captures the call count and most recent arguments of the dnfHistoryExistsFn
+// probe seam -- it backs the assertions "no probe when the gate rejects" (exists
+// calls==0) and "the probe receives the id really read from the sidecar".
 type existsSpy struct {
 	calls  int
 	lastID int64
 }
 
-// stubRollbackExists 覆写第六道注入缝 dnfHistoryExistsFn(stubApplyDeps 的四缝组合
-// 不含探测缝, Rollback 区单独另覆), 返回固定探测行为 + t.Cleanup 还原原值。
+// stubRollbackExists overrides the sixth injection seam dnfHistoryExistsFn (the four
+// seams combined by stubApplyDeps exclude the probe seam; the Rollback section
+// overrides it separately), returning fixed probe behavior + restoring the original
+// via t.Cleanup.
 func stubRollbackExists(t *testing.T, exists bool, probeErr error) *existsSpy {
 	t.Helper()
 	spy := &existsSpy{}
@@ -546,15 +579,16 @@ func stubRollbackExists(t *testing.T, exists bool, probeErr error) *existsSpy {
 	return spy
 }
 
-// runRollback 以给定 ctx 驱动一次 Rollback(ctx 是否为 withTxID 产物由各测试自持,
-// 与生产 cmdRollback 的注入点同通道)。
+// runRollback drives one Rollback with the given ctx (whether ctx came from withTxID is
+// left to each test, on the same channel as production cmdRollback's injection point).
 func runRollback(ctx context.Context, desiredState string, stepIndex int) tx.OpResult {
 	return packageSetAdapter{}.Rollback(ctx,
 		tx.Step{Index: stepIndex, Adapter: "package.set", Args: applyArgsJSON(desiredState)})
 }
 
-// assertUndoArgv 钉 dnf 注入缝实参逐字 = [history, undo, -y, 42] —— "42" 只可能
-// 来自真 sidecar 往返(readDnfHistorySidecar 无 mock 缝), 本断言顺带钉读侧解析。
+// assertUndoArgv pins the dnf injection seam arguments verbatim = [history, undo, -y,
+// 42] -- "42" can only come from a real sidecar round trip (readDnfHistorySidecar has
+// no mock seam), so this assertion also pins the read-side parsing.
 func assertUndoArgv(t *testing.T, spy *applySpy) {
 	t.Helper()
 	want := fmt.Sprintf("%q", []string{"history", "undo", "-y", "42"})
@@ -563,7 +597,7 @@ func assertUndoArgv(t *testing.T, spy *applySpy) {
 	}
 }
 
-// isHex64 报告 s 是否恰为 64 位小写十六进制(entry_hash/prev_hash 的形状契约)。
+// isHex64 reports whether s is exactly 64 lowercase hex digits (the shape contract of entry_hash/prev_hash).
 func isHex64(s string) bool {
 	if len(s) != 64 {
 		return false
@@ -573,9 +607,10 @@ func isHex64(s string) bool {
 	}) < 0
 }
 
-// TestPackageSet_Rollback_HappyUndo 钉 undo 主分支: 真 sidecar(id=42)+ 探测
-// exists=true → argv 逐字 ["history","undo","-y","42"], dnf 结果整 OpResult 原样
-// 透传, 探测收到 sidecar 真读 id, sidecar 写缝零调用(纯消费侧契约)。
+// TestPackageSet_Rollback_HappyUndo pins the undo main branch: real sidecar (id=42) +
+// probe exists=true -> argv verbatim ["history","undo","-y","42"], the whole dnf
+// OpResult passes through unchanged, the probe received the id really read from the
+// sidecar, and the sidecar write seam is not called (a consumer-only contract).
 func TestPackageSet_Rollback_HappyUndo(t *testing.T) {
 	isolateTxDir(t)
 	seedSidecar(t, applyTxID, 2, 42)
@@ -596,9 +631,10 @@ func TestPackageSet_Rollback_HappyUndo(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Rollback_BestEffortAfterHistoryCleanup 钉 history 清理后的
-// best-effort 分流: 探测 exists=false + desired_state=present/latest 两态均走
-// remove -y htop 兜底(装回来的东西直接卸掉即回到 absent 现状), rc=0 成功透传。
+// TestPackageSet_Rollback_BestEffortAfterHistoryCleanup pins the best-effort dispatch
+// after history cleanup: probe exists=false + both desired_state=present/latest go to
+// remove -y htop as the fallback (uninstalling what was installed returns to the
+// absent state), and rc=0 passes through as success.
 func TestPackageSet_Rollback_BestEffortAfterHistoryCleanup(t *testing.T) {
 	for _, state := range []string{"present", "latest"} {
 		t.Run(state, func(t *testing.T) {
@@ -622,10 +658,13 @@ func TestPackageSet_Rollback_BestEffortAfterHistoryCleanup(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Rollback_AbsentNoFallback 钉 absent 严格守门:
-// exists=false + absent → 严格 error、rc=1、逐字长串(全等断言), dnf 缝物理零调用 ——
-// dnf remove 对已 absent 包是空操作, 兜底会把"什么都没回滚"误报成回滚成功。
-// dnf 桩故意返回 rc=0: 若分流被改坏, 调用计数断言必然 first 失败。
+// TestPackageSet_Rollback_AbsentNoFallback pins the strict absent gate:
+// exists=false + absent -> strict error, rc=1, verbatim long string (full-equality
+// assertion), and the dnf seam is physically not called -- dnf remove on an
+// already-absent package is a no-op, and a fallback would misreport "nothing rolled
+// back" as a successful rollback.
+// The dnf stub deliberately returns rc=0: if the dispatch were broken, the call-count
+// assertion would fail first.
 func TestPackageSet_Rollback_AbsentNoFallback(t *testing.T) {
 	isolateTxDir(t)
 	seedSidecar(t, applyTxID, 0, 42)
@@ -647,9 +686,11 @@ func TestPackageSet_Rollback_AbsentNoFallback(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Rollback_RejectsNonRoot 钉 root 守门: geteuid 缝翻 1000 → rc=1 +
-// 逐字错串(与 Apply 侧同源), 且探测/dnf/写 sidecar 各缝物理零调用 —— 守门排在
-// sidecar 真读与一切副作用之前。sidecar 已预置, 排除"因缺文件被拒"的假绿。
+// TestPackageSet_Rollback_RejectsNonRoot pins the root gate: the geteuid seam flipped to
+// 1000 -> rc=1 + verbatim error string (same source as the Apply side), and the
+// probe/dnf/sidecar-write seams are physically not called -- the gate precedes the real
+// sidecar read and every side effect. The sidecar is pre-seeded, excluding a false
+// green from "rejected for the missing file".
 func TestPackageSet_Rollback_RejectsNonRoot(t *testing.T) {
 	isolateTxDir(t)
 	seedSidecar(t, applyTxID, 1, 42)
@@ -669,11 +710,12 @@ func TestPackageSet_Rollback_RejectsNonRoot(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Rollback_NoSidecar 钉 sidecar 读门: sidecar 文件缺失 →
-// 严格 rc=1 + Error 逐字(不插值)、读失败细节走 Stderr 诊断通道, 且**不探测、
-// 不兜底**(exists/dnf 双零调用)——回滚材料不存在即到此为止。
+// TestPackageSet_Rollback_NoSidecar pins the sidecar read gate: the sidecar file is
+// missing -> strict rc=1 + Error verbatim (no interpolation), read-failure detail
+// through the Stderr diagnostic channel, and **no probe, no fallback** (both exists and
+// dnf calls are zero) -- no rollback material means the trail ends there.
 func TestPackageSet_Rollback_NoSidecar(t *testing.T) {
-	isolateTxDir(t) // 刻意不 seed: 本 case 钉的就是文件不存在态
+	isolateTxDir(t) // Deliberately not seeded: this case pins the file-absent state
 	spy := stubApplyDeps(t, applyStubs{euid: 0, dnf: tx.OpResult{Stdout: "must-not-run"}})
 	ex := stubRollbackExists(t, true, nil)
 
@@ -695,8 +737,9 @@ func TestPackageSet_Rollback_NoSidecar(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Rollback_HistoryUndoFails 钉 undo 失败透传: dnf 返 rc=1 带
-// Stderr → 整 OpResult 全等原样透传(不吞错不改写), argv 仍是 undo 四段。
+// TestPackageSet_Rollback_HistoryUndoFails pins verbatim passthrough of an undo failure:
+// dnf returns rc=1 with Stderr -> the whole OpResult passes through equal (no swallowed
+// error, no rewrite), argv is still the four-part undo.
 func TestPackageSet_Rollback_HistoryUndoFails(t *testing.T) {
 	isolateTxDir(t)
 	seedSidecar(t, applyTxID, 1, 42)
@@ -711,10 +754,11 @@ func TestPackageSet_Rollback_HistoryUndoFails(t *testing.T) {
 	assertUndoArgv(t, spy)
 }
 
-// TestPackageSet_Rollback_BestEffortFails 钉兜底失败形态: exists=false + present
-// + remove rc=1 → Error 为两段拼接(全等断言天然蕴含 plan 要求的 "rollback 依赖的
-// dnf history 已清理" 前缀与 remove 兜底失败细节 "rpmdb locked", id 插值逐字),
-// rc 保持透传值 1。
+// TestPackageSet_Rollback_BestEffortFails pins the fallback failure shape: exists=false + present
+// + remove rc=1 -> Error is a two-part concatenation (full-equality implies the
+// "rollback-dependent dnf history was cleaned up" prefix and the remove fallback
+// failure detail "rpmdb locked", with the id interpolated verbatim), and rc keeps the
+// passed-through value 1.
 func TestPackageSet_Rollback_BestEffortFails(t *testing.T) {
 	isolateTxDir(t)
 	seedSidecar(t, applyTxID, 1, 42)
@@ -731,10 +775,12 @@ func TestPackageSet_Rollback_BestEffortFails(t *testing.T) {
 	assertDnfArgv(t, spy, "remove")
 }
 
-// TestPackageSet_Rollback_MissingTxIDCtx(与 Apply 侧同名 case 对称): 裸 ctx → rc=1 +
-// 逐字串, 探测/dnf/sidecar 各缝零调用 —— txID 守门排在 sidecar 读之前, 读之后
-// 一切下游皆不该发生。euid 桩给 0 排除被 root 门误拒的假绿; sidecar 预置证明
-// 拒因是 ctx 缺 txID 而非文件缺失。
+// TestPackageSet_Rollback_MissingTxIDCtx (symmetric with the Apply-side case of the same
+// name): a bare ctx -> rc=1 + verbatim string, and the probe/dnf/sidecar seams are not
+// called -- the txID gate precedes the sidecar read, so nothing downstream of the read
+// should happen. euid stubbed to 0 excludes a false green from the root gate; the
+// pre-seeded sidecar proves the rejection comes from the missing txID in ctx, not a
+// missing file.
 func TestPackageSet_Rollback_MissingTxIDCtx(t *testing.T) {
 	isolateTxDir(t)
 	seedSidecar(t, applyTxID, 1, 42)
@@ -754,25 +800,29 @@ func TestPackageSet_Rollback_MissingTxIDCtx(t *testing.T) {
 	}
 }
 
-// TestPackageSet_EndToEnd_AuditChain 钉端到端证据链:
-// 真实 JSONL 审计文件(不 mock audit 子系统)、cmdBegin→cmdPropose→cmdApply→cmdRollback
-// 四步 exit code 全 0、audit.Verify 全链回放无错、链长 ≥4、in-tx 条目 TxID 全一致、
-// 末条 prev_hash 与倒数第二条 entry_hash 衔接(64 hex 形状)。
+// TestPackageSet_EndToEnd_AuditChain pins the end-to-end evidence chain:
+// a real JSONL audit file (audit subsystem not mocked), cmdBegin->cmdPropose->cmdApply->
+// cmdRollback all exit code 0 across four steps, audit.Verify replays the whole chain
+// cleanly, chain length >= 4, every in-tx entry shares the same TxID, and the last
+// entry's prev_hash links to the second-to-last entry_hash (64 hex shape).
 //
-// 注意:**不要** mock writeDnfHistorySidecarFn 返 fake id:那样 Rollback 的真
-// readDnfHistorySidecar 读不到文件、进程内链断。本测试不覆写该缝, Apply 真写 sidecar
-// 到 DAEDALUS_TX_DIR 临时根
-// (纯文件 IO 零系统副作用), Rollback 真读 —— dnf 缝实参逐字出现 "history undo -y 42"
-// 即往返成功的铁证(42 只能来自真文件, 且探测桩只认 id==42)。
+// Note: **do not** mock writeDnfHistorySidecarFn to return a fake id: then Rollback's
+// real readDnfHistorySidecar would not find the file and the in-process chain breaks.
+// This test does not override that seam; Apply really writes the sidecar to the
+// DAEDALUS_TX_DIR temp root (pure file IO, zero system side effects) and Rollback
+// really reads it -- the dnf seam arguments containing "history undo -y 42" verbatim
+// are the ironclad proof of the round trip (42 can only come from a real file, and the
+// probe stub only accepts id==42).
 //
-// 探测 error 三态(dnfHistoryExistsFn 返 err)的错串形态不在本文件钉。
+// The error-string shape of the three-state probe error (dnfHistoryExistsFn returning
+// err) is not pinned in this file.
 func TestPackageSet_EndToEnd_AuditChain(t *testing.T) {
 	isolateTxDir(t)
 	logPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	t.Setenv(audit.EnvLogPath, logPath)
 
-	// mock 缝清单五条: root 门 / rpm 现状 / dnf 进程 / history id 捕获 / history 探测。
-	// writeDnfHistorySidecarFn 与 readDnfHistorySidecar 不设防(后者本无 var 缝): 真往返。
+	// The five mock seams: root gate / rpm status / dnf process / history id capture / history probe.
+	// writeDnfHistorySidecarFn and readDnfHistorySidecar are left unguarded (the latter has no var seam): real round trip.
 	origEuid := geteuid
 	t.Cleanup(func() { geteuid = origEuid })
 	geteuid = func() int { return 0 }
@@ -797,7 +847,7 @@ func TestPackageSet_EndToEnd_AuditChain(t *testing.T) {
 	t.Cleanup(func() { dnfHistoryExistsFn = origEx })
 	dnfHistoryExistsFn = func(_ context.Context, id int64) (bool, error) { return id == 42, nil }
 
-	// 驱动链: 直接调四个子命令编排函数(与生产同进程同函数, txID 注入点走真通道)。
+	// Driver chain: calls the four subcommand orchestration functions directly (same process, same functions as production; the txID injection point uses the real channel).
 	var out, errBuf bytes.Buffer
 	if code := cmdBegin(&out, &errBuf); code != exitOK {
 		t.Fatalf("begin 退出码 = %d; stderr: %s", code, errBuf.String())
@@ -824,12 +874,12 @@ func TestPackageSet_EndToEnd_AuditChain(t *testing.T) {
 		t.Fatalf("rollback 退出码 = %d; stderr: %s", code, errBuf.String())
 	}
 
-	// dnf 进程缝观测: install 实发 + undo 带真读回的 42(sidecar 往返铁证)。
+	// dnf process seam observation: install really issues and undo carries the 42 really read back (ironclad proof of the sidecar round trip).
 	if len(dnfArgvs) != 2 || dnfArgvs[0] != "install -y htop" || dnfArgvs[1] != "history undo -y 42" {
 		t.Fatalf("dnf 缝调用序列 = %q, want [install -y htop, history undo -y 42]", dnfArgvs)
 	}
 
-	// 审计文件存在 + 全链 Verify 回放(全局链 + 逐事务双链, 含创世播种)。
+	// The audit file exists + whole-chain Verify replay (global chain + per-transaction dual chain, including genesis seeding).
 	if _, err := os.Stat(logPath); err != nil {
 		t.Fatalf("审计日志未生成: %v", err)
 	}
@@ -841,9 +891,11 @@ func TestPackageSet_EndToEnd_AuditChain(t *testing.T) {
 		t.Fatalf("审计链长 = %d, want ≥ 4(begin + propose 外围 + apply + rollback)", count)
 	}
 
-	// 逐行复读: in-tx 条目恰 begin/apply/rollback 三条且 TxID 全等于 begin 返的 id
-	// (propose 按盖章规则发空 TxID); 末条 prev_hash 64 hex 且与倒数第二条
-	// entry_hash 衔接(Verify 规则 3 已覆盖全局连续性, 此处对末条冗余复钉形状)。
+	// Re-read line by line: exactly three in-tx entries begin/apply/rollback, all with a
+	// TxID equal to the id returned by begin (propose emits an empty TxID per the stamping
+	// rule); the last entry's prev_hash is 64 hex digits and links to the second-to-last
+	// entry_hash (Verify rule 3 already covers global continuity; this redundantly pins
+	// the last entry's shape).
 	data, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatalf("读审计日志失败: %v", err)

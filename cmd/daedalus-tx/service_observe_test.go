@@ -1,11 +1,14 @@
 package main
 
-// service_observe_test.go —— service-observe 子命令的契约测试。
+// service_observe_test.go -- contract tests for the service-observe subcommand.
 //
-// 一律经包级注入缝 systemctlUserBinary 指向 t.TempDir() 下的 shell 夹具,
-// 绝不触碰宿主真实 systemd。承重断言: stdout 恰一份 JSON 且恰六键、argv 只查两个
-// 属性、观测不到(rc 非 0 / 缺字段)一律 known=false 且退出码 0 —— 档位判定侧据此走最严;
-// 只读承诺: 不建事务、不写审计、不动单元文件。
+// Everything goes through the package-level injection seam systemctlUserBinary,
+// pointing at a shell fixture under t.TempDir(); the host's real systemd is never
+// touched. Load-bearing assertions: stdout is exactly one JSON document with exactly
+// six keys; argv queries only two properties; when observation fails (rc non-zero or a
+// missing field) it is always known=false with exit code 0 -- the tier decision side
+// takes the strictest reading from that; the read-only promise: no transaction is
+// created, no audit is written, no unit file is touched.
 
 import (
 	"encoding/json"
@@ -17,8 +20,10 @@ import (
 	"testing"
 )
 
-// fakeSystemctlShow 安装假 systemctl: 记录每次 argv, 固定回显 lines, 恒以 exitCode 退出。
-// 回显行按 KEY=VALUE 逐行给出(observability 侧只认这两个键)。
+// fakeSystemctlShow installs a fake systemctl: it records every argv, echoes the fixed
+// lines, and always exits with exitCode.
+// The echoed lines are given one per line as KEY=VALUE (the observability side only
+// recognizes these two keys).
 func fakeSystemctlShow(t *testing.T, lines []string, exitCode int) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -38,8 +43,9 @@ func fakeSystemctlShow(t *testing.T, lines []string, exitCode int) string {
 	return capture
 }
 
-// parseObserve 解析 service-observe 的 stdout 为契约文档(非法 JSON 直接失败),
-// 并断言键集合恰为六键(契约是"六个键", 多一个少一个都要红)。
+// parseObserve decodes service-observe's stdout into the contract document (invalid
+// JSON fails immediately), and asserts the key set is exactly six keys (the contract is
+// "six keys", one more or one less must fail).
 func parseObserve(t *testing.T, out string) serviceObserveDoc {
 	t.Helper()
 	var doc serviceObserveDoc
@@ -47,7 +53,7 @@ func parseObserve(t *testing.T, out string) serviceObserveDoc {
 	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
 		t.Fatalf("service-observe stdout 非法 JSON: %v (%q)", err, out)
 	}
-	// 恰一份文档: 单行紧凑 JSON, 没有第二条记录。
+	// Exactly one document: compact single-line JSON, no second record.
 	if strings.Contains(trimmed, "\n") {
 		t.Fatalf("service-observe stdout 应是单行 JSON: %q", out)
 	}
@@ -55,7 +61,7 @@ func parseObserve(t *testing.T, out string) serviceObserveDoc {
 	return doc
 }
 
-// assertObserveKeys 断言 stdout JSON 的键集合逐字等于六键契约(不多不少)。
+// assertObserveKeys asserts that the stdout JSON key set equals the six-key contract verbatim (no more, no less).
 func assertObserveKeys(t *testing.T, out string) {
 	t.Helper()
 	var m map[string]any
@@ -92,7 +98,7 @@ func TestServiceObserveShape(t *testing.T) {
 	if got := parseObserve(t, out); got != want {
 		t.Fatalf("观测文档 = %+v, want %+v", got, want)
 	}
-	// argv 直发且只查两个属性(一次 systemctl 调用取齐 enabled/running 两维)。
+	// argv is issued directly and queries only two properties (one systemctl call gathers both the enabled/running dimensions).
 	wantCalls := []string{"--user show demo.service --property=ActiveState,UnitFileState"}
 	if got := captureCalls(t, capture); strings.Join(got, "|") != strings.Join(wantCalls, "|") {
 		t.Fatalf("argv = %v, want %v", got, wantCalls)
@@ -101,7 +107,7 @@ func TestServiceObserveShape(t *testing.T) {
 
 func TestServiceObserveUnknownUnit(t *testing.T) {
 	_, rc := harness(t)
-	// 单元不存在: systemctl 退出码非 0 且无输出。观测失败也是一种观测结果 → 退出码 0。
+	// Unit does not exist: systemctl exits non-zero with no output. A failed observation is still an observation result -> exit code 0.
 	fakeSystemctlShow(t, nil, 1)
 
 	code, out, errOut := rc("service-observe", "--unit", "ghost.service")
@@ -126,7 +132,7 @@ func TestServiceObserveUnknownUnit(t *testing.T) {
 
 func TestServiceObserveMissingPropertyIsUnknown(t *testing.T) {
 	_, rc := harness(t)
-	// 半份输出: 有 ActiveState 没有 UnitFileState ⇒ 属性不完整, 按查不到处理。
+	// Partial output: ActiveState present but no UnitFileState => attributes incomplete, treated as not found.
 	fakeSystemctlShow(t, []string{"ActiveState=active"}, 0)
 
 	code, out, _ := rc("service-observe", "--unit", "demo.service")
@@ -144,7 +150,7 @@ func TestServiceObserveMissingPropertyIsUnknown(t *testing.T) {
 
 func TestServiceObserveEmptyUnitFileStateIsUnknown(t *testing.T) {
 	_, rc := harness(t)
-	// transient 单元的 UnitFileState 是空值: 键在但取不到值, 仍算查不到。
+	// A transient unit's UnitFileState is empty: the key is present but has no value, still counted as not found.
 	fakeSystemctlShow(t, []string{"ActiveState=active", "UnitFileState="}, 0)
 
 	code, out, _ := rc("service-observe", "--unit", "transient.service")
@@ -160,7 +166,7 @@ func TestServiceObserveUnitNameVerbatim(t *testing.T) {
 	_, rc := harness(t)
 	capture := fakeSystemctlShow(t, []string{"ActiveState=inactive", "UnitFileState=disabled"}, 0)
 
-	// 合法的 .service 单元名原样回显: 观测侧绝不改名(含 @ 实例名)。
+	// A legal .service unit name is echoed verbatim: the observe side never renames (including @ instance names).
 	for _, unit := range []string{"nginx.service", "foo@bar.service"} {
 		t.Run(unit, func(t *testing.T) {
 			code, out, errOut := rc("service-observe", "--unit", unit)
@@ -185,8 +191,9 @@ func TestServiceObserveRejectsNonServiceUnit(t *testing.T) {
 	_, rc := harness(t)
 	capture := fakeSystemctlShow(t, []string{"ActiveState=active", "UnitFileState=enabled"}, 0)
 
-	// 非 .service 单元显式拒绝(用法错 exit 2), 不静默改名成 foo.timer.service ——
-	// 静默改名会让调用方以为观测 A、实际查 B。
+	// A non-.service unit is explicitly rejected (usage error exit 2) rather than silently
+	// renamed to foo.timer.service -- a silent rename would make the caller think it observed
+	// A while actually querying B.
 	for _, unit := range []string{"foo.timer", "foo", "foo.socket", "foo.target", "foo.service.timer"} {
 		t.Run(unit, func(t *testing.T) {
 			code, out, _ := rc("service-observe", "--unit", unit)
@@ -202,15 +209,16 @@ func TestServiceObserveRejectsNonServiceUnit(t *testing.T) {
 			}
 		})
 	}
-	// 拒绝发生在拼 argv 之前: 假 systemctl 一次都没被调起。
+	// The rejection happens before argv assembly: the fake systemctl is never invoked.
 	if got := captureCalls(t, capture); len(got) != 0 {
 		t.Fatalf("非 .service 单元应在拼 argv 之前被拒, 实得调用 %v", got)
 	}
 }
 
 func TestServiceObserveActiveStateEnum(t *testing.T) {
-	// 中间态(activating/deactivating/…)不在契约枚举里 ⇒ active_state=unknown 且 running=false;
-	// 但属性本身查到了, known 仍为 true。
+	// Intermediate states (activating/deactivating/...) are outside the contract enum =>
+	// active_state=unknown and running=false; the attributes themselves were observed, so
+	// known stays true.
 	for _, tc := range []struct{ raw, want string }{
 		{"active", "active"},
 		{"inactive", "inactive"},
@@ -238,9 +246,10 @@ func TestServiceObserveActiveStateEnum(t *testing.T) {
 }
 
 func TestServiceObserveEnabledStates(t *testing.T) {
-	// enabled 口径: 只有这五个 UnitFileState 视为「已启用」(static/indirect/generated
-	// 无 [Install] 段或由别处生成, 但单元本就该在场, 不属于"未启用");
-	// 其余 systemd 真实取值一律 false。
+	// enabled semantics: only these five UnitFileStates count as "enabled" (static/indirect/
+	// generated have no [Install] section or are generated elsewhere, but the unit is meant
+	// to be present; they are not "disabled");
+	// all other real systemd values are false.
 	for _, tc := range []struct {
 		state string
 		want  bool
@@ -304,7 +313,8 @@ func TestServiceObserveUsageErrors(t *testing.T) {
 
 func TestServiceObserveProcessFailureExitsRuntime(t *testing.T) {
 	_, rc := harness(t)
-	// systemctl 进程根本起不来(二进制缺失)是部署故障, 不是该单元的观测结果 ⇒ exit 1。
+	// The systemctl process cannot start at all (binary missing) -- a deployment fault, not
+	// an observation result for this unit => exit 1.
 	orig := systemctlUserBinary
 	systemctlUserBinary = filepath.Join(t.TempDir(), "missing-systemctl")
 	t.Cleanup(func() { systemctlUserBinary = orig })
@@ -322,9 +332,11 @@ func TestServiceObserveProcessFailureExitsRuntime(t *testing.T) {
 	}
 }
 
-// TestServiceObserveExitCodeContract 把 usage() 里写死的退出码三分契约逐条钉住:
-// 单元级失败 exit 0 + known=false; systemctl 进程级故障 exit 1; 用法错 exit 2。
-// (超时与"起不来"同走 res.Error 分支, 故与"起不来"共用同一断言面。)
+// TestServiceObserveExitCodeContract pins every clause of the three-way exit code
+// contract hardcoded in usage():
+// unit-level failure exit 0 + known=false; systemctl process-level failure exit 1;
+// usage error exit 2. (Timeout and "cannot start" share the res.Error branch, so they
+// share the same assertion surface as "cannot start".)
 func TestServiceObserveExitCodeContract(t *testing.T) {
 	t.Run("单元级失败 ⇒ 0 + known=false", func(t *testing.T) {
 		_, rc := harness(t)
@@ -354,7 +366,7 @@ func TestServiceObserveExitCodeContract(t *testing.T) {
 	})
 }
 
-// TestServiceObserveIsReadOnly 钉住只读承诺: 一次观测不建事务、不写审计、不动单元文件。
+// TestServiceObserveIsReadOnly pins the read-only promise: one observation creates no transaction, writes no audit, and touches no unit file.
 func TestServiceObserveIsReadOnly(t *testing.T) {
 	logPath, rc := harness(t)
 	home := t.TempDir()
@@ -364,15 +376,15 @@ func TestServiceObserveIsReadOnly(t *testing.T) {
 	if code, out, errOut := rc("service-observe", "--unit", "demo.service"); code != exitOK {
 		t.Fatalf("退出码 = %d, want 0; out=%s; stderr: %s", code, out, errOut)
 	}
-	// 不写审计(证据层归消费侧): 审计日志文件根本不该被创建。
+	// No audit write (the evidence layer belongs to the consumer): the audit log file must not even be created.
 	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
 		t.Fatalf("service-observe 不得写审计日志: stat err=%v", err)
 	}
-	// 不建事务: DAEDALUS_TX_DIR 目录从未被创建。
+	// No transaction is created: the DAEDALUS_TX_DIR directory is never created.
 	if _, err := os.Stat(os.Getenv("DAEDALUS_TX_DIR")); !os.IsNotExist(err) {
 		t.Fatalf("service-observe 不得创建事务目录: stat err=%v", err)
 	}
-	// 不触碰用户单元目录: $HOME 下不应新增任何文件。
+	// The user unit directory is not touched: no new file should appear under $HOME.
 	err := filepath.Walk(home, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err

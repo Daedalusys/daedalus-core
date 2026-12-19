@@ -1,8 +1,10 @@
 package main
 
-// policy_set_guard_test.go —— policy.set 的 euid / ref 逃逸 / 原子写失败负向测试。
-// 只覆盖 policy_set.go / policy_set_exec.go 的防御;**严禁**修改 unitguard.go /
-// service_set*.go / task_set*.go / container_set*.go / internal/tx/* 来让本测试通过(spec §7)。
+// policy_set_guard_test.go -- negative tests for policy.set's euid / ref escape / atomic
+// write failure.
+// Covers only the defenses inside policy_set.go / policy_set_exec.go; **never** modify
+// unitguard.go / service_set*.go / task_set*.go / container_set*.go / internal/tx/* to
+// make these tests pass (spec §7).
 
 import (
 	"context"
@@ -56,9 +58,9 @@ func TestPolicySet_Guard_RejectsRefEscape(t *testing.T) {
 	t.Cleanup(func() { policyFilePath = "/opt/daedalus/shared/policy.toml" })
 
 	for _, ref := range []string{
-		"/etc/passwd",      // 绝对
+		"/etc/passwd",      // absolute
 		"../escape.toml",   // ..
-		"sub/../../escape", // 内含 ..
+		"sub/../../escape", // contains ..
 	} {
 		t.Run(ref, func(t *testing.T) {
 			a := policySetAdapter{}
@@ -80,7 +82,7 @@ func TestPolicySet_Guard_ApplyWriteFailureRc1(t *testing.T) {
 	if err := os.WriteFile(targetPath, content, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// 让父目录变为只读:CreateTemp 创建临时文件会失败 → writePolicyFileAtomic 返错 → Apply rc=1。
+	// Make the parent directory read-only: CreateTemp fails to create the temp file -> writePolicyFileAtomic errors -> Apply rc=1.
 	readonlyDir := filepath.Join(dir, "readonly-parent")
 	if err := os.MkdirAll(readonlyDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -108,7 +110,7 @@ func TestPolicySet_Guard_ApplyWriteFailureRc1(t *testing.T) {
 		Args:        json.RawMessage(`{"name":"system-policy","desired_state":"absent"}`),
 		BeforeState: before,
 	})
-	// root 通常无视 mode 位(0o555 也可写);  这种环境下本测试会 skip.
+	// root normally ignores mode bits (0o555 is still writable); under that environment this test is skipped.
 	if os.Geteuid() == 0 {
 		t.Skip("以 root 运行,只读 mode 位不生效")
 	}

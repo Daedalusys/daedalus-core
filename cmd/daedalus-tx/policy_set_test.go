@@ -1,11 +1,11 @@
 package main
 
-// policy_set_test.go —— policy.set 适配器正向行为测试。
+// policy_set_test.go -- positive behavior tests for the policy.set adapter.
 //
-// 文件 I/O 走真实路径( t.TempDir() ),不走 shell 夹具——policy 是本机文件,
-// 与 task 的 systemctl / container 的 podman 不同。euid / policyFilePath 走
-// 包级 var 注入缝与 policy.DisabledSentinel (SDK 跨仓常量) 的 SDK TestPolicy_LoadDisabledSentinel
-// 独立验证。
+// File I/O uses real paths (t.TempDir()), not a shell fixture -- policy is a local file,
+// unlike task's systemctl or container's podman. euid and policyFilePath go through
+// package-level var injection seams, and policy.DisabledSentinel (a cross-repo SDK
+// constant) is verified independently by the SDK's TestPolicy_LoadDisabledSentinel.
 
 import (
 	"context"
@@ -21,7 +21,7 @@ import (
 	"github.com/Daedalusys/daedalus-sdk/policy"
 )
 
-// euidOverride 临时把 geteuid 翻为 e(测试 root/non-root 路径),测试结束自动还原。
+// euidOverride temporarily flips geteuid to e (to test root/non-root paths), restored automatically when the test ends.
 func euidOverride(t *testing.T, e int) {
 	t.Helper()
 	orig := geteuid
@@ -311,7 +311,7 @@ func TestPolicySet_Propose_RejectsAlreadySentinel(t *testing.T) {
 
 // ===== Apply =====
 
-// mustBuildPolicySetBefore 构造 before_state JSON(Apply/Rollback 测试共用)。
+// mustBuildPolicySetBefore builds the before_state JSON (shared by the Apply/Rollback tests).
 func mustBuildPolicySetBefore(t *testing.T, path string, content []byte) json.RawMessage {
 	t.Helper()
 	b, err := json.Marshal(policySetBefore{
@@ -362,7 +362,7 @@ func TestPolicySet_Apply_Loaded_DriftDetected(t *testing.T) {
 	targetPath := filepath.Join(dir, "policy.toml")
 	refPath := filepath.Join(dir, "new.ref.toml")
 	snapshotContent := []byte("enabled_kinds = [\"service\"]\n")
-	// 当前文件已被人手改过(与 snapshot 不同)——drift 检测应触发
+	// The current file has been hand-edited by someone (differs from snapshot) -- drift detection should fire
 	currentContent := []byte("enabled_kinds = [\"container\"]\n")
 	if err := os.WriteFile(targetPath, currentContent, 0o644); err != nil {
 		t.Fatal(err)
@@ -470,7 +470,7 @@ func TestPolicySet_Rollback_RestoresLoaded(t *testing.T) {
 	dir := t.TempDir()
 	targetPath := filepath.Join(dir, "policy.toml")
 	origContent := []byte("enabled_kinds = [\"service\"]\n")
-	// 模拟 Apply loaded 之后:文件已经是新内容
+	// Simulate the state after Apply loaded: the file already holds the new content
 	appliedContent := []byte("enabled_kinds = [\"service\", \"package\"]\n")
 	if err := os.WriteFile(targetPath, appliedContent, 0o644); err != nil {
 		t.Fatal(err)
@@ -497,7 +497,7 @@ func TestPolicySet_Rollback_RestoresAbsent(t *testing.T) {
 	dir := t.TempDir()
 	targetPath := filepath.Join(dir, "policy.toml")
 	origContent := []byte("enabled_kinds = [\"service\"]\n")
-	// 模拟 Apply absent 之后:文件已变成 sentinel
+	// Simulate the state after Apply absent: the file has become the sentinel
 	if err := os.WriteFile(targetPath, []byte(policy.DisabledSentinel), 0o644); err != nil {
 		t.Fatal(err)
 	}

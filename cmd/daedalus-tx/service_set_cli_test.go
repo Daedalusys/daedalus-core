@@ -1,10 +1,11 @@
 package main
 
-// service_set_cli_test.go —— service.set 的 CLI 全链路测试。
-// 经由 run(argv...) 走 begin→propose→apply→rollback→status 完整回路:
-// --unit-dir 旗标接线、盖章计数(3 条同 tx_id 事务记录)、audit.Verify 绿、
-// 失败回路(invalid desired_state / 手改日志被 apply/rollback 守卫兜住)。
-// 真实 user-manager 门控回路单住 service_set_gated_test.go。
+// service_set_cli_test.go -- full CLI loop tests for service.set.
+// Through run(argv...) the full begin->propose->apply->rollback->status loop is exercised:
+// --unit-dir flag wiring, stamping counts (3 records sharing one tx_id), a green
+// audit.Verify, and the failure loop (invalid desired_state / hand-edited logs caught by
+// the apply/rollback guards).
+// The real user-manager gated loop lives separately in service_set_gated_test.go.
 
 import (
 	"encoding/json"
@@ -42,16 +43,16 @@ func TestServiceSet_CLI_RoundtripApplyRollback(t *testing.T) {
 	if st.Status != "rolled_back" || len(st.Steps) != 1 || st.Steps[0].OpResult.Returncode != 0 {
 		t.Fatalf("终态异常: %+v", st)
 	}
-	// 盖章规则: begin(0)+apply(1)+rollback(2) = 恰 3 条同 tx_id; propose/status 空 TxID。
+	// Stamping rule: begin(0)+apply(1)+rollback(2) = exactly 3 records sharing one tx_id; propose/status carry an empty TxID.
 	recs := readAudit(t, logPath)
 	if got := inTxCount(recs, id); got != 3 {
 		t.Fatalf("in-tx 记录数 = %d, want 3", got)
 	}
-	// 双链验证必须绿。
+	// The dual-chain verification must be green.
 	mustVerify(t, logPath)
-	// argv 全序: show + is-enabled(propose 的两个维度观测)→ start(apply)
-	// → stop(rollback, prior=inactive→stop)。无文件漂移 → 无恢复写 → 无 daemon-reload。
-	// is-enabled 不回显(夹具缺省)→ enabled 维度未观测到 → 回滚不凭空发动词。
+	// Full argv order: show + is-enabled (the two-dimensional Propose observation) -> start (apply)
+	// -> stop (rollback, prior=inactive->stop). No file drift -> no restore write -> no daemon-reload.
+	// is-enabled echoes nothing (fixture default) -> enabled dimension unobserved -> rollback emits no verb.
 	want := []string{
 		"--user show demo.service --property=ActiveState",
 		"--user is-enabled demo.service",
@@ -67,7 +68,7 @@ func TestServiceSet_CLI_UnitDirFlagPlumbing(t *testing.T) {
 	_, rc := harness(t)
 	id := doBegin(t, rc)
 
-	// 旗标缺值 → 用法错误 exit 2 + error JSON 点名 unit-dir; 重复旗标同样拒。
+	// Flag without a value -> usage error exit 2 + error JSON naming unit-dir; a repeated flag is rejected too.
 	c, out, _ := rc("propose", id, "service.set", `{"name":"demo","desired_state":"started"}`, "--unit-dir")
 	if c != exitUsage || !strings.Contains(out, "unit-dir") {
 		t.Errorf("缺值旗标应 exit2 + error JSON: code=%d out=%s", c, out)
@@ -100,11 +101,12 @@ func TestServiceSet_CLI_InvalidDesiredFailsAtApply(t *testing.T) {
 	if st.Status != "failed" || !strings.Contains(st.Steps[0].OpResult.Error, "desired_state") {
 		t.Fatalf("journal 应 failed 且拒绝原因落 OpResult: %+v", st)
 	}
-	mustVerify(t, logPath) // 失败回路同样是合法盖章链(链≠journal)
+	mustVerify(t, logPath) // The failure loop is likewise a legal stamping chain (chain != journal)
 }
 
-// handEditJournal 先正规 begin, 再把日志重写为指定形态(tx 层不理解步骤内容,
-// 守卫必须在适配器层兜住手改的 args / before_state)。返回 tx-id。
+// handEditJournal does a regular begin, then rewrites the log into the given shape (the
+// tx layer does not understand step contents, so the guard must catch hand-edited
+// args / before_state at the adapter layer). Returns the tx id.
 func handEditJournal(t *testing.T, rc func(...string) (int, string, string), doc map[string]any) string {
 	t.Helper()
 	id := doBegin(t, rc)
@@ -133,7 +135,7 @@ func handEditJournal(t *testing.T, rc func(...string) (int, string, string), doc
 	return id
 }
 
-// serviceSetStep 构造一个可被手改注入的 service.set 步骤文档。
+// serviceSetStep builds a service.set step document that can be hand-edited and injected.
 func serviceSetStep(args, before string) map[string]any {
 	return map[string]any{
 		"index":        0,
@@ -166,7 +168,7 @@ func TestServiceSet_CLI_HandEditedJournalGuarded(t *testing.T) {
 				`{"name":"victim","desired_state":"started"}`,
 				`{"unit_file":"/tmp/x/victim.service","active_state":"inactive"}`)},
 		})
-		// 名称合法, 但 --unit-dir 落在系统级目录 → apply 守卫必须拒(纵深防御)。
+		// The name is legal, but --unit-dir lands in a system-scope directory -> the apply guard must reject (defense in depth).
 		c, out, _ := rc("apply", id, "--unit-dir", "/etc/systemd/system")
 		if c != exitRuntime || !strings.Contains(out, "v1 supports user-scope units only") {
 			t.Fatalf("apply 守卫应拒系统级 unit-dir: code=%d out=%s", c, out)
@@ -188,11 +190,11 @@ func TestServiceSet_CLI_HandEditedJournalGuarded(t *testing.T) {
 				`{"unit_file":"/etc/systemd/system/victim2.service","active_state":"active"}`)}},
 		})
 		c, _, e := rc("rollback", id, "--unit-dir", dir)
-		if c != exitOK { // T15 语义: 步失败仍走链, 结果落 outcome
+		if c != exitOK { // a failed step still goes into the chain; the result lands in outcome
 			t.Fatalf("rollback 退出码 = %d; stderr: %s", c, e)
 		}
-		// 守卫必须在执行任何 systemctl 之前拒绝: 该 id 的 rollback 步 outcome=error,
-		// 且 capture 里不允许出现 victim2 的任何动词调用。
+		// The guard must reject before executing any systemctl: that id's rollback step has
+		// outcome=error, and no verb call for victim2 may appear in the capture.
 		recs := readAudit(t, logPath)
 		var sawErrRollback bool
 		for _, r := range recs {

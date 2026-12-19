@@ -1,9 +1,10 @@
 package main
 
-// task_set_cli_test.go —— task.set 的 CLI 全链路测试。
+// task_set_cli_test.go -- full CLI loop tests for task.set.
 //
-// 经由 run(argv...) 走 begin→propose→apply→rollback→status 完整回路:
-// --unit-dir 旗标接线、盖章计数(3 条同 tx_id 事务记录)、audit.Verify 绿。
+// Through run(argv...) the full loop begin->propose->apply->rollback->status is
+// exercised: --unit-dir flag wiring, stamping counts (3 records sharing one tx_id), and
+// a green audit.Verify.
 
 import (
 	"os"
@@ -41,14 +42,14 @@ func TestTaskSet_CLI_RoundTrip(t *testing.T) {
 		t.Fatalf("终态异常: %+v", st)
 	}
 
-	// 盖章规则: begin(0)+apply(1)+rollback(2) = 恰 3 条同 tx_id; propose/status 空 TxID。
+	// Stamping rule: begin(0)+apply(1)+rollback(2) = exactly 3 records sharing one tx_id; propose/status carry an empty TxID.
 	recs := readAudit(t, logPath)
 	if got := inTxCount(recs, id); got != 3 {
 		t.Fatalf("in-tx 记录数 = %d, want 3", got)
 	}
 	mustVerify(t, logPath)
 
-	// argv 全序: is-enabled(propose) → enable(apply) → disable(rollback; prior=disabled)。
+	// Full argv order: is-enabled (propose) -> enable (apply) -> disable (rollback; prior=disabled).
 	want := []string{
 		"--user is-enabled backup.timer",
 		"--user enable backup.timer",
@@ -67,8 +68,9 @@ func TestTaskSet_CLI_InvalidDesiredFailsAtPropose(t *testing.T) {
 	}
 	installFakeSystemctl(t, "disabled", 0, 0)
 	id := doBegin(t, rc)
-	// task.set 与 service.set 的关键差异: 表外 desired_state 在 **propose 即拒**
-	// (package.set 同款,三值封闭无“先提议后拒绝”语义)。
+	// The key difference between task.set and service.set: an out-of-table desired_state is
+	// **rejected at propose** (same as package.set, closed three-value set with no
+	// "propose then reject" semantics).
 	c, out, _ := rc("propose", id, "task.set",
 		`{"name":"backup","desired_state":"started"}`, "--unit-dir", dir)
 	if c != exitRuntime || !strings.Contains(out, "desired_state") {

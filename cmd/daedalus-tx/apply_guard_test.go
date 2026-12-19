@@ -1,8 +1,9 @@
 package main
 
-// apply_guard_test.go —— issue #205: 零步骤事务必须拒绝 apply。
-// begin 建出的是 proposed + 零步骤;propose 失败时也不追加步骤。两种情形下
-// apply 都不得把空事务盖成 applied(否则成功响应 + rollback_plan:{} 会骗过调用方)。
+// apply_guard_test.go -- issue #205: a zero-step transaction must refuse apply.
+// begin creates proposed + zero steps; a failed propose also appends no step. In
+// both cases apply must not stamp an empty transaction as applied (otherwise a
+// success response + rollback_plan:{} would fool the caller).
 
 import (
 	"strings"
@@ -12,7 +13,7 @@ import (
 func TestApply_RejectsZeroStepTransaction(t *testing.T) {
 	_, rc := harness(t)
 
-	// 用例 1: begin 后直接 apply —— 事务从未 propose 过。
+	// Case 1: apply directly after begin -- the transaction was never proposed.
 	id := doBegin(t, rc)
 	code, out, errOut := rc("apply", id)
 	if code != exitRuntime {
@@ -36,12 +37,12 @@ func TestApply_RejectsZeroStepTransaction(t *testing.T) {
 		t.Fatalf("apply 被拒后事务应保持 proposed/0 步, 实得 status=%s steps=%d", st.Status, len(st.Steps))
 	}
 
-	// 用例 2: propose 必然失败(未知适配器)后 apply —— 仍是零步骤。
+	// Case 2: apply after a propose that necessarily fails (unknown adapter) -- still zero steps.
 	id2 := doBegin(t, rc)
 	if c, _, e := rc("propose", id2, "does.not.exist", `{}`); c == exitOK {
 		t.Fatalf("未知适配器 propose 应失败, 得 rc=%d stderr=%s", c, e)
 	}
-	// propose 失败只允许重试/放弃, 不得把事务标成 failed。
+	// A failed propose only allows retry/abandon; it must not mark the transaction failed.
 	c, statusOut, _ = rc("status", id2)
 	if c != exitOK {
 		t.Fatalf("propose 失败后 status 应可读, 得 %d", c)
@@ -68,7 +69,7 @@ func TestApply_RejectsZeroStepTransaction(t *testing.T) {
 		t.Fatalf("apply 被拒后事务应保持 proposed/0 步, 实得 status=%s steps=%d", st.Status, len(st.Steps))
 	}
 
-	// 用例 3: 成功路径不回归 —— 有步骤的事务照常 applied。
+	// Case 3: the success path does not regress -- a transaction with steps still becomes applied.
 	id3 := doBegin(t, rc)
 	if c, _, e := rc("propose", id3, "noop", `{}`); c != exitOK {
 		t.Fatalf("propose noop 退出码 = %d; stderr: %s", c, e)

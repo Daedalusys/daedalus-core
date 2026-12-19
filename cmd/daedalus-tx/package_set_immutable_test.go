@@ -1,15 +1,18 @@
 package main
 
-// package_set_immutable_test.go —— package.set 在 immutable(bootc)节点上的
-// fail-closed 论证防线测试。
+// package_set_immutable_test.go -- fail-closed defense line tests for package.set on
+// immutable (bootc) nodes.
 //
-// 判据两条:
-//   - bootc 节点: Propose 即拒, 且**零 rpm 查询 / 零 dnf 进程**(拒绝必须发生在
-//     任何副作用之前, 否则「清晰拒绝」只是副作用之后的表象);
-//   - 普通节点: 行为零变化(照旧查 rpm、照旧出双快照)。
+// Decision rules, two:
+//   - bootc node: Propose rejects immediately, with **zero rpm queries / zero dnf
+//     processes** (the rejection must precede any side effect, otherwise "clean
+//     rejection" is only an illusion after the side effect);
+//   - normal node: zero behavior change (queries rpm and produces the dual snapshot as
+//     before).
 //
-// bootc 判定走 bootcMarkerPath 注入缝(镜像 podmanExecutable 同款契约), 故本套
-// 用例在普通宿主上也能钉住 bootc 语义, 不需要真的 ostree 部署。
+// The bootc decision goes through the bootcMarkerPath injection seam (mirroring the
+// podmanExecutable contract), so this test suite can pin bootc semantics on an
+// ordinary host without a real ostree deployment.
 
 import (
 	"context"
@@ -21,9 +24,10 @@ import (
 	"github.com/Daedalusys/daedalus-core/internal/tx"
 )
 
-// TestMain 把 bootc 探测缝统一指向一个必然不存在的路径: 宿主机若恰好是
-// ostree 部署, 真实标记文件会让所有既有 Propose/Apply 用例被新守卫拒掉。
-// 需要 bootc 语义的用例自己覆写(见 stubBootcMarker)。
+// TestMain uniformly points the bootc probe seam at a path that cannot exist: if the
+// host happens to be an ostree deployment, a real marker file would make the new guard
+// reject every existing Propose/Apply case.
+// Cases needing bootc semantics override it themselves (see stubBootcMarker).
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "daedalus-tx-bootc-marker-")
 	if err != nil {
@@ -35,7 +39,7 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// stubBootcMarker 覆写 bootc 探测路径(注入契约的消费端)。
+// stubBootcMarker overrides the bootc probe path (the consumer of the injection contract).
 func stubBootcMarker(t *testing.T, path string) {
 	t.Helper()
 	orig := bootcMarkerPath
@@ -43,7 +47,7 @@ func stubBootcMarker(t *testing.T, path string) {
 	bootcMarkerPath = path
 }
 
-// bootcMarkerFile 造一个真实存在的 bootc 标记文件, 返回其路径。
+// bootcMarkerFile creates a real existing bootc marker file and returns its path.
 func bootcMarkerFile(t *testing.T) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "ostree-booted")
@@ -53,8 +57,9 @@ func bootcMarkerFile(t *testing.T) string {
 	return p
 }
 
-// TestPackageSet_Propose_RejectsImmutableNode 钉 bootc 节点上 Propose 被拒 +
-// 拒绝串逐字一致 + rpm 查询零调用(拒绝早于任何查询副作用)。
+// TestPackageSet_Propose_RejectsImmutableNode pins that Propose is rejected on a bootc
+// node + the rejection string matches verbatim + zero rpm query calls (rejection
+// precedes any query side effect).
 func TestPackageSet_Propose_RejectsImmutableNode(t *testing.T) {
 	stubBootcMarker(t, bootcMarkerFile(t))
 	rpmCalls := 0
@@ -76,8 +81,9 @@ func TestPackageSet_Propose_RejectsImmutableNode(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Propose_NormalNodeUnchanged 钉普通节点行为零变化: 照旧查一次
-// rpm 并出双快照(新守卫不得误伤非 bootc 节点)。
+// TestPackageSet_Propose_NormalNodeUnchanged pins zero behavior change on a normal node:
+// it still issues one rpm query and produces the dual snapshot (the new guard must not
+// hit non-bootc nodes).
 func TestPackageSet_Propose_NormalNodeUnchanged(t *testing.T) {
 	stubBootcMarker(t, filepath.Join(t.TempDir(), "no-such-marker"))
 	rpmCalls := 0
@@ -102,8 +108,9 @@ func TestPackageSet_Propose_NormalNodeUnchanged(t *testing.T) {
 	}
 }
 
-// TestPackageSet_Apply_RejectsImmutableNodeBeforeDnf 钉 Apply 侧的纵深防御:
-// 手改 journal 绕过 Propose 也不该让 dnf 跑起来(拒绝串与 Propose 同串)。
+// TestPackageSet_Apply_RejectsImmutableNodeBeforeDnf pins Apply-side defense in depth:
+// a hand-edited journal bypassing Propose must still not let dnf run (rejection string
+// identical to Propose).
 func TestPackageSet_Apply_RejectsImmutableNodeBeforeDnf(t *testing.T) {
 	stubBootcMarker(t, bootcMarkerFile(t))
 	dnfCalls := 0
