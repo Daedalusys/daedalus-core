@@ -384,6 +384,15 @@ jobs:
           # 让整条自托管腿变红)。守门自己的判定逻辑先自检一遍。
           bash tests/ci/artifact-upload-retry-test.sh --selftest
           bash tests/ci/artifact-upload-retry-test.sh
+          # Comment-language gate: code comments must be English across the four
+          # repos; --selftest proves the parser, the real scan applies the ratchet
+          # allowlist (comment-language-allowlist.txt). Needs all four checkouts.
+          bash tests/ci/comment-language.sh --selftest
+          bash tests/ci/comment-language.sh
+          # Structure-hygiene gate: file-length ceilings (600/1000) with a
+          # shrink-only allowlist (structure-hygiene-allowlist.txt).
+          bash tests/ci/structure-hygiene.sh --selftest
+          bash tests/ci/structure-hygiene.sh
 
       - name: Workflow hygiene gate (cross-repo credential invariants)
         # 四仓 workflow 的 persist-credentials / cache / SHA 钉版不变式集中在此守门:
