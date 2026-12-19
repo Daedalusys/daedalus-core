@@ -1,7 +1,3 @@
-daedalus-agent/internal/exec/handle.go	670
-daedalus-agent/internal/rollback/plan.go	641
-daedalus-agent/internal/rollback/tree.go	840
-daedalus-agent/internal/tx/local_test.go	1247
 daedalus-core/cmd/daedalus-host/plan.go	627
 daedalus-core/cmd/daedalus-tx/grant.go	788
 daedalus-core/cmd/daedalus-tx/grant_test.go	1347
@@ -16,8 +12,3 @@ daedalus-core/tests/fleet/agent-e2e.sh	793
 daedalus-core/tests/fleet/plan-c-e2e.sh	861
 daedalus-core/tests/fleet/provision-kvm-hosts.sh	1621
 daedalus-core/tests/mcp/tx-e2e.sh	931
-daedalus-plugins/blueprint/cmd/daedalus-blueprint/ui.go	957
-daedalus-plugins/diskclean/cmd/daedalus-diskclean/main.go	625
-daedalus-plugins/organize/cmd/daedalus-organize/main.go	651
-daedalus-plugins/tx/cmd/daedalus-tx-mcp/tools_apply_test.go	1017
-daedalus-sdk/policy/policy_test.go	1160
