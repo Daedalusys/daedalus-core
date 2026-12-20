@@ -30,7 +30,7 @@ use (
 // daedalus-plugins/daedalus-sdk 这个不存在的路径。无版本号的 replace 在这里
 // 不可用——Go 会报 "workspace module ... is replaced at all versions in the
 // go.work file",因为该模块同时在 `use` 列表里。
-replace github.com/Daedalusys/daedalus-sdk v0.6.0 => ../daedalus-sdk
+replace github.com/Daedalusys/daedalus-sdk v0.7.0 => ../daedalus-sdk
 // plugins 侧仍钉在这一版(插件版本未随 core 抬):保留本行,否则插件测试解析不到 SDK。
 replace github.com/Daedalusys/daedalus-sdk v0.5.1 => ../daedalus-sdk
 // 占位伪版本这一行留给「尚未抬版的旧 checkout」（例如把本模板拷到旧分支上开发）。
