@@ -48,7 +48,7 @@ ALLOWLIST="$SCRIPT_DIR/comment-language-allowlist.txt"
 # Ratchet ceiling = sum of all allowlist values (total allowed CJK comment
 # lines across the four repos). Only allowed to shrink; --write-allowlist
 # rewrites this constant from the current tree.
-BASELINE_MAX=12941
+BASELINE_MAX=3187
 
 WORK=""
 SCANNER=""
