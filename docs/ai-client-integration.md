@@ -134,7 +134,7 @@ daedalus-audit verify --log-path ~/.local/share/daedalus/audit.jsonl          # 
 |---|---|---|
 | `daedalus.fs` | `write_file`、`move_file` | 仅路径边界 |
 | `daedalus.shell` | `shell_exec`(受 16 条白名单约束) | 命令白名单,无二次确认 |
-| `daedalus.tx` | `tx_apply`、`tx_rollback` | 档位表 `/etc/daedalus/agent-autonomy.toml`(auto/confirm/human);**镜像不自带这个文件** → 恒走出厂预设(auto/confirm 的默认档);`human` 档的批准目录 `/run/daedalus/approvals` 是 root:root → **只有 root 能批**。`tx_apply` 现接三种 kind:`service` / `task`(systemd user 域 timer)/ `container`(rootless podman);task 与 container **恒落 human 档**(每次需人批),其回滚只能由人执行 `daedalus-tx rollback`;`task.absent` 与 `container.present` 不在 MCP 面 |
+| `daedalus.tx` | `tx_apply`、`tx_rollback` | 档位表 `/etc/daedalus/agent-autonomy.toml`(auto/confirm/human);**镜像不自带这个文件** → 恒走出厂预设(auto/confirm 的默认档);`human` 档的批准目录 `/run/daedalus/approvals` 是 root:root → **只有 root 能批**。`tx_apply` 现接三种 kind:`service` / `task`(systemd user 域 timer,`enable`/`disable`)/ `container`(rootless podman);三种 kind 各有只读观测(service-observe / task-observe / container-observe),**观测不可得 ⇒ 属性未知 ⇒ 落第三档 human**;观测可得则按出厂预设/档位表判定(container 的 `started` 在「存在且未运行」时落 auto,其余 confirm,`absent` 落 human;task 的 `enable`/`disable` 落 confirm);其回滚由 MCP **按 kind 整笔拒绝**(与档位无关),只能由人执行 `daedalus-tx rollback`;`task.absent` 与 `container.present` 不在 MCP 面 |
 | `daedalus.blueprint` | `blueprint_apply`、`blueprint_remove` | 单次 `confirm_token` |
 | `daedalus.diskclean` | `disk_clean` | 单次 `confirm_token` |
 | `daedalus.organize` | `organize_apply` | 单次 `confirm_token` |

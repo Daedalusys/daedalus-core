@@ -10,7 +10,7 @@ retract [v0.1.0, v0.1.9]
 
 require (
 	github.com/BurntSushi/toml v1.6.0
-	github.com/Daedalusys/daedalus-sdk v0.7.0
+	github.com/Daedalusys/daedalus-sdk v0.8.1
 	github.com/modelcontextprotocol/go-sdk v1.7.0
 	google.golang.org/grpc v1.84.0
 	google.golang.org/protobuf v1.36.12
