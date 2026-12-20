@@ -1,7 +1,13 @@
-# Union of the two scan shapes until the sdk pin moves past the split:
-# CI checks out daedalus-sdk at the pinned tag, local dev uses sdk main.
-# Entries only seen in one tree turn stale (warning) in the other.
-daedalus-core/plugin/copilot/main.ts	1531
-daedalus-core/tests/deno/main.test.ts	2643
+# Only three human-approved exemptions left (ratchet: shrink only, never grow).
+# One entry per line: <four-repo-root-relative path><TAB><current max lines>.
+# Reason per entry is recorded as a comment line below it.
+#
+# daedalus-core/plugin/copilot/main.ts: copilot 命令顾问主流程（L0/L1/L2 分支 +
+# 交互式 REPL + i18n 渲染）在单文件里闭环，拆分会把一次建议的决策路径割裂。
+daedalus-core/plugin/copilot/main.ts	1501
+# daedalus-core/tests/deno/main.test.ts: copilot 主流程的 Deno 侧契约测试，5 组
+# 用例共用同一套 mock 夹具，拆分必然复制夹具。
+daedalus-core/tests/deno/main.test.ts	2622
+# daedalus-core/tests/fleet/provision-kvm-hosts.sh: KVM 主机批量置备全链路
+# （盘点→排空→置备→验收→回滚）单脚本承载，拆分会割裂幂等回滚路径。
 daedalus-core/tests/fleet/provision-kvm-hosts.sh	1621
-daedalus-sdk/policy/policy_test.go	1160
