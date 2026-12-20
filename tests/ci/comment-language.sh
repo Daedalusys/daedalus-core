@@ -11,7 +11,8 @@
 #   Go     : `//` line comments (including trailing ones after code) and every
 #            line inside `/* ... */`; string/rune/raw literals are skipped.
 #   shell  : lines whose first non-blank character is `#` (the `#!/` shebang
-#            is skipped; a `#` after code is not a comment line).
+#            is skipped; `#` after code, in heredoc bodies or multiline
+#            quoted strings is not a comment line).
 #   TS     : `//` and `/* ... */`; quotes, template literals and regex literals
 #            are skipped.
 #   YAML   : lines whose first non-blank character is `#`, except the bodies of
@@ -120,6 +121,33 @@ function lang_of(p) {
 
 function is_word(c) { return (c ~ /[A-Za-z0-9_$]/) }
 
+# Read a shell heredoc delimiter starting at position p (just after `<<` or
+# `<<-`). Sets hd_delim (quotes/backslashes stripped) and returns the position
+# after the delimiter word.
+function sh_read_hd_delim(line, p,    n, c, q, d) {
+    n = length(line); d = ""
+    while (p <= n && (substr(line, p, 1) == " " || substr(line, p, 1) == "\t")) p++
+    if (p > n) { hd_delim = ""; return p }
+    c = substr(line, p, 1)
+    if (c == "'" || c == "\"") {
+        q = c; p++
+        while (p <= n) {
+            c = substr(line, p, 1)
+            if (q == "\"" && c == "\\" && p < n) { d = d substr(line, p + 1, 1); p += 2; continue }
+            if (c == q) { p++; break }
+            d = d c; p++
+        }
+        hd_delim = d; return p
+    }
+    while (p <= n) {
+        c = substr(line, p, 1)
+        if (c == "\\" && p < n) { d = d substr(line, p + 1, 1); p += 2; continue }
+        if (c == " " || c == "\t" || index(";|&()<>", c) > 0) break
+        d = d c; p++
+    }
+    hd_delim = d; return p
+}
+
 # In TS a `/` is a regex or a division sign; decide from the previous token.
 # Go has no regex literals and never takes this branch.
 function can_start_regex(prev_sig, prev_word) {
@@ -131,6 +159,7 @@ function can_start_regex(prev_sig, prev_word) {
 
 FNR == 1 {
     in_block = 0; in_bt = 0; y_block = -1
+    sh_sp = 0; sh_hd_head = 0; sh_hd_tail = 0
     prev_sig = ""; prev_word = ""; word = ""
     lang = lang_of(FILENAME)
     rel = FILENAME
@@ -190,9 +219,56 @@ FNR == 1 {
         next
     }
     if (lang == "sh") {
+        # Heredoc body lines are data until their delimiter line.
+        if (sh_hd_head < sh_hd_tail) {
+            hd_i = sh_hd_head + 1
+            cmp = line
+            if (sh_hd_strip[hd_i]) sub(/^\t+/, "", cmp)
+            if (cmp == sh_hd_delim[hd_i]) sh_hd_head++
+            next
+        }
         if (line ~ /^[ \t]*#!/) next
-        if (line ~ /^[ \t]*#/ && !is_directive(line) && has_cjk(line))
-            printf "%s\t%d\t%s\n", rel, FNR, line
+        report = (line ~ /^[ \t]*#/ && sh_sp == 0 && !is_directive(line) && has_cjk(line))
+        # Track shell multiline quote / command-substitution state and queue
+        # heredocs opened on this line.
+        i = 1; n = length(line)
+        while (i <= n) {
+            c = substr(line, i, 1)
+            top = (sh_sp > 0) ? sh_stype[sh_sp] : ""
+            if (top == "'") { if (c == "'") sh_sp--; i++; continue }
+            if (top == "\"") {
+                if (c == "\\") { i += 2; continue }
+                if (c == "\"") { sh_sp--; i++; continue }
+                if (c == "$" && substr(line, i + 1, 1) == "(") { sh_sp++; sh_stype[sh_sp] = "("; sh_sdepth[sh_sp] = 1; i += 2; continue }
+                i++; continue
+            }
+            if (top == "(") {
+                if (c == "\\") { i += 2; continue }
+                if (c == "'") { sh_sp++; sh_stype[sh_sp] = "'"; i++; continue }
+                if (c == "\"") { sh_sp++; sh_stype[sh_sp] = "\""; i++; continue }
+                if (c == "$" && substr(line, i + 1, 1) == "(") { sh_sp++; sh_stype[sh_sp] = "("; sh_sdepth[sh_sp] = 1; i += 2; continue }
+                if (c == "(") { sh_sdepth[sh_sp]++; i++; continue }
+                if (c == ")") { sh_sdepth[sh_sp]--; if (sh_sdepth[sh_sp] <= 0) sh_sp--; i++; continue }
+                if (c == "#" && (i == 1 || index(" \t;|&()", substr(line, i - 1, 1)) > 0)) break
+                i++; continue
+            }
+            if (c == " " || c == "\t") { i++; continue }
+            if (c == "\\") { i += 2; continue }
+            if (c == "'") { sh_sp++; sh_stype[sh_sp] = "'"; i++; continue }
+            if (c == "\"") { sh_sp++; sh_stype[sh_sp] = "\""; i++; continue }
+            if (c == "$" && substr(line, i + 1, 1) == "(") { sh_sp++; sh_stype[sh_sp] = "("; sh_sdepth[sh_sp] = 1; i += 2; continue }
+            if (c == "#" && (i == 1 || index(" \t;|&()", substr(line, i - 1, 1)) > 0)) break
+            if (c == "<" && substr(line, i + 1, 1) == "<") {
+                if (substr(line, i + 2, 1) == "<") { i += 3; continue }
+                p = i + 2; strip = 0
+                if (substr(line, p, 1) == "-") { strip = 1; p++ }
+                p = sh_read_hd_delim(line, p)
+                if (hd_delim != "") { sh_hd_tail++; sh_hd_delim[sh_hd_tail] = hd_delim; sh_hd_strip[sh_hd_tail] = strip }
+                i = p; continue
+            }
+            i++
+        }
+        if (report) printf "%s\t%d\t%s\n", rel, FNR, line
         next
     }
     if (lang == "yml") {
@@ -432,6 +508,58 @@ selftest() {
     rc=0; out="$(check_tree "$root" "$tmp/allow-low.txt" 1 2>&1)" || rc=$?
     st 1 "$rc" "⑨ 豁免文件新增中文注释 → 报"
     st 1 "$(printf '%s' "$out" | grep -c '规则2')" "⑨ 命中规则2"
+
+    # 10) heredoc body line starting with # and CJK -> not a comment.
+    mk_root
+    printf '%s\n' '#!/usr/bin/env bash' "cat <<'EOF'" '# heredoc 正文里的中文' 'EOF' > "$root/daedalus-core/a.sh"
+    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
+    st 0 "$rc" "⑩ heredoc 体内以 # 开头的 CJK 行 → 不报"
+
+    # 11) the line after a heredoc terminator is back in code context.
+    mk_root
+    printf '%s\n' '#!/usr/bin/env bash' "cat <<'EOF'" 'body' 'EOF' '# heredoc 结束后的中文注释' > "$root/daedalus-core/a.sh"
+    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
+    st 1 "$rc" "⑪ heredoc 结束后一行 CJK 注释 → 报"
+    st 1 "$(printf '%s' "$out" | grep -c 'a\.sh:5')" "⑪ 定位到结束符后一行 a.sh:5"
+
+    # 12) <<- accepts a tab-indented terminator and then resumes normal code.
+    mk_root
+    printf '%s\n' '#!/usr/bin/env bash' 'cat <<-EOF' $'\tbody' $'\tEOF' '# 缩进 heredoc 后的中文注释' > "$root/daedalus-core/a.sh"
+    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
+    st 1 "$rc" "⑫ <<- 带 tab 缩进结束符正常结束，随后 CJK 注释 → 报"
+    st 1 "$(printf '%s' "$out" | grep -c 'a\.sh:5')" "⑫ 定位到 a.sh:5"
+
+    # 13) multiline double-quoted string with a leading # CJK line -> not a comment.
+    mk_root
+    printf '%s\n' '#!/usr/bin/env bash' 'x="first line' '# 双引号跨行字符串内的中文' 'last line"' > "$root/daedalus-core/a.sh"
+    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
+    st 0 "$rc" "⑬ 跨行双引号字符串内以 # 开头的 CJK 行 → 不报"
+
+    # 14) multiline single-quoted string with a leading # CJK line -> not a comment.
+    mk_root
+    printf '%s\n' '#!/usr/bin/env bash' "x='first line" '# 单引号跨行字符串内的中文' "last line'" > "$root/daedalus-core/a.sh"
+    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
+    st 0 "$rc" "⑭ 跨行单引号字符串内以 # 开头的 CJK 行 → 不报"
+
+    # 15) command substitution inside a double-quoted string keeps state across lines.
+    mk_root
+    printf '%s\n' '#!/usr/bin/env bash' 'x="before $(echo' '# 命令替换内的中文' ') after"' > "$root/daedalus-core/a.sh"
+    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
+    st 0 "$rc" "⑮ 双引号内 \$(...) 跨行字符串内 CJK 行 → 不报"
+
+    # 16) ordinary CJK comment in code context -> violation.
+    mk_root
+    printf '%s\n' '#!/usr/bin/env bash' 'echo hello' '# 普通代码上下文里的中文注释' > "$root/daedalus-core/a.sh"
+    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
+    st 1 "$rc" "⑯ 普通代码上下文 CJK 注释 → 报"
+    st 1 "$(printf '%s' "$out" | grep -c 'a\.sh:3')" "⑯ 定位到 a.sh:3"
+
+    # 17) here-string <<< is not a heredoc.
+    mk_root
+    printf '%s\n' '#!/usr/bin/env bash' 'cat <<< "hello"' '# here-string 后的中文注释' > "$root/daedalus-core/a.sh"
+    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
+    st 1 "$rc" "⑰ <<< here-string 不当作 heredoc，后续 CJK 注释 → 报"
+    st 1 "$(printf '%s' "$out" | grep -c 'a\.sh:3')" "⑰ 定位到 a.sh:3"
 
     rm -rf "$tmp"
     if [ "$fail_n" -eq 0 ]; then echo "RESULT: SELFTEST PASS ($pass_n 条)"; return 0; fi
