@@ -35,16 +35,24 @@
 #   the coordinator prunes them.
 #
 # Modes:
-#   comment-language.sh [--selftest] [<four-repo-root>]   scan (default root:
-#       three levels above this script, the CI sibling-checkout layout)
+#   comment-language.sh [--only <repo>] [--selftest] [<four-repo-root>]   scan
+#       (default root: three levels above this script, the CI sibling-checkout layout)
 #   comment-language.sh --write-allowlist [<four-repo-root>]
 #       regenerate the allowlist from the live tree and rewrite BASELINE_MAX
+# --only <repo> scans one repo's subtree (still <root>/<repo>, so allowlist
+# keys keep the same <repo>/<path> shape): a sibling repo's own CI can run
+# this gate over just itself without checking out the other three. Not
+# combinable with --write-allowlist -- regenerating from one repo would wipe
+# the other repos' entries.
 set -euo pipefail
 
 REPOS=(daedalus-core daedalus-sdk daedalus-plugins daedalus-agent)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SELF="$SCRIPT_DIR/comment-language.sh"
 ALLOWLIST="$SCRIPT_DIR/comment-language-allowlist.txt"
+
+# --only <repo> narrows the scan to one repo; empty = all four.
+ONLY=""
 
 # Ratchet ceiling = sum of all allowlist values (total allowed CJK comment
 # lines across the four repos). Only allowed to shrink; --write-allowlist
@@ -59,8 +67,9 @@ trap cleanup EXIT
 
 usage() {
     cat <<'EOF'
-用法: comment-language.sh [--selftest] [--write-allowlist] [<四仓根>]
+用法: comment-language.sh [--only <repo>] [--selftest] [--write-allowlist] [<四仓根>]
   <四仓根>          缺省 = 本脚本上溯三级(CI 布局下即四仓平级 checkout 的父目录)
+  --only <repo>     只扫指定仓(daedalus-core|daedalus-sdk|daedalus-plugins|daedalus-agent)
   --selftest        合成样本证伪自身
   --write-allowlist 按当前树重新生成 allowlist 并回写 BASELINE_MAX
 EOF
@@ -309,7 +318,9 @@ AWK
 # works for local verification.
 list_files() {
     local root="$1" repo repo_dir f g b n skip
-    for repo in "${REPOS[@]}"; do
+    local -a repos=("${REPOS[@]}")
+    if [ -n "$ONLY" ]; then repos=("$ONLY"); fi
+    for repo in "${repos[@]}"; do
         repo_dir="$root/$repo"
         if [ ! -d "$repo_dir" ]; then
             echo "ERROR: 缺仓目录 $repo_dir" >&2
@@ -379,6 +390,10 @@ check_tree() {
             echo "ERROR: 允许清单第 ${line_no} 行格式非法(应为 <路径><TAB><非负整数>): $a_rel" >&2
             return 2
         fi
+        # --only <repo>: entries of other repos are out of scope, not stale.
+        if [ -n "$ONLY" ]; then
+            case "$a_rel" in "$ONLY"/*) ;; *) continue ;; esac
+        fi
         allowed["$a_rel"]="$a_val"
     done < "$allow"
 
@@ -420,8 +435,10 @@ check_tree() {
         fail=1
     fi
 
+    local scope="四仓"
+    if [ -n "$ONLY" ]; then scope="单仓 ${ONLY}"; fi
     if [ "$fail" -eq 0 ]; then
-        echo "OK: 注释语言门禁通过(四仓当前 CJK 注释 ${cur_total} 行 / 清单 ${#allowed[@]} 条、允许总量 ${total} / BASELINE_MAX ${bmax})"
+        echo "OK: 注释语言门禁通过(${scope} 当前 CJK 注释 ${cur_total} 行 / 清单 ${#allowed[@]} 条、允许总量 ${total} / BASELINE_MAX ${bmax})"
     else
         echo "FAIL: 注释语言门禁未通过(见上方逐条定位)" >&2
     fi
@@ -444,150 +461,41 @@ write_allowlist() {
     echo "WROTE: ${ALLOWLIST} ($(wc -l < "$ALLOWLIST" | tr -d ' ') 条, 允许总量 ${total}); BASELINE_MAX -> ${total}"
 }
 
-# ------------------------------------------------------------------ selftest --
-selftest() {
-    local fail_n=0 pass_n=0 tmp root out rc
-    st() { # st <expected> <actual> <label>
-        if [ "$1" = "$2" ]; then printf '  PASS  %s\n' "$3"; pass_n=$((pass_n + 1))
-        else printf '  FAIL  %s (期望 %q,实际 %q)\n' "$3" "$1" "$2"; fail_n=$((fail_n + 1)); fi
-    }
-    printf '== comment-language.sh --selftest ==\n'
-    tmp="$(mktemp -d)"
-    root="$tmp/root"
-    mk_root() { rm -rf "$root"; local r; for r in "${REPOS[@]}"; do mkdir -p "$root/$r"; done; }
-    : > "$tmp/allow-empty.txt"
-
-    # 1) Go comment with CJK -> violation, located by line.
-    mk_root
-    printf 'package main\n\n// 中文注释\nvar x = 1\n' > "$root/daedalus-core/a.go"
-    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
-    st 1 "$rc" "① 注释含中文 → 报"
-    st 1 "$(printf '%s' "$out" | grep -c 'a\.go:3')" "① 逐行定位到 a.go:3"
-
-    # 2) directive comments with CJK -> exempt.
-    mk_root
-    printf 'package main\n//go:embed 中文\n// +build 中文\n//nolint:errcheck 中文\n// Deprecated: 中文\n' > "$root/daedalus-core/a.go"
-    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
-    st 0 "$rc" "② 指令性注释含中文 → 不报"
-
-    # 3) YAML `run: |` block scalar body with CJK -> not a comment.
-    mk_root
-    printf 'name: t\non: push\njobs:\n  j:\n    steps:\n      - run: |\n' > "$root/daedalus-core/w.yml"
-    printf '          echo "中文正文"\n          # 块内中文注释\n' >> "$root/daedalus-core/w.yml"
-    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
-    st 0 "$rc" "③ YAML 块标量正文含中文 → 不报"
-
-    # 4) trailing comment with CJK -> violation; string literal CJK -> not.
-    mk_root
-    printf 'package main\n\nvar s = "中文常量"\nvar x = 1 // 行尾中文注释\n' > "$root/daedalus-core/a.go"
-    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
-    st 1 "$rc" "④ 行尾注释含中文 → 报"
-    st 1 "$(printf '%s' "$out" | grep -c 'a\.go:4')" "④ 行尾注释定位到 a.go:4"
-    st 0 "$(printf '%s' "$out" | grep -c 'a\.go:3')" "④ 字符串字面量里的中文不报"
-
-    # 5) stale entry (current < allowed) -> warning only, exit 0.
-    mk_root
-    printf 'package main\n// 中文注释\n' > "$root/daedalus-core/a.go"
-    printf 'daedalus-core/a.go\t3\n' > "$tmp/allow-stale.txt"
-    rc=0; out="$(check_tree "$root" "$tmp/allow-stale.txt" 3 2>&1)" || rc=$?
-    st 0 "$rc" "⑤ 陈旧条目 → 退出码仍为 0"
-    st 1 "$(printf '%s' "$out" | grep -c 'WARN 陈旧条目')" "⑤ 陈旧条目有警告"
-
-    # 6) clean file (English comments + CJK string constant) -> pass.
-    mk_root
-    printf 'package main\n\nvar s = "中文常量"\n// English comment only.\n' > "$root/daedalus-core/a.go"
-    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
-    st 0 "$rc" "⑥ 干净文件 → 放行"
-
-    # 7) split: one file becomes two (entries +1, sum unchanged) -> pass.
-    mk_root
-    printf 'package main\n// 中文一\n' > "$root/daedalus-core/a.go"
-    printf 'package main\n// 中文二\n' > "$root/daedalus-core/b.go"
-    printf 'daedalus-core/a.go\t1\ndaedalus-core/b.go\t1\n' > "$tmp/allow-split.txt"
-    rc=0; out="$(check_tree "$root" "$tmp/allow-split.txt" 2 2>&1)" || rc=$?
-    st 0 "$rc" "⑦ 拆分后条目增多、总量不变 → 不报"
-
-    # 8) sum of allowlist values exceeds BASELINE_MAX -> violation.
-    rc=0; out="$(check_tree "$root" "$tmp/allow-split.txt" 1 2>&1)" || rc=$?
-    st 1 "$rc" "⑧ 清单数值总和 > BASELINE_MAX → 报"
-    st 1 "$(printf '%s' "$out" | grep -c '规则3')" "⑧ 命中规则3"
-
-    # 9) listed file grew more CJK comment lines than allowed -> violation.
-    mk_root
-    printf 'package main\n// 中文一\n// 中文二\n' > "$root/daedalus-core/a.go"
-    printf 'daedalus-core/a.go\t1\n' > "$tmp/allow-low.txt"
-    rc=0; out="$(check_tree "$root" "$tmp/allow-low.txt" 1 2>&1)" || rc=$?
-    st 1 "$rc" "⑨ 豁免文件新增中文注释 → 报"
-    st 1 "$(printf '%s' "$out" | grep -c '规则2')" "⑨ 命中规则2"
-
-    # 10) heredoc body line starting with # and CJK -> not a comment.
-    mk_root
-    printf '%s\n' '#!/usr/bin/env bash' "cat <<'EOF'" '# heredoc 正文里的中文' 'EOF' > "$root/daedalus-core/a.sh"
-    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
-    st 0 "$rc" "⑩ heredoc 体内以 # 开头的 CJK 行 → 不报"
-    # 11) the line after a heredoc terminator is back in code context.
-    mk_root
-    printf '%s\n' '#!/usr/bin/env bash' "cat <<'EOF'" 'body' 'EOF' '# heredoc 结束后的中文注释' > "$root/daedalus-core/a.sh"
-    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
-    st 1 "$rc" "⑪ heredoc 结束后一行 CJK 注释 → 报"
-    st 1 "$(printf '%s' "$out" | grep -c 'a\.sh:5')" "⑪ 定位到结束符后一行 a.sh:5"
-    # 12) <<- accepts a tab-indented terminator and then resumes normal code.
-    mk_root
-    printf '%s\n' '#!/usr/bin/env bash' 'cat <<-EOF' $'\tbody' $'\tEOF' '# 缩进 heredoc 后的中文注释' > "$root/daedalus-core/a.sh"
-    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
-    st 1 "$rc" "⑫ <<- 带 tab 缩进结束符正常结束，随后 CJK 注释 → 报"
-    st 1 "$(printf '%s' "$out" | grep -c 'a\.sh:5')" "⑫ 定位到 a.sh:5"
-    # 13) multiline double-quoted string with a leading # CJK line -> not a comment.
-    mk_root
-    printf '%s\n' '#!/usr/bin/env bash' 'x="first line' '# 双引号跨行字符串内的中文' 'last line"' > "$root/daedalus-core/a.sh"
-    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
-    st 0 "$rc" "⑬ 跨行双引号字符串内以 # 开头的 CJK 行 → 不报"
-    # 14) multiline single-quoted string with a leading # CJK line -> not a comment.
-    mk_root
-    printf '%s\n' '#!/usr/bin/env bash' "x='first line" '# 单引号跨行字符串内的中文' "last line'" > "$root/daedalus-core/a.sh"
-    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
-    st 0 "$rc" "⑭ 跨行单引号字符串内以 # 开头的 CJK 行 → 不报"
-    # 15) leading # in $( ) is a real comment even inside a dquote (bash reparses).
-    mk_root
-    printf '%s\n' '#!/usr/bin/env bash' 'x="before $(echo' '# 命令替换内的中文' ') after"' > "$root/daedalus-core/a.sh"
-    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
-    st 1 "$rc" "⑮ 双引号内 \$(...) 命令位置的 CJK 行 → 报"
-    st 1 "$(printf '%s' "$out" | grep -c 'a\.sh:3')" "⑮ 定位到 a.sh:3"
-    # 16) ordinary CJK comment in code context -> violation.
-    mk_root
-    printf '%s\n' '#!/usr/bin/env bash' 'echo hello' '# 普通代码上下文里的中文注释' > "$root/daedalus-core/a.sh"
-    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
-    st 1 "$rc" "⑯ 普通代码上下文 CJK 注释 → 报"
-    st 1 "$(printf '%s' "$out" | grep -c 'a\.sh:3')" "⑯ 定位到 a.sh:3"
-    # 17) here-string <<< is not a heredoc.
-    mk_root
-    printf '%s\n' '#!/usr/bin/env bash' 'cat <<< "hello"' '# here-string 后的中文注释' > "$root/daedalus-core/a.sh"
-    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
-    st 1 "$rc" "⑰ <<< here-string 不当作 heredoc，后续 CJK 注释 → 报"
-    st 1 "$(printf '%s' "$out" | grep -c 'a\.sh:3')" "⑰ 定位到 a.sh:3"
-
-    rm -rf "$tmp"
-    if [ "$fail_n" -eq 0 ]; then echo "RESULT: SELFTEST PASS ($pass_n 条)"; return 0; fi
-    echo "RESULT: SELFTEST FAIL ($fail_n 条失败 / $pass_n 条通过)"; return 1
-}
-
 # ------------------------------------------------------------------- entry ----
 SELFTEST=0
 WRITE_ALLOWLIST=0
 ROOT=""
-for arg in "$@"; do
-    case "$arg" in
-        --selftest)        SELFTEST=1 ;;
-        --write-allowlist) WRITE_ALLOWLIST=1 ;;
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest)        SELFTEST=1; shift ;;
+        --write-allowlist) WRITE_ALLOWLIST=1; shift ;;
+        --only)
+            if [ $# -lt 2 ]; then echo "--only 缺少仓名参数" >&2; usage; exit 2; fi
+            ONLY="$2"; shift 2 ;;
         -h|--help)         usage; exit 0 ;;
-        -*)                echo "未知参数: $arg" >&2; usage; exit 2 ;;
-        *)                 if [ -n "$ROOT" ]; then echo "多余的位置参数: $arg" >&2; exit 2; fi
-                           ROOT="$arg" ;;
+        -*)                echo "未知参数: $1" >&2; usage; exit 2 ;;
+        *)                 if [ -n "$ROOT" ]; then echo "多余的位置参数: $1" >&2; exit 2; fi
+                           ROOT="$1"; shift ;;
     esac
 done
+if [ -n "$ONLY" ]; then
+    known=0
+    for r in "${REPOS[@]}"; do if [ "$r" = "$ONLY" ]; then known=1; fi; done
+    if [ "$known" -eq 0 ]; then
+        echo "未知仓名: $ONLY(可选: ${REPOS[*]})" >&2
+        exit 2
+    fi
+    if [ "$WRITE_ALLOWLIST" -eq 1 ]; then
+        echo "--only 与 --write-allowlist 不能同时用:单仓重建会抹掉其它仓的条目" >&2
+        exit 2
+    fi
+fi
 
 make_scanner
 if [ "$SELFTEST" -eq 1 ]; then
+    # Sourced, not executed: the assertions run against this shell's own
+    # functions and globals (check_tree / scan_tree / REPOS / WORK / SCANNER).
+    . "$SCRIPT_DIR/comment-language-selftest.sh"
     selftest
     exit $?
 fi

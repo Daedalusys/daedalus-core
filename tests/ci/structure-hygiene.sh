@@ -23,16 +23,24 @@
 #   is gone) only warn -- the coordinator prunes them.
 #
 # Modes:
-#   structure-hygiene.sh [--selftest] [<four-repo-root>]   scan (default root:
-#       three levels above this script, the CI sibling-checkout layout)
+#   structure-hygiene.sh [--only <repo>] [--selftest] [<four-repo-root>]   scan
+#       (default root: three levels above this script, the CI sibling-checkout layout)
 #   structure-hygiene.sh --write-allowlist [<four-repo-root>]
 #       regenerate the allowlist from the live tree and rewrite BASELINE_MAX
+# --only <repo> scans one repo's subtree (still <root>/<repo>, so allowlist
+# keys keep the same <repo>/<path> shape): a sibling repo's own CI can run
+# this gate over just itself without checking out the other three. Not
+# combinable with --write-allowlist -- regenerating from one repo would wipe
+# the other repos' entries.
 set -euo pipefail
 
 REPOS=(daedalus-core daedalus-sdk daedalus-plugins daedalus-agent)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SELF="$SCRIPT_DIR/structure-hygiene.sh"
 ALLOWLIST="$SCRIPT_DIR/structure-hygiene-allowlist.txt"
+
+# --only <repo> narrows the scan to one repo; empty = all four.
+ONLY=""
 
 LIMIT_GO=600
 LIMIT_GO_TEST=1000
@@ -50,8 +58,9 @@ trap cleanup EXIT
 
 usage() {
     cat <<'EOF'
-用法: structure-hygiene.sh [--selftest] [--write-allowlist] [<四仓根>]
+用法: structure-hygiene.sh [--only <repo>] [--selftest] [--write-allowlist] [<四仓根>]
   <四仓根>          缺省 = 本脚本上溯三级(CI 布局下即四仓平级 checkout 的父目录)
+  --only <repo>     只扫指定仓(daedalus-core|daedalus-sdk|daedalus-plugins|daedalus-agent)
   --selftest        合成样本证伪自身
   --write-allowlist 按当前树重新生成 allowlist 并回写 BASELINE_MAX
 EOF
@@ -63,7 +72,9 @@ EOF
 # works for local verification.
 list_files() {
     local root="$1" repo repo_dir f g b n skip
-    for repo in "${REPOS[@]}"; do
+    local -a repos=("${REPOS[@]}")
+    if [ -n "$ONLY" ]; then repos=("$ONLY"); fi
+    for repo in "${repos[@]}"; do
         repo_dir="$root/$repo"
         if [ ! -d "$repo_dir" ]; then
             echo "ERROR: 缺仓目录 $repo_dir" >&2
@@ -156,6 +167,10 @@ check_tree() {
             echo "ERROR: 允许清单第 ${line_no} 行格式非法(应为 <路径><TAB><非负整数>): $a_rel" >&2
             return 2
         fi
+        # --only <repo>: entries of other repos are out of scope, not stale.
+        if [ -n "$ONLY" ]; then
+            case "$a_rel" in "$ONLY"/*) ;; *) continue ;; esac
+        fi
         allowed["$a_rel"]="$a_val"
     done < "$allow"
 
@@ -194,8 +209,10 @@ check_tree() {
         fail=1
     fi
 
+    local scope="四仓"
+    if [ -n "$ONLY" ]; then scope="单仓 ${ONLY}"; fi
     if [ "$fail" -eq 0 ]; then
-        echo "OK: 结构门禁通过(四仓受检文件 ${#lines[@]} 个 / 清单 ${#allowed[@]} 条 / BASELINE_MAX ${bmax};上限 Go ${LIMIT_GO} / Go 测试 ${LIMIT_GO_TEST} / sh ${LIMIT_SH} / ts ${LIMIT_TS})"
+        echo "OK: 结构门禁通过(${scope}受检文件 ${#lines[@]} 个 / 清单 ${#allowed[@]} 条 / BASELINE_MAX ${bmax};上限 Go ${LIMIT_GO} / Go 测试 ${LIMIT_GO_TEST} / sh ${LIMIT_SH} / ts ${LIMIT_TS})"
     else
         echo "FAIL: 结构门禁未通过(见上方逐条定位)" >&2
     fi
@@ -281,6 +298,32 @@ selftest() {
     rc=0; out="$(check_tree "$root" "$tmp/allow-exact.txt" 1 2>&1)" || rc=$?
     st 0 "$rc" "⑦ 清单内文件恰好等于记的值 → 放行"
 
+    # 8) --only <repo>: only that repo is size-checked.
+    mk_root
+    mk_lines "$root/daedalus-sdk/ok.go" 10
+    mk_lines "$root/daedalus-core/big.go" 601
+    ONLY="daedalus-sdk"
+    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
+    ONLY=""
+    st 0 "$rc" "⑧ --only <repo> 只扫该仓：其它仓的超限文件不报"
+    st 0 "$(printf '%s' "$out" | grep -c 'big\.go')" "⑧ --only 模式输出不含其它仓文件"
+    # 9) --only <repo>: an over-limit file in that repo still fails.
+    mk_root
+    mk_lines "$root/daedalus-sdk/big.go" 601
+    ONLY="daedalus-sdk"
+    rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
+    ONLY=""
+    st 1 "$rc" "⑨ --only <repo> 该仓超限 → 报"
+    # 10) --only <repo>: allowlist entries of other repos are out of scope (not stale).
+    mk_root
+    mk_lines "$root/daedalus-sdk/ok.go" 10
+    printf 'daedalus-core/ghost.go\t3\n' > "$tmp/allow-foreign.txt"
+    ONLY="daedalus-sdk"
+    rc=0; out="$(check_tree "$root" "$tmp/allow-foreign.txt" 3 2>&1)" || rc=$?
+    ONLY=""
+    st 0 "$rc" "⑩ --only 模式忽略其它仓的清单条目 → 放行"
+    st 0 "$(printf '%s' "$out" | grep -c 'WARN 陈旧条目')" "⑩ --only 模式不把其它仓的条目报成陈旧"
+
     rm -rf "$tmp"
     if [ "$fail_n" -eq 0 ]; then echo "RESULT: SELFTEST PASS ($pass_n 条)"; return 0; fi
     echo "RESULT: SELFTEST FAIL ($fail_n 条失败 / $pass_n 条通过)"; return 1
@@ -290,16 +333,31 @@ selftest() {
 SELFTEST=0
 WRITE_ALLOWLIST=0
 ROOT=""
-for arg in "$@"; do
-    case "$arg" in
-        --selftest)        SELFTEST=1 ;;
-        --write-allowlist) WRITE_ALLOWLIST=1 ;;
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest)        SELFTEST=1; shift ;;
+        --write-allowlist) WRITE_ALLOWLIST=1; shift ;;
+        --only)
+            if [ $# -lt 2 ]; then echo "--only 缺少仓名参数" >&2; usage; exit 2; fi
+            ONLY="$2"; shift 2 ;;
         -h|--help)         usage; exit 0 ;;
-        -*)                echo "未知参数: $arg" >&2; usage; exit 2 ;;
-        *)                 if [ -n "$ROOT" ]; then echo "多余的位置参数: $arg" >&2; exit 2; fi
-                           ROOT="$arg" ;;
+        -*)                echo "未知参数: $1" >&2; usage; exit 2 ;;
+        *)                 if [ -n "$ROOT" ]; then echo "多余的位置参数: $1" >&2; exit 2; fi
+                           ROOT="$1"; shift ;;
     esac
 done
+if [ -n "$ONLY" ]; then
+    known=0
+    for r in "${REPOS[@]}"; do if [ "$r" = "$ONLY" ]; then known=1; fi; done
+    if [ "$known" -eq 0 ]; then
+        echo "未知仓名: $ONLY(可选: ${REPOS[*]})" >&2
+        exit 2
+    fi
+    if [ "$WRITE_ALLOWLIST" -eq 1 ]; then
+        echo "--only 与 --write-allowlist 不能同时用:单仓重建会抹掉其它仓的条目" >&2
+        exit 2
+    fi
+fi
 
 WORK="$(mktemp -d)"
 if [ "$SELFTEST" -eq 1 ]; then

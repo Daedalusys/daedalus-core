@@ -312,7 +312,7 @@ Daedalus strictly forbids hardcoding API tokens, private keys, or passwords insi
 ---
 
 ## CONVENTIONS
-- **注释语言规范(强制)**: 四仓(`daedalus-core` / `daedalus-sdk` / `daedalus-plugins` / `daedalus-agent`)所有源代码、配置文件、构建脚本中的注释**必须使用英文**(文档 `.md` 保持中文)。由 `tests/ci/comment-language.sh` 守门(扫四仓 `.go`/`.sh`/`.ts`/`.yml` 的注释行;允许清单 `tests/ci/comment-language-allowlist.txt` 已清零(0 条、`BASELINE_MAX=0`),四仓任一处出现中文注释即红;heredoc 体、跨行引号字符串与字符串字面量内的文本不算注释、不受约束;指令性注释 `//go:`、`// +build`、`//nolint`、`// Deprecated:`、`# shellcheck`、`// @ts-`、`// @ts-expect-error`、`/// <reference` 原样保留、不受约束)。包括但不限于:
+- **注释语言规范(强制)**: 四仓(`daedalus-core` / `daedalus-sdk` / `daedalus-plugins` / `daedalus-agent`)所有源代码、配置文件、构建脚本中的注释**必须使用英文**(文档 `.md` 保持中文)。由 `tests/ci/comment-language.sh` 守门(扫四仓 `.go`/`.sh`/`.ts`/`.yml` 的注释行;允许清单 `tests/ci/comment-language-allowlist.txt` 已清零(0 条、`BASELINE_MAX=0`),四仓任一处出现中文注释即红;heredoc 体、跨行引号字符串与字符串字面量内的文本不算注释、不受约束;指令性注释 `//go:`、`// +build`、`//nolint`、`// Deprecated:`、`# shellcheck`、`// @ts-`、`// @ts-expect-error`、`/// <reference` 原样保留、不受约束)。门禁支持 `--only <repo>` 单仓模式(只扫该仓、允许清单键空间不变),兄弟仓 CI 用钉住的 core 提交跑本仓自查用;`--only` 与 `--write-allowlist` 不可同时用(单仓重建会抹掉其它仓的条目)。包括但不限于:
   - Go 源码(`//` 与 `/* */`)注释与 godoc 注释
   - TypeScript / Deno 源码(`//` 与 `/* */`)注释
   - Shell / Bash 脚本(`#`)注释
@@ -418,7 +418,7 @@ podman run --rm localhost/daedalus-os:latest cat /usr/lib/os-release
 bash tests/ci/workflow-hygiene.sh          # 显式 persist-credentials / 显式 cache / uses 钉 40 位 SHA / 无 pull_request_target
 bash tests/ci/credential-surface-check.sh  # 凭据留存面取证(发布产物的 .git/ 与凭据载体、Actions cache 条目形状)
 bash tests/ci/cross-repo-pin.sh            # SDK / plugins 版本钉死:事实源、go.mod、go.work.example、build.yml、fetch-plugins.sh 五处一致
-bash tests/ci/comment-language.sh --selftest && bash tests/ci/comment-language.sh   # 四仓注释语言门禁:注释必须英文(清单 0 条 / BASELINE_MAX=0;--selftest 证伪自身)
+bash tests/ci/comment-language.sh --selftest && bash tests/ci/comment-language.sh   # 四仓注释语言门禁:注释必须英文(清单 0 条 / BASELINE_MAX=0;--selftest 证伪自身;--only <repo> 只扫单仓)
 bash tests/ci/structure-hygiene.sh --selftest && bash tests/ci/structure-hygiene.sh # 四仓文件行数门禁:Go 600 / Go 测试 1000 / shell 600 / TS 1000(豁免 3 条 / BASELINE_MAX=3)
 bash tests/build/image-lint.sh             # 镜像最终态断言(bootc lint + VARIANT + 宿主 CLI + daedalus-smoke;需 podman + 已构建镜像)
 ```
