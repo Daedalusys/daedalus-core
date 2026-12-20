@@ -121,14 +121,14 @@ function lang_of(p) {
 
 function is_word(c) { return (c ~ /[A-Za-z0-9_$]/) }
 
-# Read a shell heredoc delimiter starting at position p (just after `<<` or
-# `<<-`). Sets hd_delim (quotes/backslashes stripped) and returns the position
-# after the delimiter word.
-function sh_read_hd_delim(line, p,    n, c, q, d) {
-    n = length(line); d = ""
+# Parse and queue a shell heredoc at i (`<<` op); `<<<` consumes 3 chars.
+function sh_read_hd(line, i,    n, p, c, q, d, strip) {
+    if (substr(line, i + 2, 1) == "<") return i + 3
+    n = length(line); p = i + 2; strip = 0
+    if (substr(line, p, 1) == "-") { strip = 1; p++ }
     while (p <= n && (substr(line, p, 1) == " " || substr(line, p, 1) == "\t")) p++
-    if (p > n) { hd_delim = ""; return p }
-    c = substr(line, p, 1)
+    if (p > n) return p
+    d = ""; c = substr(line, p, 1)
     if (c == "'" || c == "\"") {
         q = c; p++
         while (p <= n) {
@@ -137,15 +137,22 @@ function sh_read_hd_delim(line, p,    n, c, q, d) {
             if (c == q) { p++; break }
             d = d c; p++
         }
-        hd_delim = d; return p
+    } else {
+        while (p <= n) {
+            c = substr(line, p, 1)
+            if (c == "\\" && p < n) { d = d substr(line, p + 1, 1); p += 2; continue }
+            if (c == " " || c == "\t" || index(";|&()<>", c) > 0) break
+            d = d c; p++
+        }
     }
-    while (p <= n) {
-        c = substr(line, p, 1)
-        if (c == "\\" && p < n) { d = d substr(line, p + 1, 1); p += 2; continue }
-        if (c == " " || c == "\t" || index(";|&()<>", c) > 0) break
-        d = d c; p++
-    }
-    hd_delim = d; return p
+    if (d != "") { sh_hd_tail++; sh_hd_delim[sh_hd_tail] = d; sh_hd_strip[sh_hd_tail] = strip }
+    return p
+}
+
+# Enter a `$( )` command substitution or a `$(( ))` arithmetic expansion.
+function sh_dollar(line, i) {
+    if (substr(line, i + 2, 1) == "(") { sh_sp++; sh_stype[sh_sp] = "a"; sh_sdepth[sh_sp] = 2; return i + 3 }
+    sh_sp++; sh_stype[sh_sp] = "("; sh_sdepth[sh_sp] = 1; return i + 2
 }
 
 # In TS a `/` is a regex or a division sign; decide from the previous token.
@@ -228,9 +235,12 @@ FNR == 1 {
             next
         }
         if (line ~ /^[ \t]*#!/) next
-        report = (line ~ /^[ \t]*#/ && sh_sp == 0 && !is_directive(line) && has_cjk(line))
-        # Track shell multiline quote / command-substitution state and queue
-        # heredocs opened on this line.
+        # A leading # is a comment only in command position: at top level or
+        # inside a $( ) command substitution. Quoted strings and arithmetic
+        # expansions hold literal data.
+        top0 = (sh_sp > 0) ? sh_stype[sh_sp] : ""
+        report = (line ~ /^[ \t]*#/ && (top0 == "" || top0 == "(") && !is_directive(line) && has_cjk(line))
+        # Track the shell context stack and queue heredocs opened on this line.
         i = 1; n = length(line)
         while (i <= n) {
             c = substr(line, i, 1)
@@ -239,33 +249,34 @@ FNR == 1 {
             if (top == "\"") {
                 if (c == "\\") { i += 2; continue }
                 if (c == "\"") { sh_sp--; i++; continue }
-                if (c == "$" && substr(line, i + 1, 1) == "(") { sh_sp++; sh_stype[sh_sp] = "("; sh_sdepth[sh_sp] = 1; i += 2; continue }
+                if (c == "$" && substr(line, i + 1, 1) == "(") { i = sh_dollar(line, i); continue }
                 i++; continue
             }
             if (top == "(") {
                 if (c == "\\") { i += 2; continue }
                 if (c == "'") { sh_sp++; sh_stype[sh_sp] = "'"; i++; continue }
                 if (c == "\"") { sh_sp++; sh_stype[sh_sp] = "\""; i++; continue }
-                if (c == "$" && substr(line, i + 1, 1) == "(") { sh_sp++; sh_stype[sh_sp] = "("; sh_sdepth[sh_sp] = 1; i += 2; continue }
+                if (c == "$" && substr(line, i + 1, 1) == "(") { i = sh_dollar(line, i); continue }
                 if (c == "(") { sh_sdepth[sh_sp]++; i++; continue }
                 if (c == ")") { sh_sdepth[sh_sp]--; if (sh_sdepth[sh_sp] <= 0) sh_sp--; i++; continue }
+                if (c == "<" && substr(line, i + 1, 1) == "<") { i = sh_read_hd(line, i); continue }
                 if (c == "#" && (i == 1 || index(" \t;|&()", substr(line, i - 1, 1)) > 0)) break
+                i++; continue
+            }
+            if (top == "a") {
+                # Arithmetic expansion: no comments, << is a shift operator.
+                if (c == "(") { sh_sdepth[sh_sp]++; i++; continue }
+                if (c == ")") { sh_sdepth[sh_sp]--; if (sh_sdepth[sh_sp] <= 0) sh_sp--; i++; continue }
+                if (c == "<" && substr(line, i + 1, 1) == "<") { i += 2; continue }
                 i++; continue
             }
             if (c == " " || c == "\t") { i++; continue }
             if (c == "\\") { i += 2; continue }
             if (c == "'") { sh_sp++; sh_stype[sh_sp] = "'"; i++; continue }
             if (c == "\"") { sh_sp++; sh_stype[sh_sp] = "\""; i++; continue }
-            if (c == "$" && substr(line, i + 1, 1) == "(") { sh_sp++; sh_stype[sh_sp] = "("; sh_sdepth[sh_sp] = 1; i += 2; continue }
+            if (c == "$" && substr(line, i + 1, 1) == "(") { i = sh_dollar(line, i); continue }
             if (c == "#" && (i == 1 || index(" \t;|&()", substr(line, i - 1, 1)) > 0)) break
-            if (c == "<" && substr(line, i + 1, 1) == "<") {
-                if (substr(line, i + 2, 1) == "<") { i += 3; continue }
-                p = i + 2; strip = 0
-                if (substr(line, p, 1) == "-") { strip = 1; p++ }
-                p = sh_read_hd_delim(line, p)
-                if (hd_delim != "") { sh_hd_tail++; sh_hd_delim[sh_hd_tail] = hd_delim; sh_hd_strip[sh_hd_tail] = strip }
-                i = p; continue
-            }
+            if (c == "<" && substr(line, i + 1, 1) == "<") { i = sh_read_hd(line, i); continue }
             i++
         }
         if (report) printf "%s\t%d\t%s\n", rel, FNR, line
@@ -514,46 +525,40 @@ selftest() {
     printf '%s\n' '#!/usr/bin/env bash' "cat <<'EOF'" '# heredoc 正文里的中文' 'EOF' > "$root/daedalus-core/a.sh"
     rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
     st 0 "$rc" "⑩ heredoc 体内以 # 开头的 CJK 行 → 不报"
-
     # 11) the line after a heredoc terminator is back in code context.
     mk_root
     printf '%s\n' '#!/usr/bin/env bash' "cat <<'EOF'" 'body' 'EOF' '# heredoc 结束后的中文注释' > "$root/daedalus-core/a.sh"
     rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
     st 1 "$rc" "⑪ heredoc 结束后一行 CJK 注释 → 报"
     st 1 "$(printf '%s' "$out" | grep -c 'a\.sh:5')" "⑪ 定位到结束符后一行 a.sh:5"
-
     # 12) <<- accepts a tab-indented terminator and then resumes normal code.
     mk_root
     printf '%s\n' '#!/usr/bin/env bash' 'cat <<-EOF' $'\tbody' $'\tEOF' '# 缩进 heredoc 后的中文注释' > "$root/daedalus-core/a.sh"
     rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
     st 1 "$rc" "⑫ <<- 带 tab 缩进结束符正常结束，随后 CJK 注释 → 报"
     st 1 "$(printf '%s' "$out" | grep -c 'a\.sh:5')" "⑫ 定位到 a.sh:5"
-
     # 13) multiline double-quoted string with a leading # CJK line -> not a comment.
     mk_root
     printf '%s\n' '#!/usr/bin/env bash' 'x="first line' '# 双引号跨行字符串内的中文' 'last line"' > "$root/daedalus-core/a.sh"
     rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
     st 0 "$rc" "⑬ 跨行双引号字符串内以 # 开头的 CJK 行 → 不报"
-
     # 14) multiline single-quoted string with a leading # CJK line -> not a comment.
     mk_root
     printf '%s\n' '#!/usr/bin/env bash' "x='first line" '# 单引号跨行字符串内的中文' "last line'" > "$root/daedalus-core/a.sh"
     rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
     st 0 "$rc" "⑭ 跨行单引号字符串内以 # 开头的 CJK 行 → 不报"
-
-    # 15) command substitution inside a double-quoted string keeps state across lines.
+    # 15) leading # in $( ) is a real comment even inside a dquote (bash reparses).
     mk_root
     printf '%s\n' '#!/usr/bin/env bash' 'x="before $(echo' '# 命令替换内的中文' ') after"' > "$root/daedalus-core/a.sh"
     rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
-    st 0 "$rc" "⑮ 双引号内 \$(...) 跨行字符串内 CJK 行 → 不报"
-
+    st 1 "$rc" "⑮ 双引号内 \$(...) 命令位置的 CJK 行 → 报"
+    st 1 "$(printf '%s' "$out" | grep -c 'a\.sh:3')" "⑮ 定位到 a.sh:3"
     # 16) ordinary CJK comment in code context -> violation.
     mk_root
     printf '%s\n' '#!/usr/bin/env bash' 'echo hello' '# 普通代码上下文里的中文注释' > "$root/daedalus-core/a.sh"
     rc=0; out="$(check_tree "$root" "$tmp/allow-empty.txt" 0 2>&1)" || rc=$?
     st 1 "$rc" "⑯ 普通代码上下文 CJK 注释 → 报"
     st 1 "$(printf '%s' "$out" | grep -c 'a\.sh:3')" "⑯ 定位到 a.sh:3"
-
     # 17) here-string <<< is not a heredoc.
     mk_root
     printf '%s\n' '#!/usr/bin/env bash' 'cat <<< "hello"' '# here-string 后的中文注释' > "$root/daedalus-core/a.sh"
