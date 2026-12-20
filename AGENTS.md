@@ -91,7 +91,7 @@ CodeGraph indexes `tests/` and tracked root files (`base_image/` is gitignored).
 | `daedalus-host` | Go binary | `cmd/daedalus-host/` (镜像态 `usr/local/bin/daedalus-host`) | 插件 list/inspect/verify/run-plugin/render-unit;**非父进程,零 spawn**;`paths.go` / `paths_demo.go` build-tag 互斥(dev 路径重写仅 demo 编译期常驻) |
 | `daedalus-audit` | Go binary | `cmd/daedalus-audit/` (镜像态 `usr/local/bin/`) | 哈希链审计 CLI;所有审计写入唯一入口 |
 | `daedalus-tx` | Go binary | `cmd/daedalus-tx/` | 事务 CLI;`begin`→`propose`→`apply`→`rollback`;service/package/task/container 适配器;user-scope-only (service/task/container-rootless) / root-only (package) euid 守门;**与插件 `daedalus.tx` 的 `bin/daedalus-tx-mcp` 是两回事** |
-| `daedalus.tx` | Go binary (插件) | `../daedalus-plugins/tx/cmd/daedalus-tx-mcp/` (镜像态 `opt/daedalus/plugins/daedalus.tx/bin/daedalus-tx-mcp`) | MCP 侧唯一写通道;7 工具 `tx_preview`/`tx_apply`/`tx_status`/`tx_list`/`tx_pending`/`tx_grants`/`tx_rollback`;`tx_apply` 接 `service.set`/`task.set`/`container.set` 三种 kind(task/container 恒 human 档,回滚只能由人走 CLI);`package`/`policy` 不接(core#242) |
+| `daedalus.tx` | Go binary (插件) | `../daedalus-plugins/tx/cmd/daedalus-tx-mcp/` (镜像态 `opt/daedalus/plugins/daedalus.tx/bin/daedalus-tx-mcp`) | MCP 侧唯一写通道;7 工具 `tx_preview`/`tx_apply`/`tx_status`/`tx_list`/`tx_pending`/`tx_grants`/`tx_rollback`;`tx_apply` 接 `service.set`/`task.set`/`container.set` 三种 kind(档位见 §4;task/container 的回滚由 MCP 按 kind 整笔拒绝,只能由人走 CLI);`package`/`policy` 不接(core#242) |
 | `daedalus-smoke` | Go binary | `cmd/daedalus-smoke/` | 镜像内端到端 smoke;CI 每次镜像构建后执行 |
 | `daedalus-plugin-pack` | Go binary | `cmd/daedalus-plugin-pack/` | zip 打包器;checksums 注入 + manifest 规范化自摘要 + zip-slip 防线 |
 | `controller` | Go pkg | `internal/controller/` | 决策 25 契约缝锁定包;host/tx 共享 |
@@ -220,7 +220,7 @@ Daedalus implements OS capability servers adhering to the Model Context Protocol
 
 ### 4d. Transaction Server (`daedalus.tx` plugin / `bin/daedalus-tx-mcp`)
 - **Purpose**: MCP 侧唯一的写入口。`tx_preview` 只读回答「能不能改、会跑哪条 argv」;真正的变更由 core 的 `daedalus-tx` CLI 事务落地(`begin`→`propose`→`apply`→`rollback`)。**二进制名是 `bin/daedalus-tx-mcp`**,与 core 的事务 CLI `daedalus-tx`(镜像态 `/usr/local/bin/daedalus-tx`)不是一回事。
-- **Tools (7)**: `tx_preview` / `tx_apply` / `tx_status` / `tx_list` / `tx_pending` / `tx_grants` / `tx_rollback`。`tx_preview` 零副作用(只读 systemctl 观测,不建事务、不落盘,故不写审计链);其余六个可执行,`tx_apply` 接 `service.set`/`task.set`/`container.set` 三种 kind —— task/container 没有只读观测 ⇒ 恒落 human 档(每次需人批),其回滚由 MCP 整笔拒绝、只能由人执行 `daedalus-tx rollback`;`task.absent` 与 `container.present` 不在 MCP 面;`package`/`policy` 不接(core#242)。
+- **Tools (7)**: `tx_preview` / `tx_apply` / `tx_status` / `tx_list` / `tx_pending` / `tx_grants` / `tx_rollback`。`tx_preview` 零副作用(只读观测,按 kind 选 service-observe / task-observe / container-observe;不建事务、不落盘,故不写审计链);其余六个可执行,`tx_apply` 接 `service.set`/`task.set`/`container.set` 三种 kind —— 三种 kind 各有自己的只读观测,查不到 ⇒ 属性未知 ⇒ 落第三档;查得到 ⇒ 档位由档位表/出厂预设决定(container 的 start 在「存在且未运行」时落 auto,其余落 confirm/remove 落 human),其回滚由 MCP **按 kind 整笔拒绝**(与档位无关:task/container 的回滚只由人执行 `daedalus-tx rollback`);`task.absent` 与 `container.present` 不在 MCP 面;`package`/`policy` 不接(core#242)。
 - **档位判定**: 启动时读 `/etc/daedalus/agent-autonomy.toml`(缺失用内置保守预设;读坏拒绝启动),三档与危险名单见 §4「Agent Autonomy Tiers」。
 - **Systemd**: `daedalus-tx.service` + `.service.d/{landlock,credentials}.conf`,沙箱基线与其他能力服务器一致;`/run/daedalus` 的放行在 landlock drop-in。
 
@@ -272,7 +272,7 @@ Only the copilot plugin runs on Deno; its permission flags are manifest entrypoi
 - **confirm** —— 需要一张匹配作用域的预授权条子(grant);
 - **human** —— 需要人批准一条待办,AI 只拿到提案与将执行的 argv。
 
-危险名单复用 `policy.toml [fleet].high_risk_services`;**名单读不到或损坏 ⇒ 服务器拒绝启动**(fail-closed,不按「名单为空」继续跑)。条子/待办/批准记录在 `/run/daedalus/{grants,pending,approvals}`(`files/system/usr/lib/tmpfiles.d/daedalus.conf` 建,重启即清);组 `daedalus-signers`(`usr/lib/sysusers.d/daedalus.conf`)只决定「谁能往 grants 目录写文件」,签发权限仍由档位表的 `[[signer]]` 名单决定。
+危险名单复用 `policy.toml [fleet].high_risk_services`(裸名前缀语义,**对所有 kind 生效**);`high_risk_tasks` / `high_risk_containers` 是**可选**的 kind 维度列表(按 kind 生效:timer 名不牵连 service/container,反之亦然;kind 维度是加法,不收窄扁平名单);**名单读不到或损坏 ⇒ 服务器拒绝启动**(fail-closed,不按「名单为空」继续跑)。镜像不带档位表 ⇒ 走出厂预设:`systemd:user:start:*` = auto,`systemd:user:stop/restart/enable/disable:*` = confirm,`podman:start:*` = auto(降级条件 = 已启用 + 未运行 + 属性已知),`podman:stop:*` = confirm,`podman:remove:*` = human,`systemd:system:*` = human;auto 只在降级条件成立时成立,否则落 confirm。条子/待办/批准记录在 `/run/daedalus/{grants,pending,approvals}`(`files/system/usr/lib/tmpfiles.d/daedalus.conf` 建,重启即清);组 `daedalus-signers`(`usr/lib/sysusers.d/daedalus.conf`)只决定「谁能往 grants 目录写文件」,签发权限仍由档位表的 `[[signer]]` 名单决定。
 
 ---
 
@@ -425,7 +425,7 @@ bash tests/build/image-lint.sh             # 镜像最终态断言(bootc lint + 
 
 ## NOTES
 - 本仓(`daedalus-core`)、`../daedalus-sdk/`、`../daedalus-plugins/` 平级 clone 是 dev 桥的唯一拓扑;`go.work` 不入库,模板 `go.work.example` 入库 — clone 后 `cp go.work.example go.work`,跑 `just verify-dev-layout` 守门。
-- 模板除 `use` 全部 cap 外,还对 SDK 的 `v0.1.3`(当前钉的版本)与 `v0.0.0-00010101000000-000000000000`(旧 checkout 兼容)各钉一行 `replace => ../daedalus-sdk`:workspace 级 replace 覆盖各 cap `go.mod` 里面向插件仓 CI 的 `../daedalus-sdk`,否则 `just go-test` 撞 "conflicting replacements"。本地跑插件测试走该 workspace(`go test github.com/Daedalusys/daedalus-plugins/<cap>/...`),不需要符号链接桥。
+- 模板除 `use` 全部 cap 外,还对 SDK 当前钉版与 `v0.0.0-00010101000000-000000000000`(旧 checkout 兼容)各钉一行 `replace => ../daedalus-sdk`:workspace 级 replace 覆盖各 cap `go.mod` 里面向插件仓 CI 的 `../daedalus-sdk`,否则 `just go-test` 撞 "conflicting replacements"。**每条 replace 的版本必须跟着 workspace 内某个模块的实际 require 走**(core 与 plugins 的 SDK 钉版可以不同步,漏掉哪一侧那一侧就解析不到 SDK)。本地跑插件测试走该 workspace(`go test github.com/Daedalusys/daedalus-plugins/<cap>/...`),不需要符号链接桥。
 - `scripts/sync-daedalus.sh` copies safely: systemd leg uses targeted stale-delete (only `daedalus-*`, upstream assets untouched); plugin leg uses `--delete --delete-excluded` (vendor mirrors source exactly); `base_image/plugin/` sits outside the Containerfile COPY whitelist so it never reaches rootfs.
 - `base_image/` carries upstream dormant CI targeting upstream repos — do NOT mistake for Daedalus CI.
 - Deno 版本与校验和的事实源是 `files/scripts/deno-version.env`(镜像与 CI 同读);`65-ai-safety.sh` 直接下载 `dl.deno.land` 的 release 资产并按该 sha256 校验,不再走 `install.sh`。抬版本必须同时改版本与校验和,并重跑 `just verify-deno-pin` —— 仅由 copilot 插件使用。
