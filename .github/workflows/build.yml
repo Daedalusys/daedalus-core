@@ -130,7 +130,7 @@ jobs:
         # go.mod pins `go 1.25.0`; the runner image may be older, so pin explicitly.
         # setup-go caches go.sum; vendor/ is not committed, so the first build uses the module proxy.
         # The main repo is in the daedalus-core subdir, so the cache dependency path needs the prefix.
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26.x'
           # This job is triggered by pull_request -> explicitly disable the module cache. Cache is shared
@@ -480,7 +480,7 @@ jobs:
 
       - name: Set Up Go Toolchain
         # The main repo is in the daedalus-core subdir, so the cache dependency path needs the prefix.
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26.x'
           # Same as the test job: this workflow file is triggered by pull_request, so every
