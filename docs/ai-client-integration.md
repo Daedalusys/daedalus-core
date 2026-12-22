@@ -16,7 +16,7 @@
 2. **不要给客户端留 shell。** 客户端自带 shell 跑的动作,**一行都不进** Daedalus 的哈希链
    (§4 有实测)。要写,走 `daedalus.tx`;要读,走能力服务器的工具。
 3. **直接拉起 MCP 服务器时,系统级沙箱不在场。** 客户端用 stdio 自己 spawn 服务器进程,
-   进程身份 = 客户端用户,没有 systemd 的 DynamicUser / Landlock / seccomp / 凭证隔离;
+   进程身份 = 客户端用户,没有 systemd 的挂载命名空间隔离 / seccomp / 凭证隔离;
    还在场的只有应用层边界(policy.toml 的路径与命令白名单、哈希链审计)。详见 §1。
 
 ---
@@ -33,7 +33,7 @@ Daedalus 的边界分两套:**进程内(应用层)** 与 **systemd 给的进程�
 | 路径边界(`/home`、`/var/log`、`/tmp` + 只读系统目录 + 禁写模式) | `policy.toml [fs].allowed_dirs` + `pathguard` | **在**(进程内强制,越界返回 `Access denied`) |
 | 命令白名单(16 条 + 二进制目录 + 参数规则) | `policy.toml [shell]` + `shellpolicy` | **在**(越界 rc=126,超时 rc=124,不是静默失败) |
 | 事务档位 / 条子作用域 / 条子绑定执行者 | `daedalus.tx` + 档位表 | **在**(档位表文件缺失时走出厂预设,见 §3.1) |
-| 哈希链审计 | 插件内 `audit.LogAudit`(所有 Go 写入唯一入口) | **有条件在**:只写系统链,非 root 需配 `DAEDALUS_AUDIT_LOG_PATH`(§4.2) |
+| 哈希链审计 | 插件内 `audit.LogAudit`(所有 Go 写入唯一入口) | **在**:非 root 时回退到 `~/.local/share/daedalus/audit.jsonl`(§4.2;显式配了路径的写者不回退) |
 | 进程身份隔离(DynamicUser) | systemd 单元 | **不在**(进程就是客户端用户的进程) |
 | 只读根 / 只读家目录(`ProtectSystem=strict`、`ProtectHome=read-only`) | systemd 单元 | **不在** |
 | 提权限制(`NoNewPrivileges`、`RestrictSUIDSGID`) | systemd 单元 | **不在** |
@@ -71,7 +71,7 @@ daedalus-host mcp-config --client codex        # ~/.codex/config.toml 的 [mcp_s
 它**不输出白名单类环境变量** —— 特别是不写 `ALLOW_COMMANDS`:那个变量是**整体替换**语义
 (`policy.toml` 明确 REPLACE 而非并集),写进配置等于让客户端拿一份过期白名单覆盖生产策略。
 唯一会输出的是 `DAEDALUS_AUDIT_LOG_PATH`,且**只在当前账号写不进系统审计目录时**
-(见 §4.2)—— 不配它,非 root 客户端的 MCP 调用一条都不会进哈希链。
+(见 §4.2)—— SDK 自己也有同口径的 `$HOME` 回退,这里配的是同一个落点的显式路径。
 
 本版生成 **14 个**服务器(2026-11-20 的接入演练时是 13 个,当时 `daedalus.tx` 还没接 MCP)。
 degraded 插件不会进配置(stderr 里会点名 `skip_degraded: <id>`)。
@@ -231,51 +231,73 @@ MCP 工具名形如 `mcp__<server>__<tool>`,`mcp__<server>__*` 可整台放行/�
 
 ### 4.2 落点规则:系统链 vs 用户链
 
+落点由 SDK 的 `audit.ResolveLogPathFrom`(`audit.ResolveLogPath()` 是传空配置路径的同一入口)统一裁决
+(SDK 0.10.0 起,core#252),优先级从高到低:
+
+| 顺序 | 条件 | 落点 | 说明 |
+|---|---|---|---|
+| 1 | 调用方显式给了路径(`Entry.LogPath` 非空或 `DAEDALUS_AUDIT_LOG_PATH` 非空) | 该路径 | 原样使用:不探测、不改写、不回退 |
+| 2 | `policy [audit].log_path` 非空且该路径可写(`audit.ResolveLogPathFrom` 探测) | 该路径 | **候选**:探测可写才用;权限类 errno 落到第 4 档 |
+| 3 | 未传配置路径、内置系统路径可写 | `/var/log/daedalus/audit.jsonl` | 系统链,所有写者共用一条 |
+| 4 | 配置路径或系统路径写不进去(权限类 errno)且 `$HOME` 非空 | `$HOME/.local/share/daedalus/audit.jsonl` | 该用户的链,与系统链不互通 |
+
+第 4 档只在权限类 errno(`EACCES` / `EPERM` / `EROFS` / `ENOENT`)时触发 —— `ENOENT` 算在内是因为
+目录本身没建出来。`EMFILE`、`EIO` 这类瞬时失败**不**改道:一次瞬时故障把链切成两个文件,
+比写不进去更难查。`$HOME` 未设或为空时没有第 4 档,写失败按原样报错;两处都失败时报错会同时点名两条路径。
+
+回退时 stderr 打一行(每个进程只打一次,不按配置路径重复),点名落点路径;第 2 档触发时第一处路径就是
+`policy [audit].log_path` 的值:
+
+```
+audit: system audit log path /var/log/daedalus/audit.jsonl is not writable; using per-user audit log path /home/<user>/.local/share/daedalus/audit.jsonl
+```
+
+配了 `policy [audit].log_path` 时第一处路径换成那个配置路径,措辞不变;生产里 `[audit].log_path` 就是
+`/var/log/daedalus/audit.jsonl`,所以这一行与上面逐字相同,配置成别的路径时才看得出差别。
+
+落点**每个进程、每个配置路径只裁决一次**:候选与用户路径之间的选择定下之后,后续条目都写同一个文件 —— 链不能分叉。
+显式路径(`DAEDALUS_AUDIT_LOG_PATH`)每次都重新读、不缓存:它是调用方的意图,改了就是改了。
+回退之后的条目落在**该用户自己的链**上,系统链里没有它们;核对时 `daedalus-audit verify --log-path`
+要指向同一个文件:系统链在 `/var/log/daedalus/audit.jsonl`,普通用户链在
+`~/.local/share/daedalus/audit.jsonl`。
+
 | 谁在写 | 落点 | 说明 |
 |---|---|---|
-| root | `/var/log/daedalus/audit.jsonl` | 系统链,所有写者共用一条 |
-| copilot CLI(非 root) | `~/.local/share/daedalus/audit.jsonl` | copilot 自己有 `$HOME` 回退(v0.1.1 修,core#189) |
-| **能力服务器(非 root)** | **写不进去 → 静默失败** | 见下 |
+| root | `/var/log/daedalus/audit.jsonl` | 系统链 |
+| copilot CLI(非 root) | `~/.local/share/daedalus/audit.jsonl` | copilot 自带 `$HOME` 回退(v0.1.1 修,core#189) |
+| 走 SDK 默认落点的写者(非 root) | `~/.local/share/daedalus/audit.jsonl` | SDK 回退(core#252) |
+| 把 `policy [audit].log_path` 交给 `audit.ResolveLogPathFrom` 的能力服务器(非 root) | `~/.local/share/daedalus/audit.jsonl` | 第 2 档候选探测失败后回退 |
+| 显式配了路径的写者(env `DAEDALUS_AUDIT_LOG_PATH` 或非空 `Entry.LogPath`) | 该路径 | 原样使用,写不进去就报错 |
 
-**实测(2026-12-14,镜像容器内,完整 MCP 握手)**:
+SDK 0.10.0 的解析入口是 `audit.ResolveLogPathFrom(configuredPath)`;能力服务器没配
+`policy [audit].log_path` 时传 `""`,等价于 `audit.ResolveLogPath()`(内置系统路径)。
+配置路径走的是**候选**语义,和显式路径分开:SDK 先探测它能不能写,权限类 errno 才回退到用户链。
 
-```
-root 跑      → /var/log/daedalus/audit.jsonl 落 1 条
-普通用户跑    → 工具调用成功,stderr: daedalus-sysinfo: 审计写入失败: audit: 打开日志文件失败:
-                open /var/log/daedalus/audit.jsonl: permission denied
-                链上 0 条新增
-普通用户 + DAEDALUS_AUDIT_LOG_PATH=<可写路径>
-             → 落在该用户自己的文件里,链 intact
-```
+**显式路径的写者**不参与回退:env `DAEDALUS_AUDIT_LOG_PATH` 与非空 `Entry.LogPath` 按第 1 档原样使用。
+能力服务器里唯一还会走第 1 档的写者是显式传 `Entry.LogPath` 的调用方。
+`daedalus.fs`、`daedalus.shell`、`daedalus.blueprint`、`daedalus.diskclean`、`daedalus.dupe`、
+`daedalus.organize`、`daedalus.tx` 这 7 个服务器把 `policy [audit].log_path` 交给
+`audit.ResolveLogPathFrom` 走第 2 档候选语义(plugins v0.11.0 起),其余 7 个服务器不传路径、走第 3 档。
 
-原因:能力服务器的审计走 SDK 的 `audit.LogAudit`,它**只认系统路径**,没有 `$HOME` 回退 ——
-那个回退只在 copilot 插件里(core#189 给 copilot 补的)。**客户端用自己的低权限账号直连时,
-MCP 调用默认一条都不进哈希链**。
-
-**但「工具本身照常返回成功」只对 12 个插件成立。fs 的写型工具是另一种形态** —— 实测
-`daedalus-fs.write_file` 在非 root、审计写不进去时:
+`daedalus.fs` 的写型工具(`write_file` / `move_file`)是**先落审计证据、再改文件**:
+审计证据写不进去就**拒绝这次变更**,目标文件保持原样,工具明说「操作未被应用」
+(plugins v0.11.0 起;此前是先落文件再报审计失败,返回值不能当事实用):
 
 ```
 isError = true
-text    = Error: write_file 的审计证据未能写入哈希链(audit: 打开日志文件失败:
-          open /var/log/daedalus/audit.jsonl: permission denied):
-          该操作的实际结果未经合规确证、可能未知,禁止盲目重试
+text    = Error: write_file was not applied: the audit evidence could not be written to the
+          hash chain (audit: 打开日志文件失败: open /var/log/daedalus/audit.jsonl: permission denied);
+          the target is unchanged
 stderr  = daedalus-fs: 审计写入失败: …permission denied
-实际后果 = 文件**已经写出来了**(实测 /tmp/probe-w.txt 存在,2 字节,属主是调用者)
+实际后果 = 文件**没有被创建 / 没有被改写**(目标保持原样)
 ```
 
-即:**副作用发生了,工具却报失败,链上又没有证据** —— 现场只能靠人工核对文件。
-这比「静默成功」更难判:返回值不能当事实用。
-(`daedalus.fs` 是唯一做 fail-closed 的插件;`daedalus.shell` 连拒绝路径都写链但写失败只告警。)
+配上 `DAEDALUS_AUDIT_LOG_PATH` 后同一调用恢复正常:返回成功、文件写出、链上落 1 条。
 
-**`daedalus-host mcp-config` 已经处理了这一条**:生成配置时如果当前账号写不进系统审计目录,
+`daedalus-host mcp-config` 仍然是**兜底手段**,不是机制本身:生成配置时若当前账号写不进系统审计目录,
 它会给每个服务器配 `DAEDALUS_AUDIT_LOG_PATH=<该账号家目录>/.local/share/daedalus/audit.jsonl`
-(与 copilot 的口径一致);系统链写得进时不配任何 `env`。
+(与 SDK 回退同一口径);系统链写得进时不配任何 `env`。
 **用运行客户端的那个账号生成配置** —— 路径是按生成时的家目录算的。
-配上之后,非 root 的 `write_file` 实测恢复正常:返回成功、文件写出、链上落 1 条。
-
-> 核对命令:`sudo daedalus-audit verify --log-path /var/log/daedalus/audit.jsonl`
-> (普通用户链在 `~/.local/share/daedalus/audit.jsonl`)。
 
 ---
 
@@ -299,10 +321,13 @@ stderr  = daedalus-fs: 审计写入失败: …permission denied
    行为差异未实测。
 5. **`daedalus-host --help` 的用法文案还没有 `mcp-config` 这一行**:用法文本在 SDK 的 locale 表里,
    加一行要走一次 SDK 发版 + 跨仓钉版本升级,留给下一次 SDK 发布顺带完成。
-6. **能力服务器的审计写入没有 `$HOME` 回退**(只有 copilot 有,core#189):客户端以非 root 跑时,
-   默认配置下 MCP 调用**全部不进哈希链**,只在 stderr 留一行。`mcp-config` 生成的配置已经
-   带上了回退路径,但**服务端本身**的缺口还在(换别的接入方式、或者不经过生成器时就又没了)——
-   已开 [core#252](https://github.com/Daedalusys/daedalus-core/issues/252) 跟踪。
+6. **审计链分两条,核对时要看对文件**:非 root 的客户端直连时,条目落在
+   `~/.local/share/daedalus/audit.jsonl`(该用户自己的链),**不在**系统链
+   `/var/log/daedalus/audit.jsonl` 里。两条链不互通,`daedalus-audit verify` 要用
+   `--log-path` 指向实际那条:系统链在 `/var/log/daedalus/audit.jsonl`,用户链在
+   `~/.local/share/daedalus/audit.jsonl`。core#252 已把「非 root 时一条都不进链」修掉
+   (SDK v0.10.0 + plugins v0.11.0),但落点从系统链换成了用户链 —— 这是刻意的:
+   宁可写在调用者自己的链上,也不要一条都不写。
 7. **`daedalus.tx` 在没有 `systemd-tmpfiles` 的环境里不可写**:条子用量账本不许落在 `$HOME` 下,
    容器里 `/var/lib/daedalus/tx` 不存在就会回退到 `$HOME` 并 fail-closed(见 §3.2)。
    真实节点不受影响(该目录由 tmpfiles 建)。
