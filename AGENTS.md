@@ -61,7 +61,7 @@ Daedalusys/                    # 本仓 = daedalus-core (镜像编排 + 5 个 co
 | Task | Location | Notes |
 |------|----------|-------|
 | Go MCP 能力服务器实现 | `../daedalus-plugins/{fs,shell,pkg,sysinfo,service,blueprint,dupe,diskclean,organize,trace,proc,osstate,snapshot,tx}/cmd/` | go-sdk stdio 服务器;唯一实现 (Python/Deno 双实现已删除);`tx` 的二进制是 `daedalus-tx-mcp` |
-| 主机运行时共享 SDK 包 | `../daedalus-sdk/{pathguard,shellpolicy,pkgquery,sysinfo,policy,audit,plugin,objectmodel,i18n,blueprint,confirmation,proto,version,state,dirs}/` | 公开 contract 仓;威胁面见 `../daedalus-sdk/AGENTS.md` |
+| 主机运行时共享 SDK 包 | `../daedalus-sdk/{pathguard,shellpolicy,pkgquery,sysinfo,policy,audit,plugin,objectmodel,i18n,blueprint,confirmation,proto,version,state,dirs,sandbox}/` | 公开 contract 仓;威胁面见 `../daedalus-sdk/AGENTS.md` |
 | Provider/Slot 契约(sdk#2) | `../daedalus-sdk/{slot,secretprovider,memoryprovider}/` + `../daedalus-sdk/docs/provider-slot.md` | 契约缝·零运行时;实现与接线归装配构造期;swappability L0–L3;blueprint `secret://` resolver 是第一个未来消费者 |
 | Modify Daedalus Copilot CLI | `plugin/copilot/` (源码) + `files/system/opt/daedalus/plugins/daedalus.copilot/` (镜像安装态) | policy, audit, llm, exec, main orchestration;安装态是构建产物勿手改 |
 | core runtime 二进制 | `cmd/daedalus-{host,audit,tx,smoke,plugin-pack}/` | 宿主 / 审计 / 事务 / smoke / 打包器 |
@@ -76,7 +76,7 @@ Daedalusys/                    # 本仓 = daedalus-core (镜像编排 + 5 个 co
 | 控制面 fleet 调度 / 心跳口径 | `internal/fleet/{scheduler,liveness,risk}.go` | 批→机→intent **串行**下发 + 风险×N1/N2/N3 分桶;下发前一次活性预检(`Scheduler.Probe`,时限 = `[fleet].heartbeat_timeout_seconds`)**只判心跳,不套 ApplyIntent**;工作 RPC 兜底仍是 `defaultCallTimeout`(60s);`Probe==nil` = 跳过预检;`Run` 整批只读一次注册表(一次 `List`) |
 | 节点注册表(身份 / 观测分家) | `internal/fleet/registry.go` + `internal/fleet/seen.go` | **身份**在 `nodes.jsonl`(整表原子替换:临时文件 → fsync → rename,`node_id` 唯一键后者胜);**观测**在 `seen.log`(append-only、**不** fsync,崩溃只丢最近的 last_seen,节点身份不受影响);读时折叠(同节点**最后一条**胜),`node list` 的 `last_seen_unix` 是折叠后的值;`MarkSeen` 对未注册节点仍报错。残余 O(n) 纯读:`MarkSeen` 为未注册校验读一遍身份表,`List`/`Get` 仍整表读 —— 单批 ≈ 400 台起(2n 次整表读,本机口径已 4.8 s,二次曲线)或注册表落网络盘时再上内存索引 / write-behind(那要重新回答「崩溃丢什么」) |
 | 期望视图投影(sdk#4) | `internal/desiredview/` + `docs/desired-state-projection.md` | journal→Current Desired View 纯函数全量 replay;applied 唯一提交点;封闭映射 fail-closed;`[ownership]` 归 P4 落 policy |
-| Add systemd sandbox rule | `files/system/usr/lib/systemd/system/daedalus-*.service.d/*.conf` | landlock.conf = seccomp/network;credentials.conf = LoadCredential |
+| Add systemd sandbox rule | `files/system/usr/lib/systemd/system/daedalus-*.service.d/*.conf` | landlock.conf = seccomp/network (文件名是历史名:**没有** `Landlock=` 指令);credentials.conf = LoadCredential |
 | Reorder / add image build step | `files/scripts/NN-name.sh` | 60-ai-middleware, 65-ai-safety, 70-daedalus-mcp-servers, 75-daedalus-copilot, 76-daedalus-plugin-gen |
 | Add a new plugin/server | `../daedalus-plugins/<id>/` (manifest + bin) → `just plugin-pack` → `76-daedalus-plugin-gen.sh` 渲染 systemd ExecStart | 宿主 `run-plugin`/`render-unit` 消费 manifest; sync via `just sync` |
 | 蓝图数据(参数化模板) | `../daedalus-plugins/blueprint/blueprints/<id>/` | 6 蓝图 × 6 文件;`just blueprint-embed` rsync 到 `cmd/daedalus-blueprint/blueprints/` 供 `//go:embed` |
@@ -145,7 +145,7 @@ Traditional systems grant AI agents or LLM clients unrestricted shell access, po
 │  - Go 静态二进制能力服务器 (CGO_ENABLED=0), systemd 直接执行             │
 │  - Deno 细粒度权限仅用于 copilot 插件 (manifest entrypoint 旗标)         │
 │  - systemd Hardening (DynamicUser=yes, ProtectSystem=strict)            │
-│  - Landlock LSM (Kernel-level path-scoped access restriction)           │
+│  - systemd mount namespace isolation (ProtectSystem/ProtectHome)        │
 │  - Seccomp System Call Filters (@system-service ~@privileged)           │
 │  - policy.toml 单一事实源 (Go ../daedalus-sdk/policy 运行时读取, fail-closed;含 [confirmation] 全局 confirm_token 参数 + [diskclean] 插件写白名单)│
 │  - systemd LoadCredential= (Secrets never stored in container image)    │
@@ -181,7 +181,7 @@ Traditional systems grant AI agents or LLM clients unrestricted shell access, po
 
 ## 2. OS Capability MCP Servers & Copilot CLI
 
-Daedalus implements OS capability servers adhering to the Model Context Protocol specification. All servers are **Go static binaries** (`../daedalus-plugins/<cap>/cmd/daedalus-<cap>/`, official `modelcontextprotocol/go-sdk` stdio servers), packaged as `daedalus-plugin` (type=capability, runtime=native) under `/opt/daedalus/plugins/daedalus.<cap>/bin/`. The systemd units' ExecStart is rendered and self-verified at build time from the plugin manifests + `policy.toml` (`76-daedalus-plugin-gen.sh`), preserving per-service DynamicUser/Landlock drop-ins.
+Daedalus implements OS capability servers adhering to the Model Context Protocol specification. All servers are **Go static binaries** (`../daedalus-plugins/<cap>/cmd/daedalus-<cap>/`, official `modelcontextprotocol/go-sdk` stdio servers), packaged as `daedalus-plugin` (type=capability, runtime=native) under `/opt/daedalus/plugins/daedalus.<cap>/bin/`. The systemd units' ExecStart is rendered and self-verified at build time from the plugin manifests + `policy.toml` (`76-daedalus-plugin-gen.sh`), preserving per-service DynamicUser/seccomp drop-ins.
 
 ### 1. Filesystem Server (`daedalus.fs` plugin / `cmd/daedalus-fs`)
 - **Purpose**: Safe, path-scoped file inspection and modifications.
@@ -216,7 +216,7 @@ Daedalus implements OS capability servers adhering to the Model Context Protocol
 - **执行模型 v1-direct**: render 产生单次有效 confirm_token(15 分钟过期,成功即消费),apply 以令牌为前提,自己读旧文件快照 → 写入渲染结果 → post_check → reload(白名单服务),失败逆序回滚。**不经 daedalus-tx**(`tx_id` 恒为 `(v1-direct)`;`blueprint.write` 适配器从未落地,tx 注册表里没有它),审计由 `handleApply` 单点经 `recordAudit` 落链。secret 引用只接受 `secret://` 形态,明文 fail-closed 拒绝(v1 恒返 `ErrSecretSourceUnavailable`,KWallet/credstore 接入位预留)。
 - **6 蓝图**: `nginx-vhost` / `nginx-reverse-proxy` / `postgres-db` / `postgres-user` / `redis-acl` / `haproxy-backend`(每目录 manifest.json + schema.json + template.tmpl + pre_check.sh + post_check.sh + README.md)。
 - **Policy**: `policy.toml [blueprints]` 节(输出目录白名单 `output_dirs` / post_check 命令白名单 `post_check_commands` / reload 服务白名单 `reload_services` / secret 来源 `secret_sources`);post_check 白名单经 `../daedalus-sdk/shellpolicy` 的 `RegisterBlueprintsPostCheckSource` 钩子注入(严格子集,独立于主白名单,与 policy.toml 三点漂移测试钉死)。
-- **Systemd**: `daedalus-blueprint.service` 参照 shell/fs 模式(DynamicUser/Landlock/seccomp drop-in),`ReadWritePaths` 放行 output_dirs 落盘;ExecStart 由 76 脚本 render-unit 渲染自校验。构建期打包走暂存目录排除 `blueprints/` 数据(zip 只含 manifest + bin/,蓝图数据不重复进 rootfs,plan §4 line 121)。
+- **Systemd**: `daedalus-blueprint.service` 参照 shell/fs 模式(DynamicUser/seccomp drop-in),`ReadWritePaths` 放行 output_dirs 落盘;ExecStart 由 76 脚本 render-unit 渲染自校验。构建期打包走暂存目录排除 `blueprints/` 数据(zip 只含 manifest + bin/,蓝图数据不重复进 rootfs,plan §4 line 121)。
 
 ### 4d. Transaction Server (`daedalus.tx` plugin / `bin/daedalus-tx-mcp`)
 - **Purpose**: MCP 侧唯一的写入口。`tx_preview` 只读回答「能不能改、会跑哪条 argv」;真正的变更由 core 的 `daedalus-tx` CLI 事务落地(`begin`→`propose`→`apply`→`rollback`)。**二进制名是 `bin/daedalus-tx-mcp`**,与 core 的事务 CLI `daedalus-tx`(镜像态 `/usr/local/bin/daedalus-tx`)不是一回事。
@@ -255,7 +255,8 @@ All Daedalus service profiles (`/usr/lib/systemd/system/daedalus-*.service`) enf
 - `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, `ProtectKernelModules=yes`, `ProtectKernelTunables=yes`, `ProtectControlGroups=yes`.
 - Resource constraints: `CPUQuota=50%`, `MemoryMax=256M`, `IOWeight=100`.
 
-### Linux Landlock & Seccomp
+### Linux Seccomp & systemd Mount Namespace
+- **Mount namespace isolation**: `ProtectSystem=strict` / `ProtectHome` / `ReadOnlyPaths` / `InaccessiblePaths` / `PrivateTmp`. The `.service.d/landlock.conf` drop-in name is historical — it carries **no** `Landlock=` directive (systemd has none). Landlock LSM is **not** in use; the self-applied Landlock path is experiment-only (`tests/landlock/`, 不进任何发布物).
 - **Seccomp (`SystemCallFilter`)**: Whitelists only safe system service calls (`@system-service`), explicitly denying `@privileged`, `@resources`, and `@obsolete`.
 - **Memory Protection**: `MemoryDenyWriteExecute=yes`.
 
