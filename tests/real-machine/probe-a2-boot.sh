@@ -252,4 +252,161 @@ info "A2B_VDB_COMMIT=${A2B_VDB_COMMIT:-<空>}"
 info "A2B_VDB_ORIGIN=${A2B_VDB_ORIGIN:-<空>}"
 info "A2B_REF=$A2B_REF"
 
+# ---- A2B-5 · guest2 boots the installed vdb disk (serial login:) ----------
+say "A2B-5 · 第二个 qemu 引导 a2-boot-vdb.qcow2（串口等 login:）"
+# VERIFY_SSH_PORT already holds guest1's resolved port; clear it for this call so
+# ssh_port_resolve returns the guest2 default 2224 instead of guest1's port.
+A2B_PORT2="$(VERIFY_SSH_PORT= ssh_port_resolve 2224)" || exit 2
+ssh_port_guard "$A2B_PORT2" || exit 3
+info "guest2 SSH 端口: $A2B_PORT2"
+A2B_SERIAL2="$DRIVER_WORK/a2-boot-serial.log"
+: > "$A2B_SERIAL2"
+
+# a2b_wait_login <serial> <seconds> -- wait until the serial log prints login:
+# (case-insensitive); stop early on kernel panic or a dead qemu process.
+a2b_wait_login() {
+    local serial="$1" timeout="$2" t=0
+    while [ "$t" -lt "$timeout" ]; do
+        grep -qiE "login:" "$serial" 2>/dev/null && return 0
+        grep -qiE "Kernel panic" "$serial" 2>/dev/null && return 1
+        a2b_qemu_alive "$A2B_QEMU_PID" || return 1
+        sleep 3
+        t=$((t + 3))
+    done
+    grep -qiE "login:" "$serial" 2>/dev/null
+}
+
+# a2b_qemu_stop -- stop guest2's qemu and wait for exit so the hostfwd port is free.
+a2b_qemu_stop() {
+    [ -n "${A2B_QEMU_PID:-}" ] || return 0
+    kill "$A2B_QEMU_PID" 2>/dev/null || true
+    sleep 1
+    kill -9 "$A2B_QEMU_PID" 2>/dev/null || true
+    wait "$A2B_QEMU_PID" 2>/dev/null || true
+    A2B_QEMU_PID=""
+}
+
+# json_get <json> <dotted-path> -- fetch one string field from JSON; empty string when absent.
+# No jq: not guaranteed in the guest; python3 ships with the AlmaLinux base image, and without it we fall back to grep.
+json_get() {
+    local json="$1" path="$2" val=""
+    if printf '%s' "$json" | grep -q '{'; then
+        val="$(printf '%s' "$json" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+for k in sys.argv[1].split("."):
+    d=(d or {}).get(k) if isinstance(d,dict) else None
+print(d if isinstance(d,str) else "")' "$path" 2>/dev/null)"
+    fi
+    [ -n "$val" ] || val="$(printf '%s' "$json" | sed -n "s/.*\"${path##*.}\": *\"\([^\"]*\)\".*/\1/p" | head -1)"
+    printf '%s' "$val"
+}
+
+# SeaBIOS path: a single vdb drive; snapshot=on keeps guest2 writes off the host file.
+# No -no-reboot: Task 4 reboots inside guest2 and the overlay must survive that reboot.
+qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m "$DRIVER_MEM" -smp 2 \
+    -nographic -boot c \
+    -drive file="$A2B_VDB",if=virtio,format=qcow2,snapshot=on \
+    -netdev user,id=net0,hostfwd=tcp::$A2B_PORT2-:22 -device virtio-net,netdev=net0 \
+    </dev/null >"$A2B_SERIAL2" 2>&1 &
+A2B_QEMU_PID=$!
+info "guest2 qemu pid=$A2B_QEMU_PID（SeaBIOS）,串口 → $A2B_SERIAL2"
+
+A2B_FIRMWARE=""
+if a2b_wait_login "$A2B_SERIAL2" "$DRIVER_BOOT_TIMEOUT"; then
+    A2B_FIRMWARE="SeaBIOS"
+    ok "SeaBIOS 路径引导到 login:"
+else
+    info "SeaBIOS 路径 ${DRIVER_BOOT_TIMEOUT}s 内未出现 login:,串口尾部 30 行:"
+    tail -30 "$A2B_SERIAL2" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+fi
+
+# ---- A2B-5 OVMF fallback (only when A2B-5 failed and OVMF is installed) ----
+A2B_OVMF_CODE=/usr/share/edk2/ovmf/OVMF_CODE.fd
+A2B_OVMF_VARS=/usr/share/edk2/ovmf/OVMF_VARS.fd
+if [ -z "$A2B_FIRMWARE" ]; then
+    if [ ! -f "$A2B_OVMF_CODE" ]; then
+        info "OVMF 不存在，SeaBIOS 单路径"
+    else
+        info "SeaBIOS 未引导成功,切 OVMF 候选($A2B_OVMF_CODE)"
+        # Keep the SeaBIOS serial tail as evidence: the OVMF retry reuses A2B_SERIAL2.
+        cp -f "$A2B_SERIAL2" "$DRIVER_WORK/a2-boot-serial-seabios.log" 2>/dev/null || true
+        a2b_qemu_stop
+        if [ ! -f "$DRIVER_WORK/OVMF_VARS.fd" ]; then
+            cp "$A2B_OVMF_VARS" "$DRIVER_WORK/OVMF_VARS.fd" 2>>"$DRIVER_LOG" || true
+        fi
+        if [ -f "$DRIVER_WORK/OVMF_VARS.fd" ]; then
+            : > "$A2B_SERIAL2"
+            qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m "$DRIVER_MEM" -smp 2 \
+                -nographic -boot c \
+                -drive if=pflash,format=raw,unit=0,readonly=on,file="$A2B_OVMF_CODE" \
+                -drive if=pflash,format=raw,unit=1,file="$DRIVER_WORK/OVMF_VARS.fd" \
+                -drive file="$A2B_VDB",if=virtio,format=qcow2,snapshot=on \
+                -netdev user,id=net0,hostfwd=tcp::$A2B_PORT2-:22 -device virtio-net,netdev=net0 \
+                </dev/null >"$A2B_SERIAL2" 2>&1 &
+            A2B_QEMU_PID=$!
+            info "guest2 qemu pid=$A2B_QEMU_PID（OVMF）,串口 → $A2B_SERIAL2"
+            if a2b_wait_login "$A2B_SERIAL2" "$DRIVER_BOOT_TIMEOUT"; then
+                A2B_FIRMWARE="OVMF"
+                ok "OVMF 路径引导到 login:"
+            else
+                info "OVMF 路径 ${DRIVER_BOOT_TIMEOUT}s 内未出现 login:,串口尾部 30 行:"
+                tail -30 "$A2B_SERIAL2" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+                info "SeaBIOS 路径串口尾部 30 行:"
+                tail -30 "$DRIVER_WORK/a2-boot-serial-seabios.log" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+            fi
+        else
+            warn "OVMF_VARS.fd 复制失败($A2B_OVMF_VARS),OVMF 路径未启动"
+        fi
+    fi
+fi
+
+if [ -n "$A2B_FIRMWARE" ]; then
+    driver_verdict PASS "A2B-5 vdb 盘引导到 login:（固件=$A2B_FIRMWARE）"
+else
+    driver_verdict FAIL "A2B-5 vdb 盘未引导到 login:（串口尾部见上）"
+fi
+
+# ---- A2B-6 · SSH into guest2 and compare booted deployment -----------------
+say "A2B-6 · SSH 进 guest2 并比对 booted 部署 commit 与 origin"
+export SSH_ASKPASS="$DRIVER_WORK/askpass.sh" SSH_ASKPASS_REQUIRE=force DISPLAY=:0
+A2B_SSH_OPTS=(-p "$A2B_PORT2" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ConnectTimeout=8 -o LogLevel=ERROR -o PreferredAuthentications=password -o PubkeyAuthentication=no)
+a2b_ssh() { ssh "${A2B_SSH_OPTS[@]}" "${DRIVER_USER}@127.0.0.1" "$@" </dev/null; }
+a2b_scp() { scp -P "$A2B_PORT2" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+                "$1" "${DRIVER_USER}@127.0.0.1:$2"; }
+
+A2B_BOOTED_BEFORE=""
+A2B_SSH_OK=0
+A2B_SSH_WAIT=0
+while [ "$A2B_SSH_WAIT" -lt "$DRIVER_BOOT_TIMEOUT" ]; do
+    if a2b_ssh true >/dev/null 2>&1; then A2B_SSH_OK=1; break; fi
+    a2b_qemu_alive "$A2B_QEMU_PID" || break
+    sleep 3
+    A2B_SSH_WAIT=$((A2B_SSH_WAIT + 3))
+done
+if [ "$A2B_SSH_OK" -ne 1 ]; then
+    driver_verdict FAIL "A2B-6 guest2 SSH 不可达"
+else
+    info "guest2 SSH 可达(等待 ${A2B_SSH_WAIT}s)"
+    A2B_BOOTED_OUT="$(a2b_ssh "sudo ostree admin status --sysroot=/sysroot 2>/dev/null | head -6; echo '---origin---'; sudo cat /sysroot/ostree/deploy/*/deploy/*.origin 2>/dev/null | head -4" 2>&1)"
+    printf '%s\n' "$A2B_BOOTED_OUT" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+    A2B_G2_COMMIT="$(printf '%s\n' "$A2B_BOOTED_OUT" | sed -n 's/^[[:space:]]*default \([0-9a-f]\{64\}\)\.0.*/\1/p' | head -1 | tr -d '\r')"
+    A2B_G2_ORIGIN="$(printf '%s\n' "$A2B_BOOTED_OUT" | sed -n '/^---origin---$/,$p' | grep -m1 '^container-image-reference=' | tr -d '\r')"
+    A2B_STATUS_JSON="$(a2b_ssh "sudo bootc status --format json 2>/dev/null" 2>&1)"
+    A2B_BOOTED_BEFORE="$(json_get "$A2B_STATUS_JSON" "status.booted.image.imageDigest")"
+    info "guest2 booted commit=${A2B_G2_COMMIT:-<空>} 期望=${A2B_VDB_COMMIT:-<空>}"
+    info "guest2 booted origin=${A2B_G2_ORIGIN:-<空>} 期望=${A2B_VDB_ORIGIN:-<空>}"
+    info "A2B_BOOTED_BEFORE=${A2B_BOOTED_BEFORE:-<空>}"
+    if [ -n "$A2B_VDB_COMMIT" ] && [ "$A2B_G2_COMMIT" = "$A2B_VDB_COMMIT" ] \
+        && [ -n "$A2B_VDB_ORIGIN" ] && [ "$A2B_G2_ORIGIN" = "$A2B_VDB_ORIGIN" ]; then
+        driver_verdict PASS "A2B-6 guest2 booted 部署与 vdb 部署一致（commit=$A2B_G2_COMMIT）"
+    else
+        driver_verdict FAIL "A2B-6 guest2 booted 部署与 vdb 部署不一致（commit=${A2B_G2_COMMIT:-<空>} 期望=${A2B_VDB_COMMIT:-<空>}）"
+    fi
+fi
+
+# ---- guest2 teardown (Task 4 inserts its upgrade steps above this) ---------
+say "guest2 收尾 · 关 qemu"
+a2b_qemu_stop
 driver_exit
