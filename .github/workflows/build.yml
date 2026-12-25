@@ -1566,8 +1566,8 @@ jobs:
           echo "checkout 五次都失败" >&2
           exit 1
 
-      - name: "Guest probes: systemd sandbox / audit inode / destructive / fs guard / readonly / inventory / copilot / bootc install+upgrade / blueprint-ui / host bootc / first run"
-        # Eleven probes run serially sharing one VERIFY_WORK dir -- the first probe derives the one-off verify
+      - name: "Guest probes: systemd sandbox / audit inode / destructive / fs guard / readonly / inventory / copilot / bootc install+upgrade / a2 install-disk boot+upgrade / blueprint-ui / host bootc / first run"
+        # Twelve probes run serially sharing one VERIFY_WORK dir -- the first probe derives the one-off verify
         # image and qcow2, the rest reuse them (driver_init is idempotent), otherwise each would rebuild a ~7GB image.
         # Any probe exiting non-zero turns the job red (incl. the fs write guard: it is a criterion task).
         shell: bash
@@ -1593,6 +1593,7 @@ jobs:
             probe-plugin-inventory \
             probe-copilot \
             probe-bootc-install-upgrade \
+            probe-a2-boot \
             probe-blueprint-ui \
             probe-host-bootc \
             probe-first-run \

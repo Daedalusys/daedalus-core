@@ -13,6 +13,8 @@
 #
 # Usage: sudo VERIFY_WORK=/tmp/probe-a2-boot bash tests/real-machine/probe-a2-boot.sh
 set -uo pipefail
+# Whole-leg wall clock, logged on exit so CI can budget this probe against its job timeout.
+A2B_T0="$(date +%s)"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Port resolution and occupancy probing come from the shared lib: a taken port must be reported
 # before qemu starts, otherwise it only surfaces as "waiting for SSH timed out".
@@ -26,6 +28,13 @@ export DRIVER_LOG="$VERIFY_WORK/probe-a2-boot.log"
 source "$HERE/lib/guest-driver.sh"
 
 driver_init
+
+# a2b_log_elapsed -- print and append the leg's elapsed seconds, even when a verdict path exits early.
+a2b_log_elapsed() {
+    local dt=$(( $(date +%s) - A2B_T0 ))
+    printf '\nA2B_ELAPSED_SECONDS=%s\n' "$dt" | tee -a "$DRIVER_LOG"
+}
+trap a2b_log_elapsed EXIT
 
 # ---- constants and target disk ---------------------------------------------
 # The single ref string shared by the install source (guest1) and the later guest2 push: upgrade
