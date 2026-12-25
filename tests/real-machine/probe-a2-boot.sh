@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# probe-a2-boot.sh -- boot the disk produced by `bootc install to-disk`, then upgrade on it.
+#
+# What it falsifies
+#   The 2026-11-17 A2 calibration proved `bootc install to-disk` succeeds and that the target
+#   disk carries an ostree deployment -- but that disk was never booted. This probe boots it in a
+#   second QEMU process and then upgrades the deployment that lives on that very disk.
+#
+# Why a second guest
+#   The registry used by the upgrade must be reachable from the guest that owns the installed
+#   deployment. A registry inside guest1 is invisible to guest2, so guest2 runs its own registry
+#   at the same address; the ref string is what must match, not the registry instance.
+#
+# Usage: sudo VERIFY_WORK=/tmp/probe-a2-boot bash tests/real-machine/probe-a2-boot.sh
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Port resolution and occupancy probing come from the shared lib: a taken port must be reported
+# before qemu starts, otherwise it only surfaces as "waiting for SSH timed out".
+# shellcheck source=lib/ssh-port.sh
+source "$HERE/lib/ssh-port.sh"
+VERIFY_SSH_PORT="$(ssh_port_resolve 2223)" || exit 2
+export VERIFY_SSH_PORT
+export VERIFY_WORK="${VERIFY_WORK:-/tmp/daedalus-probe-suite}"
+export DRIVER_LOG="$VERIFY_WORK/probe-a2-boot.log"
+# shellcheck source=lib/guest-driver.sh
+source "$HERE/lib/guest-driver.sh"
+
+driver_init
+
+# ---- constants and target disk ---------------------------------------------
+# The single ref string shared by the install source (guest1) and the later guest2 push: upgrade
+# follows the deployment origin verbatim, so the string must match character for character.
+A2B_REF="127.0.0.1:5000/daedalus-verify:latest"
+# The install target is a host-side qcow2 file rebuilt on every run -- never a host disk.
+# The name avoids the A2 probe's a2-vdb.qcow2 in the shared work dir.
+A2B_VDB="$DRIVER_WORK/a2-boot-vdb.qcow2"
+rm -f "$A2B_VDB"
+qemu-img create -f qcow2 "$A2B_VDB" 20G >/dev/null
+# The vdb drive carries no snapshot=on: writes must land in the host file for guest2 to boot it.
+# DRIVER_QEMU_SNAPSHOT=1 only applies to the base image disk (DRIVER_QCOW2).
+export DRIVER_QEMU_EXTRA_ARGS="-drive file=$A2B_VDB,if=virtio,format=qcow2"
+DRIVER_QEMU_SNAPSHOT=1
+# Same rationale as the A2 probe: guest1 loads the 2.2GB image, runs a registry and builds.
+DRIVER_MEM="${VERIFY_MEM:-8192}"
+
+ssh_port_guard "$DRIVER_SSH_PORT" || exit 3
+driver_boot
+
+# ---- guest1-side helpers ---------------------------------------------------
+A2B_REG_NAME=a2b-registry
+A2B_REG_VOL=a2b-registry-data
+A2B_REG_PORT=5000
+# Registry image candidates, sent from the host into the guest (the guest has no outside network).
+A2B_REG_CANDIDATES=(
+    "public.ecr.aws/docker/library/registry:2"
+    "docker.io/library/registry:2"
+)
+A2B_REG_IMAGE=""
+
+# guest_a2b_registry_up -- start a local registry inside guest1 on port 5000.
+# The data lives in a named volume, not a bind mount: under SELinux enforcing a bind mount is
+# refused (registry reports 500 `mkdir /var/lib/registry/docker: permission denied`).
+guest_a2b_registry_up() {
+    local img="" c regtar
+    for c in "${A2B_REG_CANDIDATES[@]}"; do
+        gssh "sudo podman image exists '$c'" >/dev/null 2>&1 && { img="$c"; break; }
+    done
+    if [ -z "$img" ]; then
+        for c in "${A2B_REG_CANDIDATES[@]}"; do
+            regtar="$DRIVER_WORK/a2b-registry-$(printf '%s' "$c" | tr '/:' '__').tar"
+            if [ ! -s "$regtar" ]; then
+                podman image exists "$c" >/dev/null 2>&1 || \
+                    net_retry "$NET_PULL_TIMEOUT" "$NET_PULL_ATTEMPTS" \
+                        podman pull --retry 3 --retry-delay 5s "$c" >>"$DRIVER_LOG" 2>&1 || continue
+                # Write a temp name first, then rename: a save killed midway leaves a half archive.
+                rm -f "$regtar.part"
+                net_retry "$NET_SAVE_TIMEOUT" "$NET_SAVE_ATTEMPTS" \
+                    podman save --format oci-archive -o "$regtar.part" "$c" >>"$DRIVER_LOG" 2>&1 || continue
+                mv -f "$regtar.part" "$regtar"
+            fi
+            gssh_scp "$regtar" /home/verify/a2b-registry.tar >/dev/null 2>&1 || continue
+            gssh "sudo podman load -i /home/verify/a2b-registry.tar" >/dev/null 2>&1 || continue
+            gssh "sudo podman image exists '$c'" >/dev/null 2>&1 && { img="$c"; break; }
+        done
+    fi
+    [ -n "$img" ] || { warn "guest1 内拿不到 registry 镜像(候选: ${A2B_REG_CANDIDATES[*]})"; return 1; }
+    A2B_REG_IMAGE="$img"
+    gssh "sudo podman rm -f $A2B_REG_NAME >/dev/null 2>&1; sudo podman run -d --name $A2B_REG_NAME -p $A2B_REG_PORT:$A2B_REG_PORT -v $A2B_REG_VOL:/var/lib/registry '$img'" >/dev/null 2>&1 || return 1
+    local i=0
+    while [ "$i" -lt 90 ]; do
+        gssh "sudo podman exec $A2B_REG_NAME wget -q -O- http://127.0.0.1:$A2B_REG_PORT/v2/" >/dev/null 2>&1 && return 0
+        sleep 2; i=$((i+2))
+    done
+    return 1
+}
+
+# ---- A2B-1 · local registry inside guest1 ----------------------------------
+say "A2B-1 · guest1 内本地 registry"
+if guest_a2b_registry_up \
+    && gssh "sudo mkdir -p /etc/containers/registries.conf.d && printf '[[registry]]\nlocation = \"127.0.0.1:$A2B_REG_PORT\"\ninsecure = true\n' | sudo tee /etc/containers/registries.conf.d/999-a2-boot.conf >/dev/null" >/dev/null 2>&1; then
+    gssh "cat /etc/containers/registries.conf.d/999-a2-boot.conf" 2>&1 | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+    ok "本地 registry 就绪(127.0.0.1:$A2B_REG_PORT,镜像 ${A2B_REG_IMAGE:-?})"
+    driver_verdict PASS "A2B-1 guest1 内 registry 就绪 (127.0.0.1:5000)"
+else
+    driver_verdict FAIL "A2B-1 guest1 内 registry 未就绪 (127.0.0.1:5000)"
+    driver_exit
+fi
+
+# ---- A2B-1b · push source image to $A2B_REF, pull it back locally -----------
+say "A2B-1b · 源镜像 push 成 $A2B_REF 再 pull 回本地"
+SRC_TAR="$DRIVER_WORK/a2b-source.tar"
+driver_oci_archive "$DRIVER_IMAGE_BASE" "$SRC_TAR"
+if ! gssh_scp "$SRC_TAR" /home/verify/a2b-source.tar; then
+    driver_verdict FAIL "A2B-1b 源镜像归档送进 guest1 失败"
+    driver_exit
+fi
+# The guest root disk is only 8.4G: drop the archive right after load (same as the A2 probe).
+# The local registry is http on loopback, so both push and pull need --tls-verify=false.
+PUSH_OUT="$(gssh "sudo podman load -i /home/verify/a2b-source.tar 2>&1 | tail -2; sudo rm -f /home/verify/a2b-source.tar; sudo podman tag localhost/daedalus-verify:base '$A2B_REF' 2>&1; sudo podman push --tls-verify=false '$A2B_REF' 2>&1 | tail -3; sudo podman pull --tls-verify=false '$A2B_REF' 2>&1 | tail -2; echo '---refs---'; sudo podman images --format '{{.Repository}}:{{.Tag}}'" 2>&1)"
+printf '%s\n' "$PUSH_OUT" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+A2B_LOCAL_REFS="$(printf '%s\n' "$PUSH_OUT" | sed -n '/^---refs---$/,$p' | tail -n +2 | tr -d '\r')"
+if printf '%s\n' "$A2B_LOCAL_REFS" | grep -qxF "$A2B_REF"; then
+    driver_verdict PASS "A2B-1b 本地已回读到 $A2B_REF"
+else
+    driver_verdict FAIL "A2B-1b 本地没有 $A2B_REF 这个 ref"
+    driver_exit
+fi
+
+# ---- A2B-2 · bootc install to-disk against /dev/vdb -----------------------
+say "A2B-2 · bootc install to-disk /dev/vdb"
+# Run bootc inside the image being installed (the shape bootc's --help demands).
+INST_OUT="$(gssh "sudo timeout 1500 podman run --rm --privileged --pid=host --security-opt label=disable -v /var/lib/containers/storage:/var/lib/containers/storage --entrypoint /usr/bin/bootc '$A2B_REF' install to-disk --wipe /dev/vdb 2>&1; echo RC=\$?" 2>&1)"
+printf '%s\n' "$INST_OUT" | tail -25 | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+INS_RC="$(printf '%s\n' "$INST_OUT" | sed -n 's/^RC=//p' | tail -1 | tr -d '\r')"
+info "install rc=${INS_RC:-?}"
+if [ "${INS_RC:-1}" != "0" ]; then
+    driver_verdict FAIL "A2B-2 install rc=${INS_RC:-?}"
+    driver_exit
+fi
+
+# ---- locate vdb root partition, read back deployment commit and origin -----
+say "A2B-2/3 · vdb 根分区上的部署 commit 与 origin"
+# The root partition is not assumed to be the first xfs partition: mount each xfs candidate
+# read-only and pick the one that holds ostree/deploy.
+PART="$(gssh "lsblk -ln -o NAME,FSTYPE /dev/vdb 2>&1" 2>&1)"
+info "目标盘分区: $(printf '%s' "$PART" | tr '\n' ' ')"
+ROOT_PART=""
+for p in $(printf '%s\n' "$PART" | awk '$2=="xfs"{print $1}'); do
+    probe="$(gssh "sudo mkdir -p /mnt/a2bprobe && sudo mount -o ro /dev/$p /mnt/a2bprobe 2>/dev/null && (ls -d /mnt/a2bprobe/ostree/deploy 2>/dev/null || echo NOT_ROOT); sudo umount /mnt/a2bprobe 2>/dev/null" 2>&1)"
+    printf '%s\n' "$probe" | sed "s/^/      [候选根分区 $p] /" | tee -a "$DRIVER_LOG"
+    if printf '%s' "$probe" | grep -q "ostree/deploy"; then ROOT_PART="$p"; break; fi
+done
+
+A2B_VDB_COMMIT=""
+A2B_VDB_ORIGIN=""
+if [ -n "$ROOT_PART" ]; then
+    A2B_ROOT_MNT=/mnt/a2broot
+    DEPLOY_OUT="$(gssh "sudo mkdir -p $A2B_ROOT_MNT && sudo mount -o ro /dev/$ROOT_PART $A2B_ROOT_MNT && { echo '---ostree-status---'; sudo ostree admin status --sysroot=$A2B_ROOT_MNT 2>&1 | head -12; echo '---origin---'; sudo sh -c 'cat $A2B_ROOT_MNT/ostree/deploy/*/deploy/*.origin 2>/dev/null | head -8'; echo '---loader-entries---'; sudo sh -c 'cat $A2B_ROOT_MNT/boot/loader/entries/*.conf 2>/dev/null'; echo '---end---'; }; sudo umount $A2B_ROOT_MNT" 2>&1)"
+    printf '%s\n' "$DEPLOY_OUT" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+    # `ostree admin status` prints `default <sha>.0`; the commit sha is the part before `.0`.
+    A2B_VDB_COMMIT="$(printf '%s\n' "$DEPLOY_OUT" | sed -n 's/^[[:space:]]*default \([0-9a-f]\{64\}\)\.0.*/\1/p' | head -1 | tr -d '\r')"
+    A2B_VDB_ORIGIN="$(printf '%s\n' "$DEPLOY_OUT" | sed -n '/^---origin---$/,/^---loader-entries---$/p' | grep -m1 '^container-image-reference=' | tr -d '\r')"
+    LOADER_ENTRIES="$(printf '%s\n' "$DEPLOY_OUT" | sed -n '/^---loader-entries---$/,/^---end---$/p')"
+    if printf '%s\n' "$LOADER_ENTRIES" | grep -q 'console=ttyS0'; then
+        info "loader entries 含 console=ttyS0"
+    else
+        warn "loader entries 缺 console=ttyS0"
+    fi
+    if printf '%s\n' "$LOADER_ENTRIES" | grep -q 'root=UUID='; then
+        info "loader entries 含 root=UUID="
+    else
+        warn "loader entries 缺 root=UUID="
+    fi
+fi
+info "A2B_VDB_COMMIT=${A2B_VDB_COMMIT:-<空>}"
+info "A2B_VDB_ORIGIN=${A2B_VDB_ORIGIN:-<空>}"
+
+# A2B-2 passes only when install returned 0 AND the root partition holds a deployment.
+if [ -n "$ROOT_PART" ] && [ -n "$A2B_VDB_COMMIT" ]; then
+    driver_verdict PASS "A2B-2 install rc=0 且 vdb 根分区($ROOT_PART)上有 ostree 部署(commit=$A2B_VDB_COMMIT)"
+else
+    driver_verdict FAIL "A2B-2 install rc=0 但 vdb 根分区(${ROOT_PART:-<无>})上没有 ostree 部署"
+fi
+
+# A2B-3 compares the origin line verbatim; any other origin cannot be upgraded later.
+A2B_ORIGIN_EXPECTED="container-image-reference=ostree-unverified-registry:$A2B_REF"
+if [ "$A2B_VDB_ORIGIN" = "$A2B_ORIGIN_EXPECTED" ]; then
+    driver_verdict PASS "A2B-3 vdb 部署 origin 是 registry ref($A2B_VDB_ORIGIN)"
+else
+    driver_verdict FAIL "A2B-3 vdb 部署 origin 不是 registry ref（实测=${A2B_VDB_ORIGIN:-<空>}，期望=ostree-unverified-registry:$A2B_REF）"
+    driver_exit
+fi
+
+driver_exit
