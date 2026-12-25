@@ -40,3 +40,7 @@ docs/superpowers/
 # Python 字节码(tests/mcp 的摘要器就地运行)
 __pycache__/
 *.pyc
+
+# demo 的每次运行产物(每次跑都生成,含当次 node_id / 靶场主机名等本地事实:
+# 属于测试产物,不入库)。手写的 EVIDENCE 页面照旧入库,只忽略 demo 自动生成的那份。
+tests/fleet/EVIDENCE/*-demo-fleet.md
