@@ -191,4 +191,65 @@ else
     driver_exit
 fi
 
+# ---- A2B-4 · guest1 flush + graceful poweroff + host-side disk persisted --
+say "A2B-4 · guest1 正常关机并核对宿主侧 a2-boot-vdb.qcow2 落盘"
+
+# Step 1: flush guest1 filesystems, then capture the pre-shutdown block view as evidence.
+info "A2B-4 step1 · guest1 sync 与关停前 lsblk"
+gssh "sudo sync; lsblk -o NAME,SIZE,TYPE,FSTYPE /dev/vdb" 2>&1 | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+
+# a2b_qemu_alive <pid> -- true while the qemu process exists and is not a reaped-pending zombie.
+a2b_qemu_alive() {
+    local pid="$1" st
+    kill -0 "$pid" 2>/dev/null || return 1
+    st="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
+    [ -n "$st" ] && [ "${st#Z}" = "$st" ]
+}
+
+# Step 2: ask guest1 to power off (not kill -9); force-kill only after the timeout and say so.
+info "A2B-4 step2 · guest1 内 systemctl poweroff,轮询 qemu 退出(上限 ${DRIVER_BOOT_TIMEOUT}s)"
+A2B_SHUT_PID="$DRIVER_QEMU_PID"
+gssh "sudo systemctl poweroff" >/dev/null 2>&1 || true
+A2B_SHUT_WAIT=0
+while [ "$A2B_SHUT_WAIT" -lt "$DRIVER_BOOT_TIMEOUT" ]; do
+    a2b_qemu_alive "$A2B_SHUT_PID" || break
+    sleep 2
+    A2B_SHUT_WAIT=$((A2B_SHUT_WAIT + 2))
+done
+if a2b_qemu_alive "$A2B_SHUT_PID"; then
+    warn "A2B-4 强杀: guest1 在 ${DRIVER_BOOT_TIMEOUT}s 内未自行关机,driver_cleanup 强杀 qemu(可能丢脏页,后续 A2B-4 落盘证据要打折)"
+    driver_cleanup
+else
+    wait "$A2B_SHUT_PID" 2>/dev/null || true
+    info "A2B-4 guest1 正常关机,qemu 在 ${A2B_SHUT_WAIT}s 内退出(pid=$A2B_SHUT_PID)"
+fi
+# Cleared so driver_exit's cleanup does not report a second kill on an already-dead pid.
+DRIVER_QEMU_PID=""
+
+# Step 3: assert the host-side target disk really persisted (verdict A2B-4).
+A2B_VDB_MIN_BYTES=$((1024 * 1024 * 1024))
+A2B_VDB_SIZE=0
+[ -f "$A2B_VDB" ] && A2B_VDB_SIZE="$(stat -c %s "$A2B_VDB" 2>/dev/null || echo 0)"
+ls -l "$A2B_VDB" 2>&1 | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+A2B_INFO_ERR_FILE="$DRIVER_WORK/a2b-qemu-img-info.err"
+A2B_QEMU_INFO="$(qemu-img info "$A2B_VDB" 2>"$A2B_INFO_ERR_FILE")"
+A2B_QEMU_INFO_RC=$?
+A2B_QEMU_INFO_ERR="$(cat "$A2B_INFO_ERR_FILE" 2>/dev/null)"
+rm -f "$A2B_INFO_ERR_FILE"
+printf '%s\n' "$A2B_QEMU_INFO" | head -5 | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+[ -n "$A2B_QEMU_INFO_ERR" ] && printf '%s\n' "$A2B_QEMU_INFO_ERR" | sed 's/^/      [stderr] /' | tee -a "$DRIVER_LOG"
+info "A2B-4 实测字节数: $A2B_VDB_SIZE(下限 ${A2B_VDB_MIN_BYTES}, qemu-img info rc=${A2B_QEMU_INFO_RC})"
+if [ -f "$A2B_VDB" ] && [ "$A2B_VDB_SIZE" -gt 0 ] && [ "$A2B_QEMU_INFO_RC" -eq 0 ] \
+    && [ -z "$A2B_QEMU_INFO_ERR" ] && [ "$A2B_VDB_SIZE" -ge "$A2B_VDB_MIN_BYTES" ]; then
+    driver_verdict PASS "A2B-4 宿主侧盘已落盘 ($A2B_VDB 实测 $A2B_VDB_SIZE 字节, qemu-img info 无错误)"
+else
+    driver_verdict FAIL "A2B-4 宿主侧盘落盘不成立 (存在=$([ -f "$A2B_VDB" ] && echo yes || echo no), 实测字节=$A2B_VDB_SIZE, 下限=$A2B_VDB_MIN_BYTES, qemu-img rc=$A2B_QEMU_INFO_RC, qemu-img stderr=${A2B_QEMU_INFO_ERR:-<空>})"
+fi
+
+# Step 4: record the final Task 1 variable values for Task 3/4 verbatim comparison.
+say "A2B-4 step4 · Task 1 变量最终值"
+info "A2B_VDB_COMMIT=${A2B_VDB_COMMIT:-<空>}"
+info "A2B_VDB_ORIGIN=${A2B_VDB_ORIGIN:-<空>}"
+info "A2B_REF=$A2B_REF"
+
 driver_exit
