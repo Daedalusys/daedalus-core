@@ -15,26 +15,89 @@
 set -uo pipefail
 # Whole-leg wall clock, logged on exit so CI can budget this probe against its job timeout.
 A2B_T0="$(date +%s)"
+A2B_EXIT_LOGGED=0
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export VERIFY_WORK="${VERIFY_WORK:-/tmp/daedalus-probe-suite}"
+export DRIVER_LOG="$VERIFY_WORK/probe-a2-boot.log"
+
+# a2b_log_elapsed -- print and append the leg's elapsed seconds on every exit path.
+# Installed before anything can exit, so an early failure still leaves a duration behind.
+# The append is failure-tolerant: the first exits run before the work dir exists.
+# The subshell guard keeps a command substitution from logging the leg as finished early.
+a2b_log_elapsed() {
+    local rc=$?
+    [ "${BASH_SUBSHELL:-0}" -eq 0 ] || return 0
+    local dt=$(( $(date +%s) - A2B_T0 ))
+    # Guest2's qemu is not the driver's child: reclaim it here or it keeps 8 GiB of memory
+    # and port 2224 busy for the next leg on the shared CI runner.
+    if [ -n "${A2B_QEMU_PID:-}" ] && kill -0 "$A2B_QEMU_PID" 2>/dev/null; then
+        kill "$A2B_QEMU_PID" 2>/dev/null || true
+        sleep 1
+        kill -9 "$A2B_QEMU_PID" 2>/dev/null || true
+    fi
+    # The exit status belongs to the evidence: a leg that died before a2b_exit still records it.
+    [ "${A2B_EXIT_LOGGED:-0}" = "1" ] || \
+        printf 'EXIT=%s\n' "$rc" 2>/dev/null >>"$DRIVER_LOG" || true
+    printf '\nA2B_ELAPSED_SECONDS=%s\n' "$dt"
+    # stderr is redirected first: on the earliest exits the work dir does not exist yet and
+    # the append must fail silently instead of printing a shell error.
+    printf '\nA2B_ELAPSED_SECONDS=%s\n' "$dt" 2>/dev/null >>"$DRIVER_LOG" || true
+}
+trap a2b_log_elapsed EXIT
+
 # Port resolution and occupancy probing come from the shared lib: a taken port must be reported
 # before qemu starts, otherwise it only surfaces as "waiting for SSH timed out".
 # shellcheck source=lib/ssh-port.sh
 source "$HERE/lib/ssh-port.sh"
 VERIFY_SSH_PORT="$(ssh_port_resolve 2223)" || exit 2
 export VERIFY_SSH_PORT
-export VERIFY_WORK="${VERIFY_WORK:-/tmp/daedalus-probe-suite}"
-export DRIVER_LOG="$VERIFY_WORK/probe-a2-boot.log"
 # shellcheck source=lib/guest-driver.sh
 source "$HERE/lib/guest-driver.sh"
 
+# a2b_exit -- archive the verdict roll-up and the exit code, then leave with that code.
+# driver_exit prints the roll-up to stdout only; capturing it here puts the verdict line
+# and the exit status into the driver log, so the archived evidence carries both halves.
+a2b_exit() {
+    local tmp rc
+    tmp="$(mktemp)"
+    ( driver_exit ) >"$tmp" 2>&1
+    rc=$?
+    cat "$tmp"
+    cat "$tmp" 2>/dev/null >>"$DRIVER_LOG" || true
+    printf 'EXIT=%s\n' "$rc" 2>/dev/null >>"$DRIVER_LOG" || true
+    A2B_EXIT_LOGGED=1
+    rm -f "$tmp"
+    exit "$rc"
+}
+
+# ---- A2B-0 · environment collection (host) -----------------------------------
+# The evidence file quotes these numbers, so they must be taken from the log of THIS run.
+say "A2B-0 · 环境采集(宿主)"
+{
+    echo "--- uname -a ---"; uname -a
+    echo "--- hostname ---"; hostname
+    echo "--- nproc ---"; nproc
+    echo "--- free -h ---"; free -h
+    echo "--- qemu-system-x86_64 --version ---"; qemu-system-x86_64 --version 2>&1 | head -2
+    echo "--- podman version (host) ---"; podman version 2>&1
+    echo "--- bootc --version (host) ---"
+    if command -v bootc >/dev/null 2>&1; then bootc --version 2>&1; else echo "n/a(宿主无 bootc)"; fi
+} 2>&1 | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+
 driver_init
 
-# a2b_log_elapsed -- print and append the leg's elapsed seconds, even when a verdict path exits early.
-a2b_log_elapsed() {
-    local dt=$(( $(date +%s) - A2B_T0 ))
-    printf '\nA2B_ELAPSED_SECONDS=%s\n' "$dt" | tee -a "$DRIVER_LOG"
-}
-trap a2b_log_elapsed EXIT
+# ---- A2B-0 · images under test ----------------------------------------------
+# The source image and the derived verify image are what the guest actually ran;
+# their ids and digests are recorded from the local store, never from memory.
+say "A2B-0 · 环境采集(被测镜像)"
+{
+    echo "--- source image ($DRIVER_IMAGE) ---"
+    podman image inspect "$DRIVER_IMAGE" --format 'Id={{.Id}} Digest={{.Digest}} RepoDigests={{.RepoDigests}}' 2>&1 \
+        || echo "n/a(本地没有这个 ref)"
+    echo "--- derived verify image ($DRIVER_IMAGE_BASE) ---"
+    podman image inspect "$DRIVER_IMAGE_BASE" --format 'Id={{.Id}} Digest={{.Digest}}' 2>&1 \
+        || echo "n/a(本地没有这个 ref)"
+} 2>&1 | sed 's/^/      /' | tee -a "$DRIVER_LOG"
 
 # ---- constants and target disk ---------------------------------------------
 # The single ref string shared by the install source (guest1) and the later guest2 push: upgrade
@@ -95,9 +158,16 @@ guest_a2b_registry_up() {
     [ -n "$img" ] || { warn "guest1 内拿不到 registry 镜像(候选: ${A2B_REG_CANDIDATES[*]})"; return 1; }
     A2B_REG_IMAGE="$img"
     gssh "sudo podman rm -f $A2B_REG_NAME >/dev/null 2>&1; sudo podman run -d --name $A2B_REG_NAME -p $A2B_REG_PORT:$A2B_REG_PORT -v $A2B_REG_VOL:/var/lib/registry '$img'" >/dev/null 2>&1 || return 1
-    local i=0
+    local i=0 probe_out="" probe_rc=1
     while [ "$i" -lt 90 ]; do
-        gssh "sudo podman exec $A2B_REG_NAME wget -q -O- http://127.0.0.1:$A2B_REG_PORT/v2/" >/dev/null 2>&1 && return 0
+        # The readiness probe's own answer is the evidence that the registry replied,
+        # so body and exit code are archived instead of being discarded.
+        probe_out="$(gssh "sudo podman exec $A2B_REG_NAME wget -q -O- http://127.0.0.1:$A2B_REG_PORT/v2/ 2>&1")"
+        probe_rc=$?
+        if [ "$probe_rc" -eq 0 ]; then
+            printf '      [registry /v2/ 探测] wget 退出码=%s 响应体=%s\n' "$probe_rc" "$(printf '%s' "$probe_out" | tr -d '\r' | head -c 200)" | tee -a "$DRIVER_LOG"
+            return 0
+        fi
         sleep 2; i=$((i+2))
     done
     return 1
@@ -112,7 +182,7 @@ if guest_a2b_registry_up \
     driver_verdict PASS "A2B-1 guest1 内 registry 就绪 (127.0.0.1:5000)"
 else
     driver_verdict FAIL "A2B-1 guest1 内 registry 未就绪 (127.0.0.1:5000)"
-    driver_exit
+    a2b_exit
 fi
 
 # ---- A2B-1b · push source image to $A2B_REF, pull it back locally -----------
@@ -121,7 +191,7 @@ SRC_TAR="$DRIVER_WORK/a2b-source.tar"
 driver_oci_archive "$DRIVER_IMAGE_BASE" "$SRC_TAR"
 if ! gssh_scp "$SRC_TAR" /home/verify/a2b-source.tar; then
     driver_verdict FAIL "A2B-1b 源镜像归档送进 guest1 失败"
-    driver_exit
+    a2b_exit
 fi
 # The guest root disk is only 8.4G: drop the archive right after load (same as the A2 probe).
 # The local registry is http on loopback, so both push and pull need --tls-verify=false.
@@ -132,19 +202,28 @@ if printf '%s\n' "$A2B_LOCAL_REFS" | grep -qxF "$A2B_REF"; then
     driver_verdict PASS "A2B-1b 本地已回读到 $A2B_REF"
 else
     driver_verdict FAIL "A2B-1b 本地没有 $A2B_REF 这个 ref"
-    driver_exit
+    a2b_exit
 fi
 
 # ---- A2B-2 · bootc install to-disk against /dev/vdb -----------------------
 say "A2B-2 · bootc install to-disk /dev/vdb"
 # Run bootc inside the image being installed (the shape bootc's --help demands).
 INST_OUT="$(gssh "sudo timeout 1500 podman run --rm --privileged --pid=host --security-opt label=disable -v /var/lib/containers/storage:/var/lib/containers/storage --entrypoint /usr/bin/bootc '$A2B_REF' install to-disk --wipe /dev/vdb 2>&1; echo RC=\$?" 2>&1)"
-printf '%s\n' "$INST_OUT" | tail -25 | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+# The whole install output is archived: a truncated tail cannot show where a failing
+# install stopped. Only a very long output is shortened, and then the cut is marked.
+A2B_INST_LINES="$(printf '%s\n' "$INST_OUT" | wc -l | tr -d ' ')"
+if [ "${A2B_INST_LINES:-0}" -gt 200 ]; then
+    printf '%s\n' "$INST_OUT" | head -150 | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+    printf '      …(截断:共 %s 行,省略中段)…\n' "$A2B_INST_LINES" | tee -a "$DRIVER_LOG"
+    printf '%s\n' "$INST_OUT" | tail -40 | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+else
+    printf '%s\n' "$INST_OUT" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
+fi
 INS_RC="$(printf '%s\n' "$INST_OUT" | sed -n 's/^RC=//p' | tail -1 | tr -d '\r')"
 info "install rc=${INS_RC:-?}"
 if [ "${INS_RC:-1}" != "0" ]; then
     driver_verdict FAIL "A2B-2 install rc=${INS_RC:-?}"
-    driver_exit
+    a2b_exit
 fi
 
 # ---- locate vdb root partition, read back deployment commit and origin -----
@@ -197,7 +276,7 @@ if [ "$A2B_VDB_ORIGIN" = "$A2B_ORIGIN_EXPECTED" ]; then
     driver_verdict PASS "A2B-3 vdb 部署 origin 是 registry ref($A2B_VDB_ORIGIN)"
 else
     driver_verdict FAIL "A2B-3 vdb 部署 origin 不是 registry ref（实测=${A2B_VDB_ORIGIN:-<空>}，期望=ostree-unverified-registry:$A2B_REF）"
-    driver_exit
+    a2b_exit
 fi
 
 # ---- A2B-4 · guest1 flush + graceful poweroff + host-side disk persisted --
@@ -261,307 +340,7 @@ info "A2B_VDB_COMMIT=${A2B_VDB_COMMIT:-<空>}"
 info "A2B_VDB_ORIGIN=${A2B_VDB_ORIGIN:-<空>}"
 info "A2B_REF=$A2B_REF"
 
-# ---- A2B-5 · guest2 boots the installed vdb disk (serial login:) ----------
-say "A2B-5 · 第二个 qemu 引导 a2-boot-vdb.qcow2（串口等 login:）"
-# VERIFY_SSH_PORT already holds guest1's resolved port; clear it for this call so
-# ssh_port_resolve returns the guest2 default 2224 instead of guest1's port.
-A2B_PORT2="$(VERIFY_SSH_PORT= ssh_port_resolve 2224)" || exit 2
-ssh_port_guard "$A2B_PORT2" || exit 3
-info "guest2 SSH 端口: $A2B_PORT2"
-A2B_SERIAL2="$DRIVER_WORK/a2-boot-serial.log"
-: > "$A2B_SERIAL2"
-
-# a2b_wait_login <serial> <seconds> -- wait until the serial log prints login:
-# (case-insensitive); stop early on kernel panic or a dead qemu process.
-a2b_wait_login() {
-    local serial="$1" timeout="$2" t=0
-    while [ "$t" -lt "$timeout" ]; do
-        grep -qiE "login:" "$serial" 2>/dev/null && return 0
-        grep -qiE "Kernel panic" "$serial" 2>/dev/null && return 1
-        a2b_qemu_alive "$A2B_QEMU_PID" || return 1
-        sleep 3
-        t=$((t + 3))
-    done
-    grep -qiE "login:" "$serial" 2>/dev/null
-}
-
-# a2b_qemu_stop -- stop guest2's qemu and wait for exit so the hostfwd port is free.
-a2b_qemu_stop() {
-    [ -n "${A2B_QEMU_PID:-}" ] || return 0
-    kill "$A2B_QEMU_PID" 2>/dev/null || true
-    sleep 1
-    kill -9 "$A2B_QEMU_PID" 2>/dev/null || true
-    wait "$A2B_QEMU_PID" 2>/dev/null || true
-    A2B_QEMU_PID=""
-}
-
-# json_get <json> <dotted-path> -- fetch one string field from JSON; empty string when absent.
-# No jq: not guaranteed in the guest; python3 ships with the AlmaLinux base image, and without it we fall back to grep.
-json_get() {
-    local json="$1" path="$2" val=""
-    if printf '%s' "$json" | grep -q '{'; then
-        val="$(printf '%s' "$json" | python3 -c '
-import json,sys
-d=json.load(sys.stdin)
-for k in sys.argv[1].split("."):
-    d=(d or {}).get(k) if isinstance(d,dict) else None
-print(d if isinstance(d,str) else "")' "$path" 2>/dev/null)"
-    fi
-    [ -n "$val" ] || val="$(printf '%s' "$json" | sed -n "s/.*\"${path##*.}\": *\"\([^\"]*\)\".*/\1/p" | head -1)"
-    printf '%s' "$val"
-}
-
-# SeaBIOS path: a single vdb drive; snapshot=on keeps guest2 writes off the host file.
-# No -no-reboot: Task 4 reboots inside guest2 and the overlay must survive that reboot.
-qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m "$DRIVER_MEM" -smp 2 \
-    -nographic -boot c \
-    -drive file="$A2B_VDB",if=virtio,format=qcow2,snapshot=on \
-    -netdev user,id=net0,hostfwd=tcp::$A2B_PORT2-:22 -device virtio-net,netdev=net0 \
-    </dev/null >"$A2B_SERIAL2" 2>&1 &
-A2B_QEMU_PID=$!
-info "guest2 qemu pid=$A2B_QEMU_PID（SeaBIOS）,串口 → $A2B_SERIAL2"
-
-A2B_FIRMWARE=""
-if a2b_wait_login "$A2B_SERIAL2" "$DRIVER_BOOT_TIMEOUT"; then
-    A2B_FIRMWARE="SeaBIOS"
-    ok "SeaBIOS 路径引导到 login:"
-else
-    info "SeaBIOS 路径 ${DRIVER_BOOT_TIMEOUT}s 内未出现 login:,串口尾部 30 行:"
-    tail -30 "$A2B_SERIAL2" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
-fi
-
-# ---- A2B-5 OVMF fallback (only when A2B-5 failed and OVMF is installed) ----
-A2B_OVMF_CODE=/usr/share/edk2/ovmf/OVMF_CODE.fd
-A2B_OVMF_VARS=/usr/share/edk2/ovmf/OVMF_VARS.fd
-if [ -z "$A2B_FIRMWARE" ]; then
-    if [ ! -f "$A2B_OVMF_CODE" ]; then
-        info "OVMF 不存在，SeaBIOS 单路径"
-    else
-        info "SeaBIOS 未引导成功,切 OVMF 候选($A2B_OVMF_CODE)"
-        # Keep the SeaBIOS serial tail as evidence: the OVMF retry reuses A2B_SERIAL2.
-        cp -f "$A2B_SERIAL2" "$DRIVER_WORK/a2-boot-serial-seabios.log" 2>/dev/null || true
-        a2b_qemu_stop
-        if [ ! -f "$DRIVER_WORK/OVMF_VARS.fd" ]; then
-            cp "$A2B_OVMF_VARS" "$DRIVER_WORK/OVMF_VARS.fd" 2>>"$DRIVER_LOG" || true
-        fi
-        if [ -f "$DRIVER_WORK/OVMF_VARS.fd" ]; then
-            : > "$A2B_SERIAL2"
-            qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m "$DRIVER_MEM" -smp 2 \
-                -nographic -boot c \
-                -drive if=pflash,format=raw,unit=0,readonly=on,file="$A2B_OVMF_CODE" \
-                -drive if=pflash,format=raw,unit=1,file="$DRIVER_WORK/OVMF_VARS.fd" \
-                -drive file="$A2B_VDB",if=virtio,format=qcow2,snapshot=on \
-                -netdev user,id=net0,hostfwd=tcp::$A2B_PORT2-:22 -device virtio-net,netdev=net0 \
-                </dev/null >"$A2B_SERIAL2" 2>&1 &
-            A2B_QEMU_PID=$!
-            info "guest2 qemu pid=$A2B_QEMU_PID（OVMF）,串口 → $A2B_SERIAL2"
-            if a2b_wait_login "$A2B_SERIAL2" "$DRIVER_BOOT_TIMEOUT"; then
-                A2B_FIRMWARE="OVMF"
-                ok "OVMF 路径引导到 login:"
-            else
-                info "OVMF 路径 ${DRIVER_BOOT_TIMEOUT}s 内未出现 login:,串口尾部 30 行:"
-                tail -30 "$A2B_SERIAL2" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
-                info "SeaBIOS 路径串口尾部 30 行:"
-                tail -30 "$DRIVER_WORK/a2-boot-serial-seabios.log" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
-            fi
-        else
-            warn "OVMF_VARS.fd 复制失败($A2B_OVMF_VARS),OVMF 路径未启动"
-        fi
-    fi
-fi
-
-if [ -n "$A2B_FIRMWARE" ]; then
-    driver_verdict PASS "A2B-5 vdb 盘引导到 login:（固件=$A2B_FIRMWARE）"
-else
-    driver_verdict FAIL "A2B-5 vdb 盘未引导到 login:（串口尾部见上）"
-fi
-
-# ---- A2B-6 · SSH into guest2 and compare booted deployment -----------------
-say "A2B-6 · SSH 进 guest2 并比对 booted 部署 commit 与 origin"
-export SSH_ASKPASS="$DRIVER_WORK/askpass.sh" SSH_ASKPASS_REQUIRE=force DISPLAY=:0
-A2B_SSH_OPTS=(-p "$A2B_PORT2" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-              -o ConnectTimeout=8 -o LogLevel=ERROR -o PreferredAuthentications=password -o PubkeyAuthentication=no)
-a2b_ssh() { ssh "${A2B_SSH_OPTS[@]}" "${DRIVER_USER}@127.0.0.1" "$@" </dev/null; }
-a2b_scp() { scp -P "$A2B_PORT2" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-                "$1" "${DRIVER_USER}@127.0.0.1:$2"; }
-
-A2B_BOOTED_BEFORE=""
-A2B_SSH_OK=0
-A2B_SSH_WAIT=0
-while [ "$A2B_SSH_WAIT" -lt "$DRIVER_BOOT_TIMEOUT" ]; do
-    if a2b_ssh true >/dev/null 2>&1; then A2B_SSH_OK=1; break; fi
-    a2b_qemu_alive "$A2B_QEMU_PID" || break
-    sleep 3
-    A2B_SSH_WAIT=$((A2B_SSH_WAIT + 3))
-done
-if [ "$A2B_SSH_OK" -ne 1 ]; then
-    driver_verdict FAIL "A2B-6 guest2 SSH 不可达"
-else
-    info "guest2 SSH 可达(等待 ${A2B_SSH_WAIT}s)"
-    A2B_BOOTED_OUT="$(a2b_ssh "sudo ostree admin status --sysroot=/sysroot 2>/dev/null | head -6; echo '---origin---'; sudo cat /sysroot/ostree/deploy/*/deploy/*.origin 2>/dev/null | head -4" 2>&1)"
-    printf '%s\n' "$A2B_BOOTED_OUT" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
-    A2B_G2_COMMIT="$(printf '%s\n' "$A2B_BOOTED_OUT" | sed -n 's/^[[:space:]]*default \([0-9a-f]\{64\}\)\.0.*/\1/p' | head -1 | tr -d '\r')"
-    A2B_G2_ORIGIN="$(printf '%s\n' "$A2B_BOOTED_OUT" | sed -n '/^---origin---$/,$p' | grep -m1 '^container-image-reference=' | tr -d '\r')"
-    A2B_STATUS_JSON="$(a2b_ssh "sudo bootc status --format json 2>/dev/null" 2>&1)"
-    A2B_BOOTED_BEFORE="$(json_get "$A2B_STATUS_JSON" "status.booted.image.imageDigest")"
-    info "guest2 booted commit=${A2B_G2_COMMIT:-<空>} 期望=${A2B_VDB_COMMIT:-<空>}"
-    info "guest2 booted origin=${A2B_G2_ORIGIN:-<空>} 期望=${A2B_VDB_ORIGIN:-<空>}"
-    info "A2B_BOOTED_BEFORE=${A2B_BOOTED_BEFORE:-<空>}"
-    if [ -n "$A2B_VDB_COMMIT" ] && [ "$A2B_G2_COMMIT" = "$A2B_VDB_COMMIT" ] \
-        && [ -n "$A2B_VDB_ORIGIN" ] && [ "$A2B_G2_ORIGIN" = "$A2B_VDB_ORIGIN" ]; then
-        driver_verdict PASS "A2B-6 guest2 booted 部署与 vdb 部署一致（commit=$A2B_G2_COMMIT）"
-    else
-        driver_verdict FAIL "A2B-6 guest2 booted 部署与 vdb 部署不一致（commit=${A2B_G2_COMMIT:-<空>} 期望=${A2B_VDB_COMMIT:-<空>}）"
-    fi
-fi
-
-# ---- A2B-7/8/9 · bootc upgrade on guest2 -----------------------------------
-# guest2 was booted from the installed disk, so its root podman storage has neither the base
-# image nor the registry image. Ship both from the host the same way guest1 got them.
-say "A2B-7 前置 · guest2 内本地 registry（同地址 127.0.0.1:$A2B_REG_PORT）"
-A2B2_REG_NAME=a2b2-registry
-A2B2_REG_VOL=a2b2-registry-data
-
-# a2b2_registry_up -- start a local registry inside guest2 on port 5000; returns 1 on failure.
-a2b2_registry_up() {
-    local img="" c regtar
-    for c in "${A2B_REG_CANDIDATES[@]}"; do
-        a2b_ssh "sudo podman image exists '$c'" >/dev/null 2>&1 && { img="$c"; break; }
-    done
-    if [ -z "$img" ]; then
-        for c in "${A2B_REG_CANDIDATES[@]}"; do
-            regtar="$DRIVER_WORK/a2b-registry-$(printf '%s' "$c" | tr '/:' '__').tar"
-            if [ ! -s "$regtar" ]; then
-                podman image exists "$c" >/dev/null 2>&1 || \
-                    net_retry "$NET_PULL_TIMEOUT" "$NET_PULL_ATTEMPTS" \
-                        podman pull --retry 3 --retry-delay 5s "$c" >>"$DRIVER_LOG" 2>&1 || continue
-                rm -f "$regtar.part"
-                net_retry "$NET_SAVE_TIMEOUT" "$NET_SAVE_ATTEMPTS" \
-                    podman save --format oci-archive -o "$regtar.part" "$c" >>"$DRIVER_LOG" 2>&1 || continue
-                mv -f "$regtar.part" "$regtar"
-            fi
-            a2b_scp "$regtar" /home/verify/a2b2-registry.tar >>"$DRIVER_LOG" 2>&1 || continue
-            a2b_ssh "sudo podman load -i /home/verify/a2b2-registry.tar; sudo rm -f /home/verify/a2b2-registry.tar" >/dev/null 2>&1 || continue
-            a2b_ssh "sudo podman image exists '$c'" >/dev/null 2>&1 && { img="$c"; break; }
-        done
-    fi
-    [ -n "$img" ] || { warn "guest2 内拿不到 registry 镜像(候选: ${A2B_REG_CANDIDATES[*]})"; return 1; }
-    a2b_ssh "sudo podman rm -f $A2B2_REG_NAME >/dev/null 2>&1; sudo podman run -d --name $A2B2_REG_NAME -p $A2B_REG_PORT:$A2B_REG_PORT -v $A2B2_REG_VOL:/var/lib/registry '$img'" >/dev/null 2>&1 || return 1
-    local i=0
-    while [ "$i" -lt 90 ]; do
-        a2b_ssh "sudo podman exec $A2B2_REG_NAME wget -q -O- http://127.0.0.1:$A2B_REG_PORT/v2/" >/dev/null 2>&1 && return 0
-        sleep 2; i=$((i+2))
-    done
-    return 1
-}
-
-if a2b2_registry_up \
-    && a2b_ssh "sudo mkdir -p /etc/containers/registries.conf.d && printf '[[registry]]\nlocation = \"127.0.0.1:$A2B_REG_PORT\"\ninsecure = true\n' | sudo tee /etc/containers/registries.conf.d/999-a2-boot.conf >/dev/null" >/dev/null 2>&1; then
-    a2b_ssh "cat /etc/containers/registries.conf.d/999-a2-boot.conf" 2>&1 | sed 's/^/      /' | tee -a "$DRIVER_LOG"
-    ok "guest2 本地 registry 就绪(127.0.0.1:$A2B_REG_PORT)"
-else
-    driver_verdict FAIL "A2B-7 前置不成立: guest2 内 registry 或 registries.conf 未就绪(127.0.0.1:$A2B_REG_PORT)"
-    a2b_qemu_stop
-    driver_exit
-fi
-
-say "A2B-7/8/9 前置 · 基底镜像进 guest2，派生新 digest 推到 $A2B_REF"
-if [ ! -s "$SRC_TAR" ]; then driver_oci_archive "$DRIVER_IMAGE_BASE" "$SRC_TAR"; fi
-if ! a2b_scp "$SRC_TAR" /home/verify/a2b-source.tar >>"$DRIVER_LOG" 2>&1; then
-    driver_verdict FAIL "A2B-7 前置不成立: 源镜像归档送进 guest2 失败"
-    a2b_qemu_stop
-    driver_exit
-fi
-A2B_G2_LOAD="$(a2b_ssh "sudo podman load -i /home/verify/a2b-source.tar 2>&1; sudo rm -f /home/verify/a2b-source.tar" 2>&1)"
-printf '%s\n' "$A2B_G2_LOAD" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
-# The registry image from Step 1 is also in podman images; exclude it so the base ref is read verbatim.
-A2B_G2_BASE="$(a2b_ssh "sudo podman images --format '{{.Repository}}:{{.Tag}}' | grep -v '<none>' | grep -v 'registry' | head -1" 2>&1 | tr -d '\r')"
-info "guest2 本地 base 镜像: ${A2B_G2_BASE:-<空>}"
-if [ -z "$A2B_G2_BASE" ] || ! printf '%s' "$A2B_G2_LOAD" | grep -q 'Loaded image'; then
-    driver_verdict FAIL "A2B-7 前置不成立: 源镜像 load 进 guest2 失败(base=${A2B_G2_BASE:-<空>})"
-    a2b_qemu_stop
-    driver_exit
-fi
-STAMP="$(date +%s)"
-A2B_BUILD_OUT="$(a2b_ssh "printf 'FROM %s\nLABEL daedalus.a2=\"bump=%s\"\nRUN printf %%s %s > /etc/daedalus-a2-bump\n' '$A2B_G2_BASE' '$STAMP' '$STAMP' > /tmp/a2b-bump.Containerfile \
-  && sudo podman build --security-opt label=disable -t '$A2B_REF' -f /tmp/a2b-bump.Containerfile /tmp 2>&1 | tail -4 \
-  && sudo podman push --tls-verify=false '$A2B_REF' 2>&1 | tail -3" 2>&1)"
-printf '%s\n' "$A2B_BUILD_OUT" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
-
-# ---- A2B-7 · bootc upgrade --check on guest2 -------------------------------
-say "A2B-7 · guest2 bootc upgrade --check"
-A2B_CHK="$(a2b_ssh "sudo timeout 300 bootc upgrade --check 2>&1; echo RC=\$?" 2>&1)"
-printf '%s\n' "$A2B_CHK" | sed 's/^/      /' | tee -a "$DRIVER_LOG"
-A2B_CHK_RC="$(printf '%s\n' "$A2B_CHK" | sed -n 's/^RC=//p' | tail -1 | tr -d '\r')"
-if [ "${A2B_CHK_RC:-1}" = "0" ] && ! printf '%s' "$A2B_CHK" | grep -qiE 'no updates? available|up to date|already (up to date|current)'; then
-    driver_verdict PASS "A2B-7 guest2 bootc upgrade --check 报有更新(rc=$A2B_CHK_RC)"
-else
-    driver_verdict FAIL "A2B-7 guest2 bootc upgrade --check 没报有更新(rc=${A2B_CHK_RC:-?}): $(printf '%s\n' "$A2B_CHK" | tail -2 | tr '\n' ' ')"
-fi
-
-# ---- A2B-8 · bootc upgrade and staged digest --------------------------------
-say "A2B-8 · guest2 bootc upgrade 并读 staged digest"
-A2B_PRE_STATUS="$(a2b_ssh 'sudo bootc status --format json 2>/dev/null' 2>&1)"
-A2B_PRE_DIG="$(json_get "$A2B_PRE_STATUS" 'status.booted.image.imageDigest')"
-info "upgrade 前 booted digest=${A2B_PRE_DIG:-<空>}（A2B-6 记的=${A2B_BOOTED_BEFORE:-<空>}）"
-if [ -n "$A2B_PRE_DIG" ] && [ -n "$A2B_BOOTED_BEFORE" ] && [ "$A2B_PRE_DIG" != "$A2B_BOOTED_BEFORE" ]; then
-    warn "guest2 booted digest 与 A2B-6 记录不同（可能重启过）"
-fi
-A2B_UP="$(a2b_ssh "sudo timeout 1500 bootc upgrade 2>&1; echo RC=\$?" 2>&1)"
-printf '%s\n' "$A2B_UP" | tail -12 | sed 's/^/      /' | tee -a "$DRIVER_LOG"
-A2B_UP_RC="$(printf '%s\n' "$A2B_UP" | sed -n 's/^RC=//p' | tail -1 | tr -d '\r')"
-A2B_STATUS_AFTER="$(a2b_ssh 'sudo bootc status --format json 2>/dev/null' 2>&1)"
-A2B_DIG_STAGED="$(json_get "$A2B_STATUS_AFTER" 'status.staged.image.imageDigest')"
-info "A2B-8 upgrade rc=${A2B_UP_RC:-?} staged digest=${A2B_DIG_STAGED:-<空>}"
-if [ "${A2B_UP_RC:-1}" = "0" ] && [ -n "$A2B_DIG_STAGED" ]; then
-    driver_verdict PASS "A2B-8 guest2 bootc upgrade rc=0 且 staged digest=$A2B_DIG_STAGED"
-else
-    driver_verdict FAIL "A2B-8 guest2 bootc upgrade 未成功(rc=${A2B_UP_RC:-?},staged digest=${A2B_DIG_STAGED:-<空>})"
-fi
-
-# ---- A2B-9 · reboot and compare booted digest / ref / marker ---------------
-say "A2B-9 · guest2 reboot 后比对 booted digest / ref / marker"
-# a2b_reboot_and_wait <old boot_id> <seconds> -- same qemu process (no -no-reboot): wait for
-# SSH to return and the boot_id to change; prints the new boot_id.
-a2b_reboot_and_wait() {
-    local old="$1" timeout="$2" t=0 b
-    while [ "$t" -lt "$timeout" ]; do
-        if a2b_ssh true >/dev/null 2>&1; then
-            b="$(a2b_ssh 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null | tr -d '\r')"
-            [ -n "$b" ] && [ "$b" != "$old" ] && { printf '%s' "$b"; return 0; }
-        fi
-        a2b_qemu_alive "$A2B_QEMU_PID" || return 1
-        sleep 3; t=$((t + 3))
-    done
-    return 1
-}
-
-A2B_OLD_BOOT="$(a2b_ssh 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null | tr -d '\r')"
-a2b_ssh "sudo systemctl reboot" >/dev/null 2>&1 || true
-A2B_NEW_BOOT="$(a2b_reboot_and_wait "$A2B_OLD_BOOT" "$DRIVER_BOOT_TIMEOUT" || true)"
-info "guest2 重启前 boot_id=${A2B_OLD_BOOT:-<空>} 重启后=${A2B_NEW_BOOT:-<超时>}"
-A2B_STATUS_FINAL="$(a2b_ssh 'sudo bootc status --format json 2>/dev/null' 2>&1)"
-A2B_DIG_FINAL="$(json_get "$A2B_STATUS_FINAL" 'status.booted.image.imageDigest')"
-A2B_REF_FINAL="$(json_get "$A2B_STATUS_FINAL" 'status.booted.image.image')"
-A2B_BUMP_LIVE="$(a2b_ssh 'cat /etc/daedalus-a2-bump 2>/dev/null' 2>&1 | tr -d '\r\n')"
-# 1.16.13 sometimes leaves status.booted.image.image on the old ref; the deployment .origin
-# carries the real container-image-reference and is the fallback check for the same ref.
-A2B_ORIGIN_FINAL="$(a2b_ssh "sudo cat /sysroot/ostree/deploy/*/deploy/*.origin 2>/dev/null | grep -m1 '^container-image-reference='" 2>&1 | tr -d '\r\n')"
-info "重启后 booted digest=${A2B_DIG_FINAL:-<空>} ref=${A2B_REF_FINAL:-<空>} marker=${A2B_BUMP_LIVE:-<空>}"
-info "重启后 origin=${A2B_ORIGIN_FINAL:-<空>}"
-A2B_REF_OK=0
-if [ "${A2B_REF_FINAL%%@*}" = "$A2B_REF" ] \
-    || [ "$A2B_ORIGIN_FINAL" = "container-image-reference=ostree-unverified-registry:$A2B_REF" ]; then
-    A2B_REF_OK=1
-fi
-if [ -n "$A2B_DIG_FINAL" ] && [ "$A2B_DIG_FINAL" != "$A2B_BOOTED_BEFORE" ] \
-    && [ "$A2B_REF_OK" = "1" ] && [ "$A2B_BUMP_LIVE" = "$STAMP" ]; then
-    driver_verdict PASS "A2B-9 重启后 booted digest ${A2B_BOOTED_BEFORE:-?} → $A2B_DIG_FINAL, ref=$A2B_REF, marker=$A2B_BUMP_LIVE"
-else
-    driver_verdict FAIL "A2B-9 重启后不满足三条(digest=${A2B_DIG_FINAL:-<空>} 期望非空且≠${A2B_BOOTED_BEFORE:-<空>}, ref=${A2B_REF_FINAL:-<空>} origin=${A2B_ORIGIN_FINAL:-<空>} 期望=$A2B_REF, marker=${A2B_BUMP_LIVE:-<空>} 期望=$STAMP)"
-fi
-
-# ---- guest2 teardown -------------------------------------------------------
-say "guest2 收尾 · 关 qemu"
-a2b_qemu_stop
-driver_exit
+# ---- guest2: boot the installed disk, then upgrade on it ----------------------
+# The guest2 half lives in its own file so the leg stays under the 600-line shell gate.
+# shellcheck source=lib/a2b-guest2.sh
+source "$HERE/lib/a2b-guest2.sh"
