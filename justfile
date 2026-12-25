@@ -523,6 +523,20 @@ qemu:
 integration-test args='':
     bash tests/integration/tx_service_roundtrip.sh "{{args}}"
 
+# 跨机 5 分钟 demo(core#294):一条命令把「plan submit → 各机执行 → 半路失败整批停」
+# 跑给你看;摘要取自当次运行结果,并追加到 tests/fleet/EVIDENCE/<date>-demo-fleet.md。
+#   本机腿(无 KVM / 无网络 / 非 root):  just demo-fleet --selftest
+#   真机腿(已有 KVM 靶场):               just demo-fleet --hosts \
+#       ubuntu24-a=localhost:9471 legacy-no-snapshot=localhost:9473 \
+#       debian12-a=localhost:9472 rhel9-a=localhost:9475
+demo-fleet *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root="$(cd .. && pwd)"
+    cd "$root/daedalus-core"
+    # just 不把 variadic 参数给 shebang recipe 的 "$@",只能经 {{args}} 插值透传。
+    bash tests/fleet/demo-fleet.sh {{args}}
+
 # 启用 host controller systemd unit(运行中镜像/dev 虚机场景)
 enable-controller:
     #!/usr/bin/env bash

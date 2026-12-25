@@ -1,0 +1,23 @@
+{
+  "id": "d3f40de000000001",
+  "intents": [
+    {
+      "kind": "package",
+      "target": "nginx",
+      "expected_diff": "- nginx (absent)\n+ nginx (present)\n",
+      "risk_class": "low"
+    }
+  ],
+  "machines": [
+    { "machine_id": "demo-ok", "kind": "agent", "support_level": "supported" },
+    { "machine_id": "demo-fail", "kind": "agent", "support_level": "supported" },
+    { "machine_id": "demo-pending", "kind": "agent", "support_level": "supported" }
+  ],
+  "batching": { "strategy": "count", "size": 2 },
+  "blast_radius": {
+    "count": 3,
+    "kind_breakdown": { "package": 1 },
+    "max_downtime_ns": 30000000000,
+    "max_risk": "low"
+  }
+}
