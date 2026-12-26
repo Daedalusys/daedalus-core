@@ -569,5 +569,11 @@ cmd/daedalus-host -dir "$plugdir" run-plugin daedalus.copilot -- "x"
   `YYYY-MM-DD-<主题>.md`。搬进去时必须改掉指向已删除路径的相对引用（否则变成死链）。
 - **实机证据**进 `tests/real-machine/logs/` 与 `tests/fleet/EVIDENCE/`，
   形如 `<日期>-<主题>/EVIDENCE.md`；判据是**命令原文 + 退出码**，不是结论转述。
+- **手工实机验证别占死 CI runner 的内存（踩坑 2026-12-26）**：靶场 `Masterwet_Server`（hostname `undef-dev`，15 GiB RAM）
+  同时是自托管 CI runner（label `daedalus-kvm`，三条 `deploy-verify-*` 真机腿串行共用），且 **`/tmp` 是 tmpfs（记进 RAM）**。
+  手工跑 `tests/real-machine/probe-*.sh` / `iso-verify.sh` 时 `VERIFY_WORK` 不要放 `/tmp`（放磁盘路径，如 `~/…`），
+  跑完删 scratch；残留会挤掉 8 GiB guest 的内存 → guest 内 `podman load` 挂起 → CI 腿撞 `timeout-minutes: 180` 被 cancelled。
+  CI 腿被取消/超时后 `sudo` 子进程（qemu/ssh/podman）可能成 PPID=1 孤儿继续占内存，重跑前要手工清理
+  （`pgrep -af "qemu-system|probe-.*sh"`）；清场后 `gh run rerun --failed` 重跑即绿（2026-12-26 run 51879359485 实测）。
 - **工作区根目录不放协作产物**：多仓工作区（`../Daedalus`）根目录曾有 `.plans/`、
   `deploy-test/`、`~udefine-dev/` 三处游离物，全都不在任何 git 仓里 —— 2026-11-17 已全部迁入受版本控制的位置。
