@@ -1517,7 +1517,7 @@ jobs:
   # -- a self-hosted runner executes build artifacts, and PRs / feat/* never trigger it.
   # The copilot probe only records BLOCKED and exits 0 when DAEDALUS_LLM_API_KEY is missing, so it does not block.
   deploy-verify-guest-probes:
-    name: Deploy Verify (guest probes A3/A4/A5/A6/A7/A12/copilot/A2)
+    name: Deploy Verify (guest probes A3/A4/A5/A6/A7/A12/copilot/A2/A2B)
     runs-on: [self-hosted, linux, x64, daedalus-kvm]
     needs: build-image
     if: ${{ !cancelled() && needs.build-image.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.PUSH) || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
@@ -1566,8 +1566,8 @@ jobs:
           echo "checkout 五次都失败" >&2
           exit 1
 
-      - name: "Guest probes: systemd sandbox / audit inode / destructive / fs guard / readonly / inventory / copilot / bootc install+upgrade / blueprint-ui / host bootc / first run"
-        # Eleven probes run serially sharing one VERIFY_WORK dir -- the first probe derives the one-off verify
+      - name: "Guest probes: systemd sandbox / audit inode / destructive / fs guard / readonly / inventory / copilot / bootc install+upgrade / a2 install-disk boot+upgrade / blueprint-ui / host bootc / first run"
+        # Twelve probes run serially sharing one VERIFY_WORK dir -- the first probe derives the one-off verify
         # image and qcow2, the rest reuse them (driver_init is idempotent), otherwise each would rebuild a ~7GB image.
         # Any probe exiting non-zero turns the job red (incl. the fs write guard: it is a criterion task).
         shell: bash
@@ -1576,7 +1576,7 @@ jobs:
           # Isolate per run: the self-hosted runner's working dir persists across runs, and a fixed path lets the previous
           # run's qcow2 impersonate this run's image product (that is where the false red measured on 2026-11-07 came from).
           VERIFY_WORK: ${{ github.workspace }}/guest-probes-${{ github.run_id }}
-          # The manifest digest pushed by this build: ten probes share one VERIFY_WORK, so the
+          # The manifest digest pushed by this build: twelve probes share one VERIFY_WORK, so the
           # first probe aligns the local image with this build's product and the later probes reuse the same fingerprint.
           VERIFY_IMAGE_DIGEST: ${{ needs.build-image.outputs.image_digest }}
         run: |
@@ -1593,6 +1593,7 @@ jobs:
             probe-plugin-inventory \
             probe-copilot \
             probe-bootc-install-upgrade \
+            probe-a2-boot \
             probe-blueprint-ui \
             probe-host-bootc \
             probe-first-run \

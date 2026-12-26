@@ -1,0 +1,843 @@
+
+== A2B-0 · 环境采集(宿主) ==
+      --- uname -a ---
+      Linux undef-dev 7.3.3-200.fc44.x86_64 #1 SMP PREEMPT_DYNAMIC Fri Nov  6 20:34:09 UTC 2026 x86_64 GNU/Linux
+      --- hostname ---
+      undef-dev
+      --- nproc ---
+      20
+      --- free -h ---
+                     total        used        free      shared  buff/cache   available
+      Mem:            15Gi       3.3Gi        10Gi       101Mi       2.3Gi        12Gi
+      Swap:          8.0Gi       3.3Gi       4.7Gi
+      --- qemu-system-x86_64 --version ---
+      QEMU emulator version 10.2.2 (qemu-10.2.2-1.fc44)
+      Copyright (c) 2003-2025 Fabrice Bellard and the QEMU Project developers
+      --- podman version (host) ---
+      Client:        Podman Engine
+      Version:       5.8.9
+      API Version:   5.8.9
+      Go Version:    go1.26.9-X:nodwarf5
+      Git Commit:    40030f4073bd4e1bf4f2fd9df2f6952b4d9d350a
+      Built:         Mon Oct 12 08:00:00 2026
+      Build Origin:  Fedora Project
+      OS/Arch:       linux/amd64
+      --- bootc --version (host) ---
+      bootc 1.17.1
+
+== 产物指纹不一致或产物不唯一 → 重建。旧=<无> 新=5b45f08f793d0123b80931ef7b79a645f305a717d19220ec8b24cda675164726 现有产物数=0 ==
+
+== driver_init · 派生一次性 verify 镜像(本地,不推 registry) ==
+STEP 1/2: FROM ghcr.io/daedalusys/daedalus-os:latest
+STEP 2/2: RUN set -eux;     grep -qE '^video:'  /etc/group || echo 'video:x:39:'   >> /etc/group;     grep -qE '^render:' /etc/group || echo 'render:x:105:' >> /etc/group;     (id verify >/dev/null 2>&1 || useradd -m -G wheel,video,render -s /bin/bash verify);     echo 'verify:3ea026658f3d7f5d9a2f31eb' | chpasswd;     printf 'verify ALL=(ALL) NOPASSWD:ALL\n' > /etc/sudoers.d/verify; chmod 0440 /etc/sudoers.d/verify;     printf 'd /var/home 0755 root root -\nd /var/home/verify 0700 verify verify -\n' > /etc/tmpfiles.d/verify.conf;     systemctl enable sshd
++ grep -qE '^video:' /etc/group
++ grep -qE '^render:' /etc/group
++ id verify
++ useradd -m -G wheel,video,render -s /bin/bash verify
+Creating mailbox file: No such file or directory
++ echo verify:3ea026658f3d7f5d9a2f31eb
++ chpasswd
++ printf 'verify ALL=(ALL) NOPASSWD:ALL\n'
++ chmod 0440 /etc/sudoers.d/verify
++ printf 'd /var/home 0755 root root -\nd /var/home/verify 0700 verify verify -\n'
++ systemctl enable sshd
+COMMIT localhost/daedalus-verify:base
+--> 90373827fec9
+Successfully tagged localhost/daedalus-verify:base
+90373827fec999cecf16911e20c2903e28df95c1b65f8ce39c75c0db2e0933d1
+   OK 派生镜像就绪: localhost/daedalus-verify:base(verify 用户: verify,密码随机)
+
+== driver_init · 出 qcow2(从 base 派生镜像) ==
+Generating manifest manifest-qcow2.json
+WARNING: --local is now the default behavior, you can remove it from the command line
+Manifest generation step
+Done generating manifest
+Disk image building step
+Building manifest-qcow2.json
+starting -Pipeline source org.osbuild.containers-storage: 1a7919a9d7ee083faaa68c96394fd1246b94f3db211f5a65c43e999a47b857b0
+Build
+  root: <host>
+Pipeline build: 3f5bb55243c718bc8dd7b29da002f24b13f1ce4029810f061bb6c38260734617
+Build
+  root: <host>
+  runner: org.osbuild.centos9 (org.osbuild.centos9)
+org.osbuild.container-deploy: eb1381dbfa5657e97fa6ea49b4019e02340b66f3c54706e006548c62c3383791 {
+  "remove-signatures": true
+}
+90373827fec999cecf16911e20c2903e28df95c1b65f8ce39c75c0db2e0933d1
+
+⏱  Duration: 7.06s
+org.osbuild.selinux: 3f5bb55243c718bc8dd7b29da002f24b13f1ce4029810f061bb6c38260734617 {
+  "file_contexts": "etc/selinux/targeted/contexts/files/file_contexts",
+  "exclude_paths": [
+    "/sysroot"
+  ],
+  "labels": {
+    "/usr/bin/mount": "system_u:object_r:install_exec_t:s0",
+    "/usr/bin/ostree": "system_u:object_r:install_exec_t:s0",
+    "/usr/bin/umount": "system_u:object_r:install_exec_t:s0"
+  }
+}
+setfiles: conflicting specifications for /run/osbuild/tree/usr/share/gcc-14/python/libstdcxx/__init__.py and /run/osbuild/tree/usr/lib64/python3.12/site-packages/dbus_python-1.3.2-py3.12.egg-info/dependency_links.txt, using system_u:object_r:lib_t:s0.
+setfiles: conflicting specifications for /run/osbuild/tree/usr/share/licenses/jose/COPYING and /run/osbuild/tree/usr/lib/python3.12/site-packages/requests-2.32.4.dist-info/LICENSE, using system_u:object_r:lib_t:s0.
+setfiles: conflicting specifications for /run/osbuild/tree/usr/share/licenses/libjose/COPYING and /run/osbuild/tree/usr/share/licenses/jose/COPYING, using system_u:object_r:lib_t:s0.
+setfiles: conflicting specifications for /run/osbuild/tree/usr/share/licenses/python3-charset-normalizer/LICENSE and /run/osbuild/tree/usr/lib/python3.12/site-packages/charset_normalizer-3.4.2.dist-info/LICENSE, using system_u:object_r:lib_t:s0.
+setfiles: conflicting specifications for /run/osbuild/tree/usr/share/licenses/python3-idna/LICENSE.md and /run/osbuild/tree/usr/lib/python3.12/site-packages/idna-3.7.dist-info/LICENSE.md, using system_u:object_r:lib_t:s0.
+setfiles: conflicting specifications for /run/osbuild/tree/usr/share/licenses/python3-packaging/LICENSE and /run/osbuild/tree/usr/lib/python3.12/site-packages/packaging-24.2.dist-info/LICENSE, using system_u:object_r:lib_t:s0.
+setfiles: conflicting specifications for /run/osbuild/tree/usr/share/licenses/python3-packaging/LICENSE.APACHE and /run/osbuild/tree/usr/lib/python3.12/site-packages/packaging-24.2.dist-info/LICENSE.APACHE, using system_u:object_r:lib_t:s0.
+setfiles: conflicting specifications for /run/osbuild/tree/usr/share/licenses/python3-packaging/LICENSE.BSD and /run/osbuild/tree/usr/lib/python3.12/site-packages/packaging-24.2.dist-info/LICENSE.BSD, using system_u:object_r:lib_t:s0.
+setfiles: conflicting specifications for /run/osbuild/tree/usr/share/licenses/python3-ptyprocess/LICENSE and /run/osbuild/tree/usr/lib/python3.12/site-packages/ptyprocess-0.7.0.dist-info/LICENSE, using system_u:object_r:lib_t:s0.
+setfiles: conflicting specifications for /run/osbuild/tree/usr/share/licenses/python3-setuptools/LICENSE and /run/osbuild/tree/usr/lib/python3.12/site-packages/setuptools-69.0.3.dist-info/LICENSE, using system_u:object_r:lib_t:s0.
+setfiles: conflicting specifications for /run/osbuild/tree/etc/iproute2/README and /run/osbuild/tree/usr/share/iproute2/README, using system_u:object_r:usr_t:s0.
+setfiles: conflicting specifications for /run/osbuild/tree/etc/krb5.conf.d/enable_sssd_conf_dir and /run/osbuild/tree/usr/share/sssd/krb5-snippets/enable_sssd_conf_dir, using system_u:object_r:usr_t:s0.
+setfiles: conflicting specifications for /run/osbuild/tree/etc/makedumpfile.conf.sample and /run/osbuild/tree/usr/share/makedumpfile/makedumpfile.conf.sample, using system_u:object_r:usr_t:s0.
+
+⏱  Duration: 0.82s
+Pipeline image: f1e11a8ddd456908534f02bd7ee6282296d4152f475f9ccdd545b86bb189e110
+Build
+  root: 3f5bb55243c718bc8dd7b29da002f24b13f1ce4029810f061bb6c38260734617
+  runner: org.osbuild.linux (org.osbuild.linux)
+org.osbuild.truncate: 138356e62e18701955e533a64cec59ddffe78050f71200937d640969da95ba71 {
+  "filename": "disk.raw",
+  "size": "10737418240"
+}
+
+⏱  Duration: 0.24s
+org.osbuild.sfdisk: 85528e4991957ce1b22df614e7a94942937c4b55ab33831e206a9aa0bf5cbd06 {
+  "label": "gpt",
+  "uuid": "87186d82-78a4-46ff-99de-3fbae39b9b4a",
+  "partitions": [
+    {
+      "bootable": true,
+      "size": 2048,
+      "start": 2048,
+      "type": "21686148-6449-6E6F-744E-656564454649",
+      "uuid": "a330b838-b7dc-4bef-92fa-7ef58b924b21"
+    },
+    {
+      "size": 1026048,
+      "start": 4096,
+      "type": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+      "uuid": "fd081993-53e0-4c23-be94-ba1a89789c94"
+    },
+    {
+      "size": 2097152,
+      "start": 1030144,
+      "type": "BC13C2FF-59E6-4262-A352-B275FD6F7172",
+      "uuid": "22aca78e-871c-40ad-b73e-b0af23298980"
+    },
+    {
+      "size": 17842176,
+      "start": 3127296,
+      "type": "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+      "uuid": "197bce41-13d0-42b9-b321-c73535df90bb"
+    }
+  ]
+}
+device/device (org.osbuild.loopback): loop0 acquired (locked: True)
+label: gpt
+label-id: 87186d82-78a4-46ff-99de-3fbae39b9b4a
+start="2048", size="2048", type="21686148-6449-6E6F-744E-656564454649", uuid="a330b838-b7dc-4bef-92fa-7ef58b924b21", bootable
+start="4096", size="1026048", type="C12A7328-F81F-11D2-BA4B-00A0C93EC93B", uuid="fd081993-53e0-4c23-be94-ba1a89789c94"
+start="1030144", size="2097152", type="BC13C2FF-59E6-4262-A352-B275FD6F7172", uuid="22aca78e-871c-40ad-b73e-b0af23298980"
+start="3127296", size="17842176", type="0FC63DAF-8483-4772-8E79-3D69D8477DE4", uuid="197bce41-13d0-42b9-b321-c73535df90bb"
+{
+   "partitiontable": {
+      "label": "gpt",
+      "id": "87186D82-78A4-46FF-99DE-3FBAE39B9B4A",
+      "device": "/dev/loop0",
+      "unit": "sectors",
+      "firstlba": 2048,
+      "lastlba": 20971486,
+      "sectorsize": 512,
+      "partitions": [
+         {
+            "node": "/dev/loop0p1",
+            "start": 2048,
+            "size": 2048,
+            "type": "21686148-6449-6E6F-744E-656564454649",
+            "uuid": "A330B838-B7DC-4BEF-92FA-7EF58B924B21"
+         },{
+            "node": "/dev/loop0p2",
+            "start": 4096,
+            "size": 1026048,
+            "type": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+            "uuid": "FD081993-53E0-4C23-BE94-BA1A89789C94"
+         },{
+            "node": "/dev/loop0p3",
+            "start": 1030144,
+            "size": 2097152,
+            "type": "BC13C2FF-59E6-4262-A352-B275FD6F7172",
+            "uuid": "22ACA78E-871C-40AD-B73E-B0AF23298980"
+         },{
+            "node": "/dev/loop0p4",
+            "start": 3127296,
+            "size": 17842176,
+            "type": "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+            "uuid": "197BCE41-13D0-42B9-B321-C73535DF90BB"
+         }
+      ]
+   }
+}
+
+⏱  Duration: 0.34s
+org.osbuild.mkfs.fat: d4e7b4c8469df2647df8ec59cf2db8a5ad0246fbd4d36db8ac4a5678dda51c8a {
+  "volid": "AEF88978",
+  "label": "EFI-SYSTEM"
+}
+device/device (org.osbuild.loopback): loop0 acquired (locked: True)
+mkfs.fat 4.2 (2021-01-31)
+
+⏱  Duration: 0.32s
+org.osbuild.mkfs.xfs: 688d84cff07ddd35ed00b00d2f6cfc5225a61d2df524208d9c06a12c6d1c33c0 {
+  "uuid": "8bdd472e-7e2d-4e41-a907-88212d35a6ed",
+  "label": "boot"
+}
+device/device (org.osbuild.loopback): loop0 acquired (locked: True)
+meta-data=/dev/loop0             isize=512    agcount=4, agsize=65536 blks
+         =                       sectsz=512   attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=1    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=0   metadir=0
+data     =                       bsize=4096   blocks=262144, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=28102, version=2
+         =                       sectsz=512   sunit=0 blks, lazy-count=1
+realtime =none                   extsz=4096   blocks=0, rtextents=0
+         =                       rgcount=0    rgsize=0 extents
+         =                       zoned=0      start=0 reserved=0
+Discarding blocks...Done.
+
+⏱  Duration: 0.33s
+org.osbuild.mkfs.xfs: f9674f9e71ffca021ed0acbce73ae04e23e76d2f3ee522652d19887f54b30f34 {
+  "uuid": "41c16a93-f1ad-4015-a543-f38ba7f73b86",
+  "label": "root"
+}
+device/device (org.osbuild.loopback): loop0 acquired (locked: True)
+meta-data=/dev/loop0             isize=512    agcount=4, agsize=557568 blks
+         =                       sectsz=512   attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=1    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=0   metadir=0
+data     =                       bsize=4096   blocks=2230272, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=32062, version=2
+         =                       sectsz=512   sunit=0 blks, lazy-count=1
+realtime =none                   extsz=4096   blocks=0, rtextents=0
+         =                       rgcount=0    rgsize=0 extents
+         =                       zoned=0      start=0 reserved=0
+Discarding blocks...Done.
+
+⏱  Duration: 0.32s
+org.osbuild.mkdir: 3eba7ee5e4fc2b891fa92708beccb47f5f35fd0091e8ab3ea783e0e429b1feff {
+  "paths": [
+    {
+      "path": "mount://-/boot",
+      "mode": 493
+    }
+  ]
+}
+device/disk (org.osbuild.loopback): loop0 acquired (locked: False)
+mount/- (org.osbuild.xfs): mounting /dev/loop0p4 -> /store/tmp/buildroot-tmp-qeb2nzvj/mounts/
+mount/- (org.osbuild.xfs): umount: /store/tmp/buildroot-tmp-qeb2nzvj/mounts/ unmounted
+
+⏱  Duration: 0.43s
+org.osbuild.mkdir: d439eb20a0971902526d71bbd2844b40c7f8bb54b453c431c40c2faa33d67cbf {
+  "paths": [
+    {
+      "path": "mount://boot/efi",
+      "mode": 493
+    }
+  ]
+}
+device/disk (org.osbuild.loopback): loop0 acquired (locked: False)
+mount/- (org.osbuild.xfs): mounting /dev/loop0p4 -> /store/tmp/buildroot-tmp-7k72ror_/mounts/
+mount/boot (org.osbuild.xfs): mounting /dev/loop0p3 -> /store/tmp/buildroot-tmp-7k72ror_/mounts/boot
+mount/boot (org.osbuild.xfs): umount: /store/tmp/buildroot-tmp-7k72ror_/mounts/boot unmounted
+mount/- (org.osbuild.xfs): umount: /store/tmp/buildroot-tmp-7k72ror_/mounts/ unmounted
+
+⏱  Duration: 0.51s
+org.osbuild.selinux: c3c06844fc00fd6adea0d6429c5591ac44a646750a2bdbb1a4b0d15beddfe52f {
+  "target": "mount://-/",
+  "file_contexts": "input://tree/etc/selinux/targeted/contexts/files/file_contexts"
+}
+device/disk (org.osbuild.loopback): loop0 acquired (locked: False)
+mount/- (org.osbuild.xfs): mounting /dev/loop0p4 -> /store/tmp/buildroot-tmp-n8j0ezgm/mounts/
+mount/- (org.osbuild.xfs): umount: /store/tmp/buildroot-tmp-n8j0ezgm/mounts/ unmounted
+
+⏱  Duration: 0.58s
+org.osbuild.selinux: 2599ce31a6507189ed8127ce455eea39bb20fa96a4db149dcf2edd24347027a6 {
+  "target": "mount://-/boot/",
+  "file_contexts": "input://tree/etc/selinux/targeted/contexts/files/file_contexts"
+}
+device/disk (org.osbuild.loopback): loop0 acquired (locked: False)
+mount/- (org.osbuild.xfs): mounting /dev/loop0p4 -> /store/tmp/buildroot-tmp-va2ie8s_/mounts/
+mount/boot (org.osbuild.xfs): mounting /dev/loop0p3 -> /store/tmp/buildroot-tmp-va2ie8s_/mounts/boot
+mount/boot (org.osbuild.xfs): umount: /store/tmp/buildroot-tmp-va2ie8s_/mounts/boot unmounted
+mount/- (org.osbuild.xfs): umount: /store/tmp/buildroot-tmp-va2ie8s_/mounts/ unmounted
+
+⏱  Duration: 0.60s
+org.osbuild.bootc.install-to-filesystem: 4a5bc041fd98d01b48d3be468f01c786323260ac087920fb1e068f0b69009aea {
+  "kernel-args": [
+    "rw",
+    "console=tty0",
+    "console=ttyS0"
+  ],
+  "target-imgref": "localhost/daedalus-verify:base"
+}
+device/disk (org.osbuild.loopback): loop0 acquired (locked: False)
+mount/- (org.osbuild.xfs): mounting /dev/loop0p4 -> /store/tmp/buildroot-tmp-fcmea0hj/mounts/
+mount/boot (org.osbuild.xfs): mounting /dev/loop0p3 -> /store/tmp/buildroot-tmp-fcmea0hj/mounts/boot
+mount/boot-efi (org.osbuild.fat): mounting /dev/loop0p2 -> /store/tmp/buildroot-tmp-fcmea0hj/mounts/boot/efi
+Installing image: docker://localhost/daedalus-verify:base
+Initializing ostree layout
+layers already present: 0; layers needed: 18 (2.3 GB)
+Deploying container image...done (6 seconds)
+Bootloader: grub
+Installing bootloader via bootupd
+Added 01_users.cfg
+Added 10_blscfg.cfg
+Added 14_menu_show_once.cfg
+Added 30_uefi-firmware.cfg
+Added 41_custom.cfg
+Installed: grub.cfg
+Installed: bootuuid.cfg
+Installed: "almalinux/grub.cfg"
+Installed: "almalinux/bootuuid.cfg"
+Trimming root
+.: 8.5 GiB (9135194112 bytes) trimmed
+Finalizing filesystem root
+Trimming boot
+boot: 1 GiB (1073741824 bytes) trimmed
+Finalizing filesystem boot
+Installation complete!
+mount/boot-efi (org.osbuild.fat): umount: /store/tmp/buildroot-tmp-fcmea0hj/mounts/boot/efi unmounted
+mount/boot (org.osbuild.xfs): umount: /store/tmp/buildroot-tmp-fcmea0hj/mounts/boot unmounted
+mount/- (org.osbuild.xfs): umount: /store/tmp/buildroot-tmp-fcmea0hj/mounts/ unmounted
+
+⏱  Duration: 38.97s
+org.osbuild.systemd.unit.create: cf94669f1eb98737647b956bb63af2004afbb422b76b518d91797bac41480c3d {
+  "filename": "-.mount",
+  "unit-path": "etc",
+  "config": {
+    "Unit": {
+      "DefaultDependencies": true
+    },
+    "Mount": {
+      "What": "/dev/disk/by-uuid/41c16a93-f1ad-4015-a543-f38ba7f73b86",
+      "Where": "/",
+      "Type": "xfs",
+      "Options": "ro"
+    },
+    "Install": {
+      "WantedBy": [
+        "multi-user.target"
+      ]
+    }
+  }
+}
+device/disk (org.osbuild.loopback): loop0 acquired (locked: False)
+mount/- (org.osbuild.xfs): mounting /dev/loop0p4 -> /store/tmp/buildroot-tmp-4n2rhyiy/mounts/
+mount/boot (org.osbuild.xfs): mounting /dev/loop0p3 -> /store/tmp/buildroot-tmp-4n2rhyiy/mounts/boot
+mount/boot-efi (org.osbuild.fat): mounting /dev/loop0p2 -> /store/tmp/buildroot-tmp-4n2rhyiy/mounts/boot/efi
+mount/ostree.deployment (org.osbuild.ostree.deployment): Deployment root at 'ostree/deploy/default/deploy/4985f23fd1a76c9aa95fead608439f17f8799b4a7c80b6ba04e7e1c9fab31ed9.0'
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/boot unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/var unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/sysroot unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): mounting /store/tmp/buildroot-tmp-4n2rhyiy/mounts/ostree/deploy/default/deploy/4985f23fd1a76c9aa95fead608439f17f8799b4a7c80b6ba04e7e1c9fab31ed9.0 -> /store/tmp/buildroot-tmp-4n2rhyiy/mounts
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-4n2rhyiy/mounts/boot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-4n2rhyiy/mounts/var unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-4n2rhyiy/mounts/sysroot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-4n2rhyiy/mounts unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-4n2rhyiy/mounts unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-4n2rhyiy/mounts/boot/efi unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-4n2rhyiy/mounts/boot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-4n2rhyiy/mounts unmounted
+mount/boot-efi (org.osbuild.fat): already unmounted: /store/tmp/buildroot-tmp-4n2rhyiy/mounts/boot/efi
+mount/boot (org.osbuild.xfs): already unmounted: /store/tmp/buildroot-tmp-4n2rhyiy/mounts/boot
+mount/- (org.osbuild.xfs): already unmounted: /store/tmp/buildroot-tmp-4n2rhyiy/mounts/
+
+⏱  Duration: 0.76s
+org.osbuild.systemd.unit.create: c8be88c1c15520efd319deab781b43adb0d9d1dddc211af869f32b7b1257c849 {
+  "filename": "boot-efi.mount",
+  "unit-path": "etc",
+  "config": {
+    "Unit": {
+      "DefaultDependencies": true
+    },
+    "Mount": {
+      "What": "/dev/disk/by-uuid/AEF8-8978",
+      "Where": "/boot/efi",
+      "Type": "vfat",
+      "Options": "umask=0077,shortname=winnt"
+    },
+    "Install": {
+      "WantedBy": [
+        "multi-user.target"
+      ]
+    }
+  }
+}
+device/disk (org.osbuild.loopback): loop0 acquired (locked: False)
+mount/- (org.osbuild.xfs): mounting /dev/loop0p4 -> /store/tmp/buildroot-tmp-82imdkx8/mounts/
+mount/boot (org.osbuild.xfs): mounting /dev/loop0p3 -> /store/tmp/buildroot-tmp-82imdkx8/mounts/boot
+mount/boot-efi (org.osbuild.fat): mounting /dev/loop0p2 -> /store/tmp/buildroot-tmp-82imdkx8/mounts/boot/efi
+mount/ostree.deployment (org.osbuild.ostree.deployment): Deployment root at 'ostree/deploy/default/deploy/4985f23fd1a76c9aa95fead608439f17f8799b4a7c80b6ba04e7e1c9fab31ed9.0'
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/boot unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/var unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/sysroot unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): mounting /store/tmp/buildroot-tmp-82imdkx8/mounts/ostree/deploy/default/deploy/4985f23fd1a76c9aa95fead608439f17f8799b4a7c80b6ba04e7e1c9fab31ed9.0 -> /store/tmp/buildroot-tmp-82imdkx8/mounts
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-82imdkx8/mounts/boot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-82imdkx8/mounts/var unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-82imdkx8/mounts/sysroot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-82imdkx8/mounts unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-82imdkx8/mounts unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-82imdkx8/mounts/boot/efi unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-82imdkx8/mounts/boot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-82imdkx8/mounts unmounted
+mount/boot-efi (org.osbuild.fat): already unmounted: /store/tmp/buildroot-tmp-82imdkx8/mounts/boot/efi
+mount/boot (org.osbuild.xfs): already unmounted: /store/tmp/buildroot-tmp-82imdkx8/mounts/boot
+mount/- (org.osbuild.xfs): already unmounted: /store/tmp/buildroot-tmp-82imdkx8/mounts/
+
+⏱  Duration: 0.73s
+org.osbuild.systemd.unit.create: 22670ca045fb01fc6458b8d7ced9563a00d53290c72593acc5124cfe691b60c5 {
+  "filename": "boot.mount",
+  "unit-path": "etc",
+  "config": {
+    "Unit": {
+      "DefaultDependencies": true
+    },
+    "Mount": {
+      "What": "/dev/disk/by-uuid/8bdd472e-7e2d-4e41-a907-88212d35a6ed",
+      "Where": "/boot",
+      "Type": "xfs",
+      "Options": "ro"
+    },
+    "Install": {
+      "WantedBy": [
+        "multi-user.target"
+      ]
+    }
+  }
+}
+device/disk (org.osbuild.loopback): loop0 acquired (locked: False)
+mount/- (org.osbuild.xfs): mounting /dev/loop0p4 -> /store/tmp/buildroot-tmp-1rndxuih/mounts/
+mount/boot (org.osbuild.xfs): mounting /dev/loop0p3 -> /store/tmp/buildroot-tmp-1rndxuih/mounts/boot
+mount/boot-efi (org.osbuild.fat): mounting /dev/loop0p2 -> /store/tmp/buildroot-tmp-1rndxuih/mounts/boot/efi
+mount/ostree.deployment (org.osbuild.ostree.deployment): Deployment root at 'ostree/deploy/default/deploy/4985f23fd1a76c9aa95fead608439f17f8799b4a7c80b6ba04e7e1c9fab31ed9.0'
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/boot unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/var unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/sysroot unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): mounting /store/tmp/buildroot-tmp-1rndxuih/mounts/ostree/deploy/default/deploy/4985f23fd1a76c9aa95fead608439f17f8799b4a7c80b6ba04e7e1c9fab31ed9.0 -> /store/tmp/buildroot-tmp-1rndxuih/mounts
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-1rndxuih/mounts/boot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-1rndxuih/mounts/var unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-1rndxuih/mounts/sysroot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-1rndxuih/mounts unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-1rndxuih/mounts unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-1rndxuih/mounts/boot/efi unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-1rndxuih/mounts/boot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-1rndxuih/mounts unmounted
+mount/boot-efi (org.osbuild.fat): already unmounted: /store/tmp/buildroot-tmp-1rndxuih/mounts/boot/efi
+mount/boot (org.osbuild.xfs): already unmounted: /store/tmp/buildroot-tmp-1rndxuih/mounts/boot
+mount/- (org.osbuild.xfs): already unmounted: /store/tmp/buildroot-tmp-1rndxuih/mounts/
+
+⏱  Duration: 0.84s
+org.osbuild.systemd: 2d98c0a21db670563da3da7a0ba5d4e84b5f50b24627311493c0706762ad6e90 {
+  "enabled_services": [
+    "-.mount",
+    "boot-efi.mount",
+    "boot.mount"
+  ]
+}
+device/disk (org.osbuild.loopback): loop0 acquired (locked: False)
+mount/- (org.osbuild.xfs): mounting /dev/loop0p4 -> /store/tmp/buildroot-tmp-spbyz2bl/mounts/
+mount/boot (org.osbuild.xfs): mounting /dev/loop0p3 -> /store/tmp/buildroot-tmp-spbyz2bl/mounts/boot
+mount/boot-efi (org.osbuild.fat): mounting /dev/loop0p2 -> /store/tmp/buildroot-tmp-spbyz2bl/mounts/boot/efi
+mount/ostree.deployment (org.osbuild.ostree.deployment): Deployment root at 'ostree/deploy/default/deploy/4985f23fd1a76c9aa95fead608439f17f8799b4a7c80b6ba04e7e1c9fab31ed9.0'
+Created symlink '/run/osbuild/tree/etc/systemd/system/multi-user.target.wants/-.mount' → '/etc/systemd/system/-.mount'.
+Created symlink '/run/osbuild/tree/etc/systemd/system/multi-user.target.wants/boot-efi.mount' → '/etc/systemd/system/boot-efi.mount'.
+Created symlink '/run/osbuild/tree/etc/systemd/system/multi-user.target.wants/boot.mount' → '/etc/systemd/system/boot.mount'.
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/boot unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/var unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/sysroot unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): mounting /store/tmp/buildroot-tmp-spbyz2bl/mounts/ostree/deploy/default/deploy/4985f23fd1a76c9aa95fead608439f17f8799b4a7c80b6ba04e7e1c9fab31ed9.0 -> /store/tmp/buildroot-tmp-spbyz2bl/mounts
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-spbyz2bl/mounts/boot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-spbyz2bl/mounts/var unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-spbyz2bl/mounts/sysroot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-spbyz2bl/mounts unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-spbyz2bl/mounts unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-spbyz2bl/mounts/boot/efi unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-spbyz2bl/mounts/boot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-spbyz2bl/mounts unmounted
+mount/boot-efi (org.osbuild.fat): already unmounted: /store/tmp/buildroot-tmp-spbyz2bl/mounts/boot/efi
+mount/boot (org.osbuild.xfs): already unmounted: /store/tmp/buildroot-tmp-spbyz2bl/mounts/boot
+mount/- (org.osbuild.xfs): already unmounted: /store/tmp/buildroot-tmp-spbyz2bl/mounts/
+
+⏱  Duration: 0.83s
+org.osbuild.selinux: b5b73613f4bfd886243805147e0647f275aef0f66d07bc6c538657f1be4318e1 {
+  "target": "tree:///etc",
+  "file_contexts": "etc/selinux/targeted/contexts/files/file_contexts",
+  "exclude_paths": [
+    "/sysroot"
+  ]
+}
+device/disk (org.osbuild.loopback): loop0 acquired (locked: False)
+mount/- (org.osbuild.xfs): mounting /dev/loop0p4 -> /store/tmp/buildroot-tmp-ik58ppps/mounts/
+mount/boot (org.osbuild.xfs): mounting /dev/loop0p3 -> /store/tmp/buildroot-tmp-ik58ppps/mounts/boot
+mount/boot-efi (org.osbuild.fat): mounting /dev/loop0p2 -> /store/tmp/buildroot-tmp-ik58ppps/mounts/boot/efi
+mount/ostree.deployment (org.osbuild.ostree.deployment): Deployment root at 'ostree/deploy/default/deploy/4985f23fd1a76c9aa95fead608439f17f8799b4a7c80b6ba04e7e1c9fab31ed9.0'
+Can't stat exclude path "/run/osbuild/tree/etc/sysroot", No such file or directory - ignoring.
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/boot unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/var unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/sysroot unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): mounting /store/tmp/buildroot-tmp-ik58ppps/mounts/ostree/deploy/default/deploy/4985f23fd1a76c9aa95fead608439f17f8799b4a7c80b6ba04e7e1c9fab31ed9.0 -> /store/tmp/buildroot-tmp-ik58ppps/mounts
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-ik58ppps/mounts/boot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-ik58ppps/mounts/var unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-ik58ppps/mounts/sysroot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-ik58ppps/mounts unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-ik58ppps/mounts unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-ik58ppps/mounts/boot/efi unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-ik58ppps/mounts/boot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-ik58ppps/mounts unmounted
+mount/boot-efi (org.osbuild.fat): already unmounted: /store/tmp/buildroot-tmp-ik58ppps/mounts/boot/efi
+mount/boot (org.osbuild.xfs): already unmounted: /store/tmp/buildroot-tmp-ik58ppps/mounts/boot
+mount/- (org.osbuild.xfs): already unmounted: /store/tmp/buildroot-tmp-ik58ppps/mounts/
+
+⏱  Duration: 0.79s
+org.osbuild.selinux: f1e11a8ddd456908534f02bd7ee6282296d4152f475f9ccdd545b86bb189e110 {
+  "target": "tree:///var",
+  "file_contexts": "etc/selinux/targeted/contexts/files/file_contexts",
+  "exclude_paths": [
+    "/sysroot"
+  ]
+}
+device/disk (org.osbuild.loopback): loop0 acquired (locked: False)
+mount/- (org.osbuild.xfs): mounting /dev/loop0p4 -> /store/tmp/buildroot-tmp-dl56zxo8/mounts/
+mount/boot (org.osbuild.xfs): mounting /dev/loop0p3 -> /store/tmp/buildroot-tmp-dl56zxo8/mounts/boot
+mount/boot-efi (org.osbuild.fat): mounting /dev/loop0p2 -> /store/tmp/buildroot-tmp-dl56zxo8/mounts/boot/efi
+mount/ostree.deployment (org.osbuild.ostree.deployment): Deployment root at 'ostree/deploy/default/deploy/4985f23fd1a76c9aa95fead608439f17f8799b4a7c80b6ba04e7e1c9fab31ed9.0'
+Can't stat exclude path "/run/osbuild/tree/var/sysroot", No such file or directory - ignoring.
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/boot unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/var unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree/sysroot unmounted
+mount/bind-ostree-deployment-to-tree (org.osbuild.bind): umount: /store/stage/uuid-c2d4dfbb38a645709cde5a5790978580/data/tree unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): mounting /store/tmp/buildroot-tmp-dl56zxo8/mounts/ostree/deploy/default/deploy/4985f23fd1a76c9aa95fead608439f17f8799b4a7c80b6ba04e7e1c9fab31ed9.0 -> /store/tmp/buildroot-tmp-dl56zxo8/mounts
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-dl56zxo8/mounts/boot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-dl56zxo8/mounts/var unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-dl56zxo8/mounts/sysroot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-dl56zxo8/mounts unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-dl56zxo8/mounts unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-dl56zxo8/mounts/boot/efi unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-dl56zxo8/mounts/boot unmounted
+mount/ostree.deployment (org.osbuild.ostree.deployment): umount: /store/tmp/buildroot-tmp-dl56zxo8/mounts unmounted
+mount/boot-efi (org.osbuild.fat): already unmounted: /store/tmp/buildroot-tmp-dl56zxo8/mounts/boot/efi
+mount/boot (org.osbuild.xfs): already unmounted: /store/tmp/buildroot-tmp-dl56zxo8/mounts/boot
+mount/- (org.osbuild.xfs): already unmounted: /store/tmp/buildroot-tmp-dl56zxo8/mounts/
+
+⏱  Duration: 0.75s
+Pipeline qcow2: c60c632d61b9f765d2f0b174a35a2a16a6224d03a940dd9b1e35a5e8634f5aba
+Build
+  root: <host>
+  runner: org.osbuild.centos9 (org.osbuild.centos9)
+org.osbuild.qemu: c60c632d61b9f765d2f0b174a35a2a16a6224d03a940dd9b1e35a5e8634f5aba {
+  "filename": "disk.qcow2",
+  "format": {
+    "type": "qcow2",
+    "compat": "1.1"
+  }
+}
+
+⏱  Duration: 31.15s
+manifest - finished successfully
+
+Pipelines
+  build:    	3f5bb55243c718bc8dd7b29da002f24b13f1ce4029810f061bb6c38260734617
+  image:    	f1e11a8ddd456908534f02bd7ee6282296d4152f475f9ccdd545b86bb189e110
+  qcow2:    	c60c632d61b9f765d2f0b174a35a2a16a6224d03a940dd9b1e35a5e8634f5aba
+  vmdk:     	436b9e6c13517cbd700bc72a3cce9b421196d56482e481e8595d2d2203b24a62
+  vpc:      	0151fffc9a387b24920cf55643ddfff4932f5b9d3a0ffedd349e5542e0745f98
+  ovf:      	6da44f8fc476c42914bec05f6916f9a7246b2db931c3ad2fb952aa7f7f5d12e9
+  archive:  	73620cb76eab9ce405d40b2f75e1e1c93af4412b50f326f49887e3e162f34b5e
+  gce:      	68c168af0273b8bd02cbb4836081ea06be6ef33ae6ef6f10aeab40e1b4e145a8
+
+Checkpoints
+Build complete!
+Results saved in /output
+   OK qcow2: /tmp/a2b-probe/output/qcow2/qcow2/disk.qcow2(1.3G)
+
+== A2B-0 · 环境采集(被测镜像) ==
+      --- source image (ghcr.io/daedalusys/daedalus-os:latest) ---
+      Id=5b45f08f793d0123b80931ef7b79a645f305a717d19220ec8b24cda675164726 Digest=sha256:9b3ddaea4f931525f85d71ca1b9f536e5571e82d8db13bbc064e940037d2caf2 RepoDigests=[ghcr.io/daedalusys/daedalus-os@sha256:9b3ddaea4f931525f85d71ca1b9f536e5571e82d8db13bbc064e940037d2caf2]
+      --- derived verify image (localhost/daedalus-verify:base) ---
+      Id=90373827fec999cecf16911e20c2903e28df95c1b65f8ce39c75c0db2e0933d1 Digest=sha256:ef1f10bdcfbc15f38c1cf8cc47dcf7c754cf03b5205621fbf11e192cbcd4ba44
+   qemu pid=2372143,串口 → /tmp/a2b-probe/serial-console.log
+   OK SSH 可达(verify@127.0.0.1:2223)
+
+== A2B-1 · guest1 内本地 registry ==
+Copying blob sha256:f44f286046d9443b2aeb895c0e1f4e688698247427bca4d15112c8e3432a803e
+Copying blob sha256:f646c8e10325628ebf7e4e4e29504f6507573a4d08b6ec91d8ff0fd92b8e1a71
+Copying blob sha256:811f3777554af05e129c61a8a5560c14039294055eaed4fb3b5d71537a22d694
+Copying blob sha256:858f5c95b990e95d446a3688ef63d976fc9eb2fbc2061f4bfb14ae307df8b92f
+Copying blob sha256:53c600587fd6fd570e1729c8b5b15df1352aef33a97ff2def12351d53754b3ea
+Copying config sha256:26b2eb03618e749084668eaff68cff8f81dda12d06ac641be7a6398b82a6f25b
+Writing manifest to image destination
+      [registry /v2/ 探测] wget 退出码=0 响应体={}
+      [[registry]]
+      location = "127.0.0.1:5000"
+      insecure = true
+   OK 本地 registry 就绪(127.0.0.1:5000,镜像 public.ecr.aws/docker/library/registry:2)
+PASS A2B-1 guest1 内 registry 就绪 (127.0.0.1:5000)
+
+== A2B-1b · 源镜像 push 成 127.0.0.1:5000/daedalus-verify:latest 再 pull 回本地 ==
+Copying blob sha256:107147a0af4d955812294688f7536799acbf18458b66be0c5a2d85846b5d3d28
+Copying blob sha256:3593b69b22f3a6348bb469196df3acfe8057246b2cdd5f7e9208142ba8707daf
+Copying blob sha256:28cb04083d3c8cbaff07ed255f21a54adc8d8f0d40d72f21f77650e8cad49cff
+Copying blob sha256:2685b0186863b55667fd4d0e1547c537a6573c3d1a66691ad3f4cfc5900baf4f
+Copying blob sha256:83561894155b7acbfc0a15f6267b3b2f9005dc8cae9f78bf17111d73603b9368
+Copying blob sha256:778a21206f03e9bb6afa22064124847ebfdfd9f074063d897f66225983b41ccc
+Copying blob sha256:18096895ec2cfad42c1142d618396b876806cf642340e54fa1f0b59c28725c9e
+Copying blob sha256:d21bf52f4b2779d1e30e5cd7bc6fd8db4ff87573ab5ba75a33124c21f88febbd
+Copying blob sha256:f42346965113c50c86b610f3d99db3281fb76b3be04b334841db052cc707a8e6
+Copying blob sha256:9ae9a4c5febbf2a9f278c76b357f3188c9038e0c26ac666c8b30af160df87fe9
+Copying blob sha256:1bf2ae5ab023fa0dc19098f6bcf77606fff0c82cf57afed473b940998e53cf52
+Copying blob sha256:b9600524bc22d5d9b2e3103aabe0ef03cd74f95ea9d836035b67a557d8e61946
+Copying blob sha256:83bcaa4b9aa843b32765fa6f0b76e30d58d4fdcae62c67732dd8d7222270b820
+Copying blob sha256:75656c7896692cfad2e6ee7a471cd97d42960f3da858041cbb58a641b22ef1e4
+Copying blob sha256:bb0bbb9097dc0ec6166c5be56250c60d407176b42bbcb140dac4594b20513056
+Copying blob sha256:f821005b850ef3aa3e829b37a28bafb52ef6aed37a3b1f9af263509369915d31
+Copying blob sha256:b960e6f77fe012fb1f383398c3f3bd0be1c288c3d084a3113880d59d1414b4db
+Copying blob sha256:127415e88697a88fee1ab0ed0334e1d5ea922ee38949b9e7b4469abc0cdf60d5
+Copying config sha256:90373827fec999cecf16911e20c2903e28df95c1b65f8ce39c75c0db2e0933d1
+Writing manifest to image destination
+   OK OCI 归档: /tmp/a2b-probe/a2b-source.tar(1.3G)
+      Writing manifest to image destination
+      Loaded image: localhost/daedalus-verify:base
+      Copying blob sha256:127415e88697a88fee1ab0ed0334e1d5ea922ee38949b9e7b4469abc0cdf60d5
+      Copying config sha256:90373827fec999cecf16911e20c2903e28df95c1b65f8ce39c75c0db2e0933d1
+      Writing manifest to image destination
+      Writing manifest to image destination
+      90373827fec999cecf16911e20c2903e28df95c1b65f8ce39c75c0db2e0933d1
+      ---refs---
+      127.0.0.1:5000/daedalus-verify:latest
+      localhost/daedalus-verify:base
+      public.ecr.aws/docker/library/registry:2
+PASS A2B-1b 本地已回读到 127.0.0.1:5000/daedalus-verify:latest
+
+== A2B-2 · bootc install to-disk /dev/vdb ==
+      Installing image: docker://127.0.0.1:5000/daedalus-verify:latest
+      Digest: sha256:0d3ed50091bd8b8a9ad54192316ee4786515cbb795e7528a627bf7c05af910d0
+      Wiping /dev/vdb
+      Wiping device /dev/vdb
+      Block setup: direct
+             Size: 21474836480
+           Serial: <unknown>
+            Model: <unknown>
+       Partitions: UUID
+      Checking that no-one is using this disk right now ... OK
+      
+      Disk /dev/vdb: 20 GiB, 21474836480 bytes, 41943040 sectors
+      Units: sectors of 1 * 512 = 512 bytes
+      Sector size (logical/physical): 512 bytes / 512 bytes
+      I/O size (minimum/optimal): 512 bytes / 512 bytes
+      
+      >>> Script header accepted.
+      >>> Script header accepted.
+      >>> Created a new GPT disklabel (GUID: 925BE59E-47E5-4AB3-9163-4770D1D46A60).
+      /dev/vdb1: Created a new partition 1 of type 'BIOS boot' and of size 1 MiB.
+      /dev/vdb2: Created a new partition 2 of type 'EFI System' and of size 512 MiB.
+      /dev/vdb3: Created a new partition 3 of type 'Linux root (x86-64)' and of size 19.5 GiB.
+      /dev/vdb4: Done.
+      
+      New situation:
+      Disklabel type: gpt
+      Disk identifier: 925BE59E-47E5-4AB3-9163-4770D1D46A60
+      
+      Device       Start      End  Sectors  Size Type
+      /dev/vdb1     2048     4095     2048    1M BIOS boot
+      /dev/vdb2     4096  1052671  1048576  512M EFI System
+      /dev/vdb3  1052672 41940991 40888320 19.5G Linux root (x86-64)
+      
+      The partition table has been altered.
+      Calling ioctl() to re-read partition table.
+      Syncing disks.
+      Creating root filesystem (xfs) on device /dev/vdb3 (size=20.9 GB)
+      > mkfs.xfs -f -m uuid=f1283cbe-5234-482a-9109-6f8afab18d95 -L root /dev/vdb3
+      Creating ESP filesystem
+      > mkfs.fat /dev/vdb2 -n EFI-SYSTEM
+      Initializing ostree layout
+      layers already present: 0; layers needed: 18 (1.4 GB)
+      Deploying container image...done (7 seconds)
+      Bootloader: grub
+      Installing bootloader via bootupd
+      Added 01_users.cfg
+      Added 10_blscfg.cfg
+      Added 14_menu_show_once.cfg
+      Added 30_uefi-firmware.cfg
+      Added 41_custom.cfg
+      Installed: grub.cfg
+      Installed: bootuuid.cfg
+      Trimming root
+      .: 19.5 GiB (20934819840 bytes) trimmed
+      Finalizing filesystem root
+      Unmounting filesystems
+      Installation complete!
+      RC=0
+   install rc=0
+
+== A2B-2/3 · vdb 根分区上的部署 commit 与 origin ==
+   目标盘分区: vdb   vdb1  vdb2 vfat vdb3 xfs
+      [候选根分区 vdb3] /mnt/a2bprobe/ostree/deploy
+      ---ostree-status---
+        default a774d919925a365d92ec7af13827ebe142b20f58804faeb60c07487ae0ffb59d.0
+          origin: <unknown origin type>
+      ---origin---
+      [origin]
+      container-image-reference=ostree-unverified-registry:127.0.0.1:5000/daedalus-verify:latest
+      ---loader-entries---
+      title AlmaLinux Kitten 10 (Lion Cub) (ostree:0)
+      version 1
+      options root=UUID=f1283cbe-5234-482a-9109-6f8afab18d95 rw console=ttyS0,115200n8 splash quiet loglevel=3 ostree=/ostree/boot.1/default/bb85bf89899ef2310a11ede166721a9f0d58e591bf221c83e3f0b46d4d25ffd0/0
+      linux /boot/ostree/default-bb85bf89899ef2310a11ede166721a9f0d58e591bf221c83e3f0b46d4d25ffd0/vmlinuz-6.12.0-273.el10.x86_64
+      initrd /boot/ostree/default-bb85bf89899ef2310a11ede166721a9f0d58e591bf221c83e3f0b46d4d25ffd0/initramfs-6.12.0-273.el10.x86_64.img
+      ---end---
+   loader entries 含 console=ttyS0
+   loader entries 含 root=UUID=
+   A2B_VDB_COMMIT=a774d919925a365d92ec7af13827ebe142b20f58804faeb60c07487ae0ffb59d
+   A2B_VDB_ORIGIN=container-image-reference=ostree-unverified-registry:127.0.0.1:5000/daedalus-verify:latest
+PASS A2B-2 install rc=0 且 vdb 根分区(vdb3)上有 ostree 部署(commit=a774d919925a365d92ec7af13827ebe142b20f58804faeb60c07487ae0ffb59d)
+PASS A2B-3 vdb 部署 origin 是 registry ref(container-image-reference=ostree-unverified-registry:127.0.0.1:5000/daedalus-verify:latest)
+
+== A2B-4 · guest1 正常关机并核对宿主侧 a2-boot-vdb.qcow2 落盘 ==
+   A2B-4 step1 · guest1 sync 与关停前 lsblk
+      NAME    SIZE TYPE FSTYPE
+      vdb      20G disk 
+      ├─vdb1    1M part 
+      ├─vdb2  512M part vfat
+      └─vdb3 19.5G part xfs
+   A2B-4 step2 · guest1 内 systemctl poweroff,轮询 qemu 退出(上限 240s)
+   A2B-4 guest1 正常关机,qemu 在 2s 内退出(pid=2372143)
+      -rw-r--r--. 1 root root 2322137088 Dec 26 00:53 /tmp/a2b-probe/a2-boot-vdb.qcow2
+      image: /tmp/a2b-probe/a2-boot-vdb.qcow2
+      file format: qcow2
+      virtual size: 20 GiB (21474836480 bytes)
+      disk size: 2.16 GiB
+      cluster_size: 65536
+   A2B-4 实测字节数: 2322137088(下限 1073741824, qemu-img info rc=0)
+PASS A2B-4 宿主侧盘已落盘 (/tmp/a2b-probe/a2-boot-vdb.qcow2 实测 2322137088 字节, qemu-img info 无错误)
+
+== A2B-4 step4 · Task 1 变量最终值 ==
+   A2B_VDB_COMMIT=a774d919925a365d92ec7af13827ebe142b20f58804faeb60c07487ae0ffb59d
+   A2B_VDB_ORIGIN=container-image-reference=ostree-unverified-registry:127.0.0.1:5000/daedalus-verify:latest
+   A2B_REF=127.0.0.1:5000/daedalus-verify:latest
+
+== A2B-5 · 第二个 qemu 引导 a2-boot-vdb.qcow2（串口等 login:） ==
+   guest2 SSH 端口: 2224
+   guest2 qemu pid=2372664（SeaBIOS）,串口 → /tmp/a2b-probe/a2-boot-serial.log
+   OK SeaBIOS 路径引导到 login:
+PASS A2B-5 vdb 盘引导到 login:（固件=SeaBIOS）
+
+== A2B-6 · SSH 进 guest2 并比对 booted 部署 commit 与 origin ==
+   guest2 SSH 可达(等待 0s)
+      --- bootc ---
+      bootc 1.16.13
+      --- podman ---
+      Client:        Podman Engine
+      Version:       6.1.0
+      API Version:   6.1.0
+      Go Version:    go1.26.5 (Red Hat 1.26.5-1.el10.alma.1)
+      Git Commit:    cade97a52ebdf9dbf9e81de8009015776837a074
+      Built:         Sat Aug 22 00:00:00 2026
+      Build Origin:  AlmaLinux Packaging Team <packager@almalinux.org>
+      OS/Arch:       linux/amd64
+      --- uname ---
+      Linux 10.0.2.15 6.12.0-273.el10.x86_64 #1 SMP PREEMPT_DYNAMIC Thu Oct  8 14:07:23 EDT 2026 x86_64 GNU/Linux
+        default a774d919925a365d92ec7af13827ebe142b20f58804faeb60c07487ae0ffb59d.0
+          origin: <unknown origin type>
+      ---origin---
+      [origin]
+      container-image-reference=ostree-unverified-registry:127.0.0.1:5000/daedalus-verify:latest
+   guest2 booted commit=a774d919925a365d92ec7af13827ebe142b20f58804faeb60c07487ae0ffb59d 期望=a774d919925a365d92ec7af13827ebe142b20f58804faeb60c07487ae0ffb59d
+   guest2 booted origin=container-image-reference=ostree-unverified-registry:127.0.0.1:5000/daedalus-verify:latest 期望=container-image-reference=ostree-unverified-registry:127.0.0.1:5000/daedalus-verify:latest
+   A2B_BOOTED_BEFORE=sha256:0d3ed50091bd8b8a9ad54192316ee4786515cbb795e7528a627bf7c05af910d0
+PASS A2B-6 guest2 booted 部署与 vdb 部署一致（commit=a774d919925a365d92ec7af13827ebe142b20f58804faeb60c07487ae0ffb59d）
+
+== A2B-7 前置 · guest2 内本地 registry（同地址 127.0.0.1:5000） ==
+      [guest2 registry /v2/ 探测] wget 退出码=0 响应体={}
+      [[registry]]
+      location = "127.0.0.1:5000"
+      insecure = true
+   OK guest2 本地 registry 就绪(127.0.0.1:5000)
+
+== A2B-7/8/9 前置 · 基底镜像进 guest2，派生新 digest 推到 127.0.0.1:5000/daedalus-verify:latest ==
+      Getting image source signatures
+      Copying blob sha256:8bd29548b73dc7c0b3c444ebc0f177b5e280f2e62b36d40900be0ea3b54b3bba
+      Copying blob sha256:4b262ff625a12ac0d481fddb8544d751353a16f29d0d7cbe092695d8b196643f
+      Copying blob sha256:545ec1f5b48a2cd823b2830ad53dd58979abd8afd9e4a2e8e4ec1e1a308206fd
+      Copying blob sha256:3a1ef04449c8687667c2e4803be8c8dfa3bd834fdb95ecc88502622977c203d6
+      Copying blob sha256:11f1a93d571354008f4b0c60f85c117225614ea4402b90d85dc5a4fd6740daee
+      Copying blob sha256:bfb17b89cc4903a6000ef4d3b13a9f5ba3fe678dd9af5792679ca0fb140c166d
+      Copying blob sha256:2f171ede85ee56e18de4e5b10ce8ebbfec8bc83593ec96e7a4c2ba6ae8f5ec20
+      Copying blob sha256:715f2ab1a1bfae7cd7ecf8892506b58beb66313bf28dea68664ab7acf3029b69
+      Copying blob sha256:98b16ffd2ff9a9bfdb90ce5253cf017777b071ec4dfce884dd6ed7401ebc3cfe
+      Copying blob sha256:c6fbe6125f14db81bdbedffcd9c08c3f9546d38e3881fdb274169f83c60c4dfc
+      Copying blob sha256:712ac93f3833c7d02a7e35761905163af67d7d50e7de9613e45c447642e0a9f3
+      Copying blob sha256:07c848a486c706c11813b6eba75285c1566eab08b630b86db640a4b0ff248f74
+      Copying blob sha256:8fb793c0bca907a68062d7b2704386b35eb65a56bbab05ec805ec38afcd026e0
+      Copying blob sha256:6c408c5976cd4de103817a8343e1ad5e74efaab7587fecc77b3eae1b3ecc13b5
+      Copying blob sha256:1d19d5079a0e56ba94655c1026ec79f7a9d8be17754f9676609c2af723c6f3f6
+      Copying blob sha256:ff07a3e041d6febb198d6673870463bdd40a9e82baf51af33f34c2000d778c70
+      Copying blob sha256:19aef0d05deaeb9728560604680e328ffd937786398bd8bb93b80e0e772904eb
+      Copying blob sha256:59f0b0b52d0c254a3755f6e939a9ca3b9236a30f29723e2365c4675c76a20982
+      Copying config sha256:90373827fec999cecf16911e20c2903e28df95c1b65f8ce39c75c0db2e0933d1
+      Writing manifest to image destination
+      Loaded image: localhost/daedalus-verify:base
+   guest2 本地 base 镜像: localhost/daedalus-verify:base
+      COMMIT 127.0.0.1:5000/daedalus-verify:latest
+      --> eea8ae18a3d0
+      Successfully tagged 127.0.0.1:5000/daedalus-verify:latest
+      eea8ae18a3d0f32580920c491779bc31f8ef349e4b9d1b2c5099a82dc3091c11
+      Copying blob sha256:61f9e096f0bf9724c77f541a1c92b8a36678be85c4940de2825d15e98ca91e4c
+      Copying config sha256:eea8ae18a3d0f32580920c491779bc31f8ef349e4b9d1b2c5099a82dc3091c11
+      Writing manifest to image destination
+
+== A2B-7 · guest2 bootc upgrade --check ==
+      Update available for: docker://127.0.0.1:5000/daedalus-verify:latest
+        Digest: sha256:2a3143ff85abf06c8f2b0df4ee339f70052b854289bed10e61c8b9c25ed91a7a
+      Total new layers: 19    Size: 1.4 GB
+      Removed layers:   7     Size: 1.4 GB
+      Added layers:     8     Size: 1.4 GB
+      RC=0
+PASS A2B-7 guest2 bootc upgrade --check 报有更新(rc=0)
+
+== A2B-8 · guest2 bootc upgrade 并读 staged digest ==
+   upgrade 前 booted digest=sha256:0d3ed50091bd8b8a9ad54192316ee4786515cbb795e7528a627bf7c05af910d0（A2B-6 记的=sha256:0d3ed50091bd8b8a9ad54192316ee4786515cbb795e7528a627bf7c05af910d0）
+      layers already present: 18; layers needed: 1 (157 bytes)
+      Deploying...done (2 seconds)
+      Queued for next boot: 127.0.0.1:5000/daedalus-verify:latest
+        Digest: sha256:2a3143ff85abf06c8f2b0df4ee339f70052b854289bed10e61c8b9c25ed91a7a
+      Total new layers: 19    Size: 1.4 GB
+      Removed layers:   7     Size: 1.4 GB
+      Added layers:     8     Size: 1.4 GB
+      RC=0
+   A2B-8 upgrade rc=0 staged digest=sha256:2a3143ff85abf06c8f2b0df4ee339f70052b854289bed10e61c8b9c25ed91a7a
+PASS A2B-8 guest2 bootc upgrade rc=0 且 staged digest=sha256:2a3143ff85abf06c8f2b0df4ee339f70052b854289bed10e61c8b9c25ed91a7a
+
+== A2B-9 · guest2 reboot 后比对 booted digest / ref / marker ==
+   guest2 重启前 boot_id=e7750f01-7cb1-4294-a287-6722f2e4b8a2 重启后=d7230cb3-f036-45dd-bcb5-d2ca921bb06f
+   重启后 booted digest=sha256:2a3143ff85abf06c8f2b0df4ee339f70052b854289bed10e61c8b9c25ed91a7a ref=127.0.0.1:5000/daedalus-verify:latest marker=1798217629
+   重启后 origin=container-image-reference=ostree-unverified-registry:127.0.0.1:5000/daedalus-verify:latest
+PASS A2B-9 重启后 booted digest sha256:0d3ed50091bd8b8a9ad54192316ee4786515cbb795e7528a627bf7c05af910d0 → sha256:2a3143ff85abf06c8f2b0df4ee339f70052b854289bed10e61c8b9c25ed91a7a, ref=127.0.0.1:5000/daedalus-verify:latest, marker=1798217629
+
+== guest2 收尾 · 关 qemu ==
+
+判定: PASS
+EXIT=0
+
+A2B_ELAPSED_SECONDS=300
